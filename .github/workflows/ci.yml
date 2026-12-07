@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Cancel superseded runs on the same ref.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+# TODO(hardening): pin third-party actions to full commit SHAs (tags are used for now).
+
+jobs:
+  rust-fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  rust-clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # TODO: if the server embeds admin/build at compile time, build the admin first
+      # (or provide a placeholder directory) so compilation does not fail.
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  rust-test:
+    name: tests (nextest, postgres 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ochna
+          POSTGRES_PASSWORD: ochna
+          POSTGRES_DB: ochna
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ochna -d ochna"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      # TODO: NATS JetStream and Valkey service containers when tests need them.
+      # NATS needs the `-js` flag, which service containers cannot pass; start it in a
+      # step with `docker run -d -p 4222:4222 nats:2-alpine -js` instead.
+    env:
+      # TODO: confirm the variable name the test harness reads.
+      DATABASE_URL: postgres://ochna:ochna@localhost:5432/ochna
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --all-features --locked
+      # Doctests are not run by nextest.
+      - run: cargo test --workspace --all-features --locked --doc
+
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          # TODO: add `licenses` once the allow-list in deny.toml is decided.
+          command: check advisories bans sources
+
+  admin:
+    name: admin (pnpm)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin
+    steps:
+      - uses: actions/checkout@v4
+      # admin/package.json has no "packageManager" field yet, so the pnpm major is set here
+      # (lockfileVersion 9.0 is produced by pnpm 9 and 10).
+      # TODO: add "packageManager" to admin/package.json and drop `version` below.
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          # TODO: align with the Node version declared by admin (engines / .nvmrc).
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: admin/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      # TODO: confirm these script names exist in admin/package.json.
+      - run: pnpm run check
+      - run: pnpm run lint
+      - run: pnpm run test
+      - run: pnpm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: admin-build
+          path: admin/build
+          if-no-files-found: error
+          retention-days: 7

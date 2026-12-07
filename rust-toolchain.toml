@@ -1,0 +1,7 @@
+# Rust toolchain used by contributors and CI.
+# TODO: decide whether to pin an exact version (e.g. "1.xx.0") for reproducible builds,
+# and record the minimum supported Rust version (MSRV) once the workspace defines one.
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

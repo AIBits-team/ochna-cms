@@ -1,0 +1,53 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/).
+# Targets the current config format (`version = 2` sections).
+# Run: cargo deny check
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Fail on yanked crates; vulnerabilities and unmaintained advisories are reported.
+yanked = "deny"
+# Add RUSTSEC ids here only with a written justification and an expiry/review note.
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# TODO(project decision): the licence allow-list for DEPENDENCIES is not decided yet,
+# and the project's own licence is undecided too. Until the list is filled in,
+# `cargo deny check licenses` WILL FAIL; CI therefore runs only
+# `advisories bans sources` (see .github/workflows/ci.yml). Re-enable `licenses` there
+# once this list is agreed.
+#
+# Common permissive defaults to consider (uncomment after review):
+# allow = [
+#   "MIT",
+#   "Apache-2.0",
+#   "Apache-2.0 WITH LLVM-exception",
+#   "BSD-2-Clause",
+#   "BSD-3-Clause",
+#   "ISC",
+#   "Unicode-3.0",
+#   "Zlib",
+#   "CC0-1.0",
+# ]
+allow = []
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+# Wildcard version requirements are denied for registry deps; path deps between
+# workspace members are allowed.
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

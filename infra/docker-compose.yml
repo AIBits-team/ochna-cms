@@ -1,0 +1,116 @@
+# Ochna CMS - local development dependencies.
+#
+# Usage (from the repository root):
+#   docker compose -f infra/docker-compose.yml up -d --wait          # postgres + nats + valkey
+#   docker compose -f infra/docker-compose.yml --profile dev up -d   # ... plus dev tooling (nats-box)
+#   docker compose -f infra/docker-compose.yml --profile app up -d --build   # ... plus the Ochna server image
+#   docker compose -f infra/docker-compose.yml down                  # stop (keeps volumes)
+#   docker compose -f infra/docker-compose.yml down -v               # stop and DELETE volumes
+#
+# The `just dev-up` / `just dev-down` recipes wrap these commands.
+#
+# Profiles:
+#   (none)  postgres, nats, valkey - always started; these are the backing services.
+#   dev     developer tooling (nats-box: a shell with the `nats` CLI).
+#   app     the Ochna server built from infra/Dockerfile (not needed when running
+#           the server with `cargo run` on the host).
+#
+# SECURITY: credentials below are DEVELOPMENT DEFAULTS ONLY. Every published port is
+# bound to 127.0.0.1. Never reuse these values outside a local machine.
+#
+# NOTE: the local-cluster alternative (infra/dev-postgres.sh) uses the same default
+# port (5432); do not run both at once, or override the port with OCHNA_PG_PORT.
+
+name: ochna
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${OCHNA_PG_USER:-ochna}
+      POSTGRES_PASSWORD: ${OCHNA_PG_PASSWORD:-ochna}
+      POSTGRES_DB: ${OCHNA_PG_DB:-ochna}
+    ports:
+      - "127.0.0.1:${OCHNA_PG_PORT:-5432}:5432"
+    volumes:
+      - ochna-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  nats:
+    # The alpine variant is used because it ships `wget`, needed by the health check.
+    image: nats:2-alpine
+    restart: unless-stopped
+    # -js: enable JetStream; -sd: JetStream store dir (on the named volume);
+    # -m: HTTP monitoring port (used by the health check).
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "127.0.0.1:${OCHNA_NATS_PORT:-4222}:4222"
+      - "127.0.0.1:${OCHNA_NATS_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - ochna-natsdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8222/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  valkey:
+    image: valkey/valkey:8
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OCHNA_VALKEY_PORT:-6379}:6379"
+    volumes:
+      - ochna-valkeydata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  # --- profile: dev ---------------------------------------------------------
+  nats-box:
+    profiles: ["dev"]
+    image: natsio/nats-box:latest
+    # Idle container; use `docker compose ... exec nats-box nats --server nats:4222 ...`.
+    command: ["sleep", "infinity"]
+    depends_on:
+      nats:
+        condition: service_healthy
+
+  # --- profile: app ---------------------------------------------------------
+  ochna:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile
+    image: ochna-server:dev
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    # TODO: the variable names below are PLACEHOLDERS. Align them with the server's
+    # real configuration surface once crates/ defines it, then delete this note.
+    environment:
+      OCHNA_DATABASE_URL: postgres://${OCHNA_PG_USER:-ochna}:${OCHNA_PG_PASSWORD:-ochna}@postgres:5432/${OCHNA_PG_DB:-ochna}
+      OCHNA_NATS_URL: nats://nats:4222
+      OCHNA_VALKEY_URL: redis://valkey:6379
+    # TODO: confirm the server's listen port (8080 is a placeholder).
+    ports:
+      - "127.0.0.1:${OCHNA_HTTP_PORT:-8080}:8080"
+
+volumes:
+  ochna-pgdata:
+  ochna-natsdata:
+  ochna-valkeydata:

@@ -7,19 +7,30 @@ compose := "docker compose -f infra/docker-compose.yml"
 
 # Development defaults only; match infra/docker-compose.yml and infra/dev-postgres.sh.
 export DATABASE_URL := env_var_or_default("DATABASE_URL", "postgres://ochna:ochna@127.0.0.1:5432/ochna")
+# The integration tests create throw-away schemas/databases here, so the user must be a superuser
+# (true for both the compose and the dev-postgres.sh defaults). CI uses the same value.
+export TEST_DATABASE_URL := env_var_or_default("TEST_DATABASE_URL", "postgres://ochna:ochna@127.0.0.1:5432/ochna")
 db_name := env_var_or_default("OCHNA_PG_DB", "ochna")
 
 [private]
 default:
     @just --list
 
-# Start postgres, nats and valkey (docker) and wait until healthy.
+# Start PostgreSQL 16 (docker) and wait until healthy. The server needs nothing else today.
 dev-up:
     {{compose}} up -d --wait
 
+# Also start NATS and Valkey (profile `bus`; the server does not use them yet).
+dev-up-bus:
+    {{compose}} --profile bus up -d --wait
+
+# Build the server image and run it with postgres (profile `app`) on http://127.0.0.1:8080.
+dev-up-app:
+    {{compose}} --profile app up -d --build --wait
+
 # Stop the dev services (volumes are kept; use `docker compose ... down -v` to wipe).
 dev-down:
-    {{compose}} down
+    {{compose}} --profile app --profile bus down
 
 # Start a local PostgreSQL 16 cluster WITHOUT docker (see infra/dev-postgres.sh).
 dev-pg-start:
@@ -29,11 +40,30 @@ dev-pg-start:
 dev-pg-stop:
     infra/dev-postgres.sh stop
 
+# Development mode: random JWT signing key (sessions end on restart), permissive CORS, and the first
+# administrator admin@example.com / change-me-please-123. Override any variable from the environment.
+# Run the server on the host against the dev database (needs `just dev-up` or `just dev-pg-start`).
+run *args:
+    OCHNA_DEV_INSECURE="${OCHNA_DEV_INSECURE:-1}" \
+    OCHNA_ADMIN_EMAIL="${OCHNA_ADMIN_EMAIL:-admin@example.com}" \
+    OCHNA_ADMIN_PASSWORD="${OCHNA_ADMIN_PASSWORD:-change-me-please-123}" \
+    cargo run -p ochna-server {{args}}
+
 # Run the Rust test suite (needs PostgreSQL: `just dev-up` or `just dev-pg-start`).
 test *args:
-    cargo nextest run --workspace {{args}}
+    cargo nextest run --workspace --all-features {{args}}
+    cargo test --workspace --all-features --doc
 
-# Format Rust code. TODO: add admin formatting once the admin defines a format script.
+# Dependency checks (advisories, bans, sources, licences); needs cargo-deny.
+deny:
+    cargo deny check
+
+# Build the server container image (needs docker): ochna-server:dev
+docker-build:
+    docker build -f infra/Dockerfile -t ochna-server:dev .
+
+# TODO: add admin formatting once the admin defines a format script.
+# Format Rust code.
 fmt:
     cargo fmt --all
 
@@ -44,19 +74,31 @@ lint:
     pnpm --dir admin run check
     pnpm --dir admin run lint
 
-# Run the admin dev server (SvelteKit).
+# The server must allow the origin http://localhost:5173 (OCHNA_CORS_ORIGINS, or `just run`: dev mode).
+# Run the admin dev server (SvelteKit) against the server on http://localhost:8080.
 admin-dev:
     pnpm --dir admin install
     pnpm --dir admin run dev
+
+# Demo accounts: admin@example.com / ochna-admin and editor@example.com / ochna-editor.
+# Run the admin against its in-memory mock backend; no server or database needed.
+admin-mock:
+    pnpm --dir admin install
+    pnpm --dir admin run dev:mock
+
+# Build the TypeScript SDK into sdks/js/dist.
+sdk-build:
+    pnpm --dir sdks/js install --frozen-lockfile
+    pnpm --dir sdks/js run build
 
 # Build the static admin SPA into admin/build.
 admin-build:
     pnpm --dir admin install --frozen-lockfile
     pnpm --dir admin run build
 
-# Drop and recreate the dev database. DESTRUCTIVE: deletes all data in it.
 # Uses host `psql` if present, otherwise `docker compose exec` into the postgres service.
-# TODO: run the server's migrations afterwards once the migration command exists.
+# The server applies its migrations when it starts, so run `just run` afterwards.
+# Drop and recreate the dev database. DESTRUCTIVE: deletes all data in it.
 db-reset:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -69,4 +111,4 @@ db-reset:
         {{compose}} exec -T postgres psql -U "${OCHNA_PG_USER:-ochna}" -d postgres \
             -v ON_ERROR_STOP=1 -c "$sql_drop" -c "$sql_create"
     fi
-    echo "Database {{db_name}} recreated (empty). TODO: apply migrations."
+    echo "Database {{db_name}} recreated (empty); the server creates its tables on next start."

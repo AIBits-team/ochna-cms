@@ -1,13 +1,7 @@
 # Used automatically by BuildKit for infra/Dockerfile (build context = repo root).
-.git
-.github
-.dev
-target
-**/node_modules
-admin/.svelte-kit
-admin/build
-docs
-infra
-*.md
-.env
-.env.*
+# Allow-list: the server build only needs the workspace manifests and crates/.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+**/target

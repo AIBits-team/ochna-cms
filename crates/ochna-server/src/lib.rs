@@ -12,6 +12,7 @@ pub mod error;
 pub mod extract;
 pub mod flex;
 pub mod graphql;
+pub mod mcp;
 pub mod openapi;
 pub mod routes;
 pub mod state;
@@ -141,7 +142,8 @@ impl Node {
         let state = AppState::new(service.clone(), auth.clone())
             .with_flex(flex)
             .with_graphql(opts.graphql.clone())
-            .with_soap(opts.soap.clone());
+            .with_soap(opts.soap.clone())
+            .with_mcp(opts.mcp.clone());
         let router = routes::router(state, &opts.cors, opts.body_limit);
         Ok(Node {
             service,

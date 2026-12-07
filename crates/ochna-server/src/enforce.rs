@@ -141,6 +141,21 @@ impl Enforcer {
         self.prepare(who, collection, action).map(|_| ())
     }
 
+    /// The fields `who` may read in `collection` (`None` = every field), or
+    /// the error a read would fail with. Adapters that *describe* the data
+    /// model (the MCP server) use it so they show exactly what a read would
+    /// return; the decision is made here, not in the adapter.
+    pub fn readable_fields(
+        &self,
+        who: &Accountability,
+        collection: &str,
+    ) -> Result<Option<Vec<String>>, ApiError> {
+        Ok(self
+            .prepare(who, collection, Action::Read)?
+            .scope
+            .readable_fields)
+    }
+
     // ------------------------------------------------------------- reads
 
     pub async fn read(

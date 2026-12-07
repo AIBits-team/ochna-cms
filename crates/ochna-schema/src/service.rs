@@ -43,6 +43,12 @@ pub enum Change {
     DropCollection {
         collection: String,
     },
+    /// Change collection-level metadata: annotations (any collection) and
+    /// flex settings (flex collections only). Never DDL.
+    UpdateCollection {
+        collection: String,
+        patch: CollectionPatch,
+    },
     AddField {
         collection: String,
         field: FieldDef,
@@ -56,11 +62,6 @@ pub enum Change {
         collection: String,
         field: String,
     },
-    /// Change the flex settings of a flex collection (registry only).
-    UpdateCollection {
-        collection: String,
-        patch: CollectionPatch,
-    },
 }
 
 impl Change {
@@ -69,10 +70,10 @@ impl Change {
         match self {
             Change::CreateCollection(_) => "create_collection",
             Change::DropCollection { .. } => "drop_collection",
+            Change::UpdateCollection { .. } => "update_collection",
             Change::AddField { .. } => "add_field",
             Change::UpdateField { .. } => "update_field",
             Change::DropField { .. } => "drop_field",
-            Change::UpdateCollection { .. } => "update_collection",
         }
     }
 }
@@ -86,11 +87,19 @@ pub struct FieldPatch {
     pub nullable: Option<bool>,
     pub unique: Option<bool>,
     pub default: Option<Option<Value>>,
+    /// `Some(None)` clears the description, `None` leaves it alone.
+    pub description: Option<Option<String>>,
+    /// `Some(None)` clears the agent hint, `None` leaves it alone.
+    pub agent_hint: Option<Option<String>>,
 }
 
-/// Partial update of a flex collection's settings; `None` leaves one alone.
-#[derive(Debug, Clone, Copy, Default)]
+/// Partial update of a collection; `None` leaves a value alone. The
+/// annotations use the same `Option<Option<_>>` convention as [`FieldPatch`]
+/// (`Some(None)` clears). The flex settings only exist on flex collections.
+#[derive(Debug, Clone, Default)]
 pub struct CollectionPatch {
+    pub description: Option<Option<String>>,
+    pub agent_hint: Option<Option<String>>,
     pub infer_attributes: Option<bool>,
     pub max_attributes: Option<u32>,
 }
@@ -393,8 +402,7 @@ fn precheck(change: &Change) -> Result<()> {
             crate::ident::validate_collection_name(collection)?;
             crate::ident::validate_field_name(field)
         }
-        Change::DropCollection { collection } => crate::ident::validate_collection_name(collection),
-        Change::UpdateCollection { collection, .. } => {
+        Change::DropCollection { collection } | Change::UpdateCollection { collection, .. } => {
             crate::ident::validate_collection_name(collection)
         }
     }
@@ -415,6 +423,8 @@ async fn resolve(
                 )));
             }
             let mut new = def.clone();
+            new.normalize_annotations();
+            new.validate()?;
             new.assign_ids();
             Ok((None, Some(new)))
         }
@@ -423,6 +433,33 @@ async fn resolve(
                 .await?
                 .ok_or_else(|| not_found(collection))?;
             Ok((Some(old), None))
+        }
+        Change::UpdateCollection { collection, patch } => {
+            let old = store::load_collection(tx, collection)
+                .await?
+                .ok_or_else(|| not_found(collection))?;
+            let wants_flex = patch.infer_attributes.is_some() || patch.max_attributes.is_some();
+            if wants_flex && !old.is_flex() {
+                return Err(Error::validation(format!(
+                    "'{collection}' is a typed collection: infer_attributes and max_attributes only exist on flex collections"
+                )));
+            }
+            let mut new = old.clone();
+            if let Some(i) = patch.infer_attributes {
+                new.flex.infer_attributes = i;
+            }
+            if let Some(m) = patch.max_attributes {
+                new.flex.max_attributes = m;
+            }
+            if let Some(d) = &patch.description {
+                new.description = d.clone();
+            }
+            if let Some(h) = &patch.agent_hint {
+                new.agent_hint = h.clone();
+            }
+            new.normalize_annotations();
+            new.validate()?;
+            Ok((Some(old), Some(new)))
         }
         Change::AddField { collection, field } => {
             let old = store::load_collection(tx, collection)
@@ -437,6 +474,7 @@ async fn resolve(
             let mut new = old.clone();
             let mut f = field.clone();
             f.id = Uuid::new_v4();
+            f.normalize_annotations();
             new.fields.push(f);
             new.validate()?;
             Ok((Some(old), Some(new)))
@@ -458,25 +496,7 @@ async fn resolve(
                 })?;
             let mut new = old.clone();
             apply_patch(&mut new.fields[idx], patch);
-            new.validate()?;
-            Ok((Some(old), Some(new)))
-        }
-        Change::UpdateCollection { collection, patch } => {
-            let old = store::load_collection(tx, collection)
-                .await?
-                .ok_or_else(|| not_found(collection))?;
-            if !old.is_flex() {
-                return Err(Error::validation(format!(
-                    "'{collection}' is a typed collection: infer_attributes and max_attributes only exist on flex collections"
-                )));
-            }
-            let mut new = old.clone();
-            if let Some(i) = patch.infer_attributes {
-                new.flex.infer_attributes = i;
-            }
-            if let Some(m) = patch.max_attributes {
-                new.flex.max_attributes = m;
-            }
+            new.fields[idx].normalize_annotations();
             new.validate()?;
             Ok((Some(old), Some(new)))
         }
@@ -520,6 +540,12 @@ fn apply_patch(f: &mut FieldDef, patch: &FieldPatch) {
     if let Some(d) = &patch.default {
         f.default = d.clone().filter(|v| !v.is_null());
     }
+    if let Some(d) = &patch.description {
+        f.description = d.clone();
+    }
+    if let Some(h) = &patch.agent_hint {
+        f.agent_hint = h.clone();
+    }
 }
 
 async fn write_registry(
@@ -550,7 +576,7 @@ async fn write_registry(
             if n.is_flex() {
                 store::update_flex_settings(tx, n).await?;
             }
-            store::touch_collection(tx, n.id, version).await?;
+            store::touch_collection(tx, n, version).await?;
         }
         (None, None) => {}
     }
@@ -565,6 +591,11 @@ async fn execute_ddl(
     node_id: &str,
 ) -> Result<()> {
     for (seq, op) in ops.iter().enumerate() {
+        // Metadata-only steps (annotations) have no SQL and are not journaled
+        // as DDL; the version row's diff records them.
+        if op.sql.is_empty() {
+            continue;
+        }
         for stmt in &op.sql {
             // SAFETY of AssertSqlSafe: `stmt` was produced by `ddl::compile` from
             // identifiers validated against [a-z][a-z0-9_]* and escaped literals.

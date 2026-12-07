@@ -1,0 +1,23 @@
+[package]
+name = "ochna-mcp"
+description = "MCP (Model Context Protocol) server adapter of Ochna: read-only tools and resources for AI agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+ochna-schema.workspace = true
+ochna-query.workspace = true
+ochna-auth.workspace = true
+async-trait.workspace = true
+rmcp.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

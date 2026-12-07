@@ -2,6 +2,7 @@
 //! immutable snapshot, the migration planner, the DDL compiler, the
 //! transactional apply service and cross-node sync.
 
+pub mod annotation;
 pub mod ddl;
 pub mod field;
 pub mod ident;

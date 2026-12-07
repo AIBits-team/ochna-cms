@@ -10,6 +10,7 @@ members = [
     "crates/ochna-graphql",
     "crates/ochna-soap",
     "crates/ochna-flex",
+    "crates/ochna-mcp",
     "crates/ochna-audit",
     "conformance",
 ]
@@ -30,6 +31,7 @@ ochna-query = { path = "crates/ochna-query" }
 ochna-auth = { path = "crates/ochna-auth" }
 ochna-graphql = { path = "crates/ochna-graphql" }
 ochna-soap = { path = "crates/ochna-soap" }
+ochna-mcp = { path = "crates/ochna-mcp" }
 ochna-audit = { path = "crates/ochna-audit" }
 
 # external
@@ -41,9 +43,11 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 getrandom = "0.4"
+http = "1"
 http-body-util = "0.1"
 jsonwebtoken = { version = "12", default-features = false }
 quick-xml = "0.42"
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-streamable-http-server"] }
 sea-query = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

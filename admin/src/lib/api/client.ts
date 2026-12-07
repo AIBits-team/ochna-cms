@@ -289,6 +289,8 @@ export class OchnaClient {
     opts: MutationOptions = {}
   ): Promise<PlanResponse> {
     const body: CreateCollectionInput = { name: input.name, fields: input.fields };
+    if (input.description) body.description = input.description;
+    if (input.agent_hint) body.agent_hint = input.agent_hint;
     if (opts.confirm) body.confirm = true;
     return assertPlanResponse(
       (await this.request('POST', '/schema/collections', { body, query: dry(opts) })).body

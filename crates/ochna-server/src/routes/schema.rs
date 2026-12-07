@@ -127,6 +127,10 @@ struct CreateCollectionBody {
     /// Flex only: most attributes the collection may have (default 256).
     max_attributes: Option<u32>,
     #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    agent_hint: Option<String>,
+    #[serde(default)]
     fields: Vec<FieldDef>,
     #[serde(default)]
     confirm: bool,
@@ -151,7 +155,7 @@ async fn create_collection(
         dry_run: q.dry_run,
         confirm: q.confirm || body.confirm,
     };
-    let def = match body.mode {
+    let mut def = match body.mode {
         CollectionMode::Typed => {
             if body.infer_attributes.is_some() || body.max_attributes.is_some() {
                 return Err(Error::validation(
@@ -176,56 +180,13 @@ async fn create_collection(
             )
         }
     };
+    def.description = body.description;
+    def.agent_hint = body.agent_hint;
     let report = st
         .schema
         .apply_with(Change::CreateCollection(def), opts, &st.schema_audit(&who))
         .await?;
     Ok(respond(&st.schema, report, StatusCode::CREATED))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PatchCollectionBody {
-    infer_attributes: Option<bool>,
-    max_attributes: Option<u32>,
-    #[serde(default)]
-    confirm: bool,
-}
-
-/// `PATCH /schema/collections/{name}`: the settings of a flex collection.
-async fn update_collection(
-    Admin(who): Admin,
-    State(st): State<AppState>,
-    Path(name): Path<String>,
-    ApiQuery(q): ApiQuery<FlagsQuery>,
-    ApiJson(body): ApiJson<PatchCollectionBody>,
-) -> Result<Response, ApiError> {
-    let opts = ApplyOptions {
-        dry_run: q.dry_run,
-        confirm: q.confirm || body.confirm,
-    };
-    if body.infer_attributes.is_none() && body.max_attributes.is_none() {
-        return Err(Error::validation(
-            "nothing to change: give infer_attributes and/or max_attributes",
-        )
-        .into());
-    }
-    let patch = CollectionPatch {
-        infer_attributes: body.infer_attributes,
-        max_attributes: body.max_attributes,
-    };
-    let report = st
-        .schema
-        .apply_with(
-            Change::UpdateCollection {
-                collection: name,
-                patch,
-            },
-            opts,
-            &st.schema_audit(&who),
-        )
-        .await?;
-    Ok(respond(&st.schema, report, StatusCode::OK))
 }
 
 async fn drop_collection(
@@ -242,6 +203,71 @@ async fn drop_collection(
         .schema
         .apply_with(
             Change::DropCollection { collection: name },
+            opts,
+            &st.schema_audit(&who),
+        )
+        .await?;
+    Ok(respond(&st.schema, report, StatusCode::OK))
+}
+
+/// Distinguishes an absent key from an explicit `null` (clear the text).
+fn double_option_text<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(d)?))
+}
+
+/// `PATCH /schema/collections/{name}`: collection metadata (annotations, any
+/// collection) and the settings of a flex collection. Neither needs DDL, so
+/// this is always an `instant` change.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchCollectionBody {
+    infer_attributes: Option<bool>,
+    max_attributes: Option<u32>,
+    #[serde(default, deserialize_with = "double_option_text")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option_text")]
+    agent_hint: Option<Option<String>>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn update_collection(
+    Admin(who): Admin,
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    ApiQuery(q): ApiQuery<FlagsQuery>,
+    ApiJson(body): ApiJson<PatchCollectionBody>,
+) -> Result<Response, ApiError> {
+    let opts = ApplyOptions {
+        dry_run: q.dry_run,
+        confirm: q.confirm || body.confirm,
+    };
+    if body.infer_attributes.is_none()
+        && body.max_attributes.is_none()
+        && body.description.is_none()
+        && body.agent_hint.is_none()
+    {
+        return Err(Error::validation(
+            "nothing to change: give description, agent_hint, infer_attributes and/or max_attributes",
+        )
+        .into());
+    }
+    let patch = CollectionPatch {
+        description: body.description,
+        agent_hint: body.agent_hint,
+        infer_attributes: body.infer_attributes,
+        max_attributes: body.max_attributes,
+    };
+    let report = st
+        .schema
+        .apply_with(
+            Change::UpdateCollection {
+                collection: name,
+                patch,
+            },
             opts,
             &st.schema_audit(&who),
         )
@@ -301,6 +327,10 @@ struct PatchFieldBody {
     unique: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
     default: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option_text")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option_text")]
+    agent_hint: Option<Option<String>>,
     #[serde(default)]
     confirm: bool,
 }
@@ -322,6 +352,8 @@ async fn update_field(
         nullable: body.nullable,
         unique: body.unique,
         default: body.default,
+        description: body.description,
+        agent_hint: body.agent_hint,
     };
     let report = st
         .schema

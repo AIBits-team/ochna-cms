@@ -159,6 +159,29 @@ pub fn scenarios() -> Vec<Scenario> {
                 ),
             ))
             .step(Step::op("read back", "admin", list("thing", ALL).sort(&["label"]).count().op()).expect(Expect::Total(4))),
+        Scenario::new("write.edge.create_many_empty", "create-many with no items", articles())
+            .step(Step::op("empty batch", "admin", create_many("article", W, vec![])).fails("invalid_operation", 400)),
+        Scenario::new("write.edge.create_many_limit", "create-many above the batch limit", articles())
+            .step(Step::op("1001 items", "admin", create_many("article", W, (0..1001).map(|i| json!({"title": format!("bulk {i}")})).collect())).fails("limit_exceeded", 400))
+            .step(Step::op("nothing was written", "admin", all_rows()).expect(Expect::Total(7))),
+        Scenario::new("write.edge.update_same_value", "updating a unique field to its own value is not a conflict", articles())
+            .step(Step::op("same slug", "admin", update("article", "$row:alpha", W, json!({"slug": "alpha", "title": "alpha"}))).expect(Expect::Rows(1))),
+        Scenario::new("write.edge.update_keys_duplicates", "a key listed twice changes the row once", articles())
+            .step(Step::op("duplicate keys", "admin", update_keys("article", &["$row:alpha", "$row:alpha", "$row:beta"], W, json!({"status": "review"}))).expect(Expect::Rows(2)))
+            .step(Step::op("after", "admin", all_rows()).expect(Expect::Total(7))),
+        Scenario::new("write.edge.delete_keys_duplicates", "a key listed twice deletes the row once", articles())
+            .step(Step::op("duplicate keys", "admin", delete_keys("article", &["$row:alpha", "$row:alpha", "$row:beta"])))
+            .step(Step::op("after", "admin", all_rows()).expect(Expect::Total(5))),
+        Scenario::new("write.edge.update_to_unique_swap", "update-many that gives two rows one unique value changes nothing", articles())
+            .step(Step::op("both get slug x", "admin", update_keys("article", &["$row:alpha", "$row:beta"], W, json!({"slug": "x"}))).fails("conflict", 409))
+            .step(Step::op("after", "admin", all_rows()).expect(Expect::Total(7))),
+        Scenario::new("write.edge.update_defaults_untouched", "a patch changes only the fields it names", articles())
+            .step(Step::op("patch one field", "admin", update("article", "$row:beta", ALL, json!({"views": 21}))))
+            .step(Step::op("patch with explicit nulls", "admin", update("article", "$row:beta", ALL, json!({"body": null, "status": null})))),
+        Scenario::new("write.edge.bulk_over_limit", "bulk by more keys than the limit", articles())
+            .step(Step::op("update 1001 keys", "admin", update_keys("article", &(0..1001).map(|_| "$row:alpha").collect::<Vec<_>>(), W, json!({"status": "review"}))).fails("limit_exceeded", 400))
+            .step(Step::op("delete 1001 keys", "admin", delete_keys("article", &(0..1001).map(|_| "$row:alpha").collect::<Vec<_>>())).fails("limit_exceeded", 400))
+            .step(Step::op("after", "admin", all_rows()).expect(Expect::Total(7))),
         Scenario::new("write.types.json_shapes", "every JSON shape in a json field (SOAP carries it as text)", things())
             .step(Step::op("object", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": {"a": [1, 2.5, "x", true, null], "n": {"deep": {}}}}))))
             .step(Step::op("array", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": [1, "two", [3]]}))))

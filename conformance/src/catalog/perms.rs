@@ -217,3 +217,58 @@ pub fn scenarios() -> Vec<Scenario> {
     );
     v
 }
+
+/// Every verb as one principal; REST's answer is not pinned (it is what the
+/// permission matrix says), the other protocols must give the same one and
+/// leave the same rows.
+fn matrix(who: &'static str, id: &'static str) -> Scenario {
+    let any = |label: &'static str, op: Op| Step::op(label, who, op).expect(Expect::Any);
+    Scenario::new(id, "every verb as this principal: the same answer in every protocol", principals())
+        .step(any("list", list("article", R).sort(&["views"]).count().op()))
+        .step(any("get", get("article", "$row:pub", R)))
+        .step(any("create", create("article", &["id", "title", "status"], json!({"title": "m", "status": "draft"}))))
+        .step(any("create-many", create_many("article", &["id", "title"], vec![json!({"title": "m1", "status": "draft"}), json!({"title": "m2", "status": "review"})])))
+        .step(any("update", update("article", "$row:a_draft", &["id", "title"], json!({"title": "u"}))))
+        .step(any("update-many by keys", update_keys("article", &["$row:a_draft", "$row:pub", "$row:b_review"], &["id", "title"], json!({"title": "uk"}))))
+        .step(any("update-many by filter", update_where("article", json!({"views": {"_lt": 4}}), &["id", "title"], json!({"title": "uf"}))))
+        .step(any("delete", delete("article", "$row:draft")))
+        .step(any("delete-many by keys", delete_keys("article", &["$row:a_draft", "$row:pub"])))
+        .step(any("delete-many by filter", delete_where("article", json!({"views": {"_gt": 3}}))))
+}
+
+pub fn matrix_scenarios() -> Vec<Scenario> {
+    let mut v: Vec<Scenario> = vec![
+        matrix("rita", "perm.matrix.restricted"),
+        matrix("vera", "perm.matrix.rowfilter"),
+        matrix("preston", "perm.matrix.preset"),
+        matrix("sam", "perm.matrix.scoped"),
+        matrix("blind", "perm.matrix.blind"),
+        matrix("nobody", "perm.matrix.empty_role"),
+        matrix("roleless", "perm.matrix.roleless"),
+        matrix("anon", "perm.matrix.public"),
+        matrix("alice_pat", "perm.matrix.token"),
+        matrix("alice", "perm.matrix.author"),
+        matrix("bogus", "perm.matrix.invalid_token"),
+    ];
+    v.push(
+        Scenario::new(
+            "perm.public.create",
+            "the Public role may be allowed to write: presets and field list apply to anonymous callers",
+            super::fixtures::article_collection(Fixture::new())
+                .role(
+                    "public",
+                    json!([
+                        {"collection": "article", "action": "read", "fields": ["id", "title", "status", "views"]},
+                        {"collection": "article", "action": "create", "fields": ["title"], "presets": {"status": "draft", "views": 7}},
+                    ]),
+                )
+                .row("seed", "article", json!({"title": "seeded", "status": "published", "secret": "s"})),
+        )
+        .step(Step::op("anonymous create", "anon", create("article", &["id", "title", "status", "views"], json!({"title": "from outside"}))).expect(Expect::Rows(1)))
+        .step(Step::op("outside the field list", "anon", create("article", &["id"], json!({"title": "x", "secret": "y"}))).fails("field_not_allowed", 403))
+        .step(Step::op("preset cannot be overridden", "anon", create("article", &["id", "status", "views"], json!({"title": "x", "status": "published"}))).fails("field_not_allowed", 403))
+        .step(Step::op("update is not granted", "anon", update("article", "$row:seed", &["id"], json!({"title": "x"}))).fails("unauthenticated", 401))
+        .step(Step::op("list shows both rows", "anon", list("article", &["id", "title", "status", "views"]).sort(&["title"]).count().op()).expect(Expect::Total(2))),
+    );
+    v
+}

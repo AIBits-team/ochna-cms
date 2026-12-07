@@ -18,6 +18,7 @@ pub fn all() -> Vec<Scenario> {
     v.extend(writes::scenarios());
     v.extend(errors::scenarios());
     v.extend(perms::scenarios());
+    v.extend(perms::matrix_scenarios());
     v.extend(schema::scenarios());
     // Report order: a group's scenarios stay together whichever module wrote them.
     const ORDER: [&str; 6] = ["list", "get", "write", "err", "perm", "schema"];

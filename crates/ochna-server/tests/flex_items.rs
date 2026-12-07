@@ -127,6 +127,11 @@ async fn the_schema_api_reports_the_mode_and_settings() {
         !table_exists(&env.db.pool(1).await, "c_other").await,
         "dry run"
     );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM flex_collections WHERE name = 'other'")
+        .fetch_one(&env.flex_pool().await)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a dry run touches neither database");
     env.cleanup().await;
 }
 
@@ -632,7 +637,11 @@ async fn the_attribute_cap_limits_declared_and_inferred_attributes() {
         .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = env.admin.post("/items/capped", json!({"e": 3})).await;
-    assert!(s.is_client_error(), "{s} {b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "limit_exceeded"),
+        "{b}"
+    );
     assert!(
         b["error"]["message"]
             .as_str()
@@ -653,7 +662,11 @@ async fn the_attribute_cap_limits_declared_and_inferred_attributes() {
             json!({"name": "f", "type": "string"}),
         )
         .await;
-    assert!(s.is_client_error(), "{s} {b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation_error"),
+        "{b}"
+    );
     let (_, b) = env.admin.get("/schema").await;
     let n = b["collections"]
         .as_array()
@@ -914,4 +927,56 @@ async fn collections_of_a_registry_from_before_modes_are_typed() {
     drop(node);
     pool.close().await;
     db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permissions_apply_to_inferred_attributes_too() {
+    let env = Env::with_flex().await;
+    let (s, b) = env
+        .admin
+        .post(
+            "/schema/collections",
+            json!({"name": "doc", "mode": "flex", "infer_attributes": true,
+                   "fields": [{"name": "title", "type": "string"}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let role = env.role("editor").await;
+    env.permissions(
+        &role,
+        json!([
+            {"collection": "doc", "action": "create", "fields": ["title", "colour"]},
+            {"collection": "doc", "action": "read", "fields": ["title", "colour"]},
+        ]),
+    )
+    .await;
+    let (_, editor) = env.user("editor", Some(&role)).await;
+
+    // an attribute the role may write is inferred; one it may not write is refused, not inferred
+    let (s, b) = editor
+        .post("/items/doc", json!({"title": "t", "colour": "red"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["data"]["colour"], "red");
+    let (s, b) = editor
+        .post("/items/doc", json!({"title": "t", "shape": "round"}))
+        .await;
+    assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "field_not_allowed"));
+    // the administrator sees everything, and `shape` was never defined
+    let (s, b) = env.admin.get("/items/doc?sort=title").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["data"].as_array().unwrap().len(), 1);
+    assert_eq!(b["data"][0]["colour"], "red");
+    let (s, b) = env
+        .admin
+        .post("/items/doc", json!({"title": "u", "shape": "round"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "admin may write any name: {b}");
+    // the editor cannot read `shape` even though it now exists
+    let (s, b) = editor.get("/items/doc?fields=shape").await;
+    assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "field_not_allowed"));
+    let (s, b) = editor.get("/items/doc?sort=title").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["data"][0].get("shape").is_none(), "{b}");
+    env.cleanup().await;
 }

@@ -93,7 +93,7 @@ Unset fields of a response are absent, NULL is `xsi:nil="true"`; elements come i
 
 ### Filters
 
-`cFilter` mirrors the JSON [filter language](api-phase1.md#get-itemscollection) one to one. Like the JSON object it
+`cFilter` mirrors the JSON [filter language](api-phase1.md#items) one to one. Like the JSON object it
 mirrors, each key appears at most once (`xs:all`); to say "also" use `_and`:
 
 ```xml
@@ -187,7 +187,7 @@ Every error is a SOAP fault carrying the REST error. The part to read is the `Oc
   <faultstring>invalid value for field 'views': expected an integer</faultstring>
   <detail>
     <o:OchnaFault xmlns:o="urn:ochna:soap:v1">
-      <o:code>invalid_value</o:code>          <!-- the REST error.code, see api-phase1.md#errors -->
+      <o:code>invalid_value</o:code>          <!-- the REST error.code, see api-phase1.md, Errors -->
       <o:message>invalid value for field 'views': expected an integer</o:message>
       <o:status>400</o:status>                <!-- the HTTP status REST answers with -->
       <o:field>views</o:field>                <!-- only when REST has details.field -->

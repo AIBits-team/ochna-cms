@@ -55,10 +55,11 @@ another in under a second) is exercised by `crates/ochna-server/tests/multi_node
 | ----- | -------------- |
 | `ochna-core` | Environment configuration (database, bind address, node id), the shared error type, the dynamic `Value` type. |
 | `ochna-db` | Connection pool and the embedded registry migrations. |
-| `ochna-schema` | Field types and collection definitions, the migration planner (classifies changes as instant, rewrite or destructive), the DDL compiler, the transactional apply service, the immutable `SchemaSnapshot` and cross-node sync (ADR-001, ADR-002). |
+| `ochna-schema` | Field types and collection definitions, the migration planner (classifies changes as instant, rewrite or destructive; annotation-only changes are instant without SQL), the DDL compiler, the transactional apply service, the immutable `SchemaSnapshot` and cross-node sync (ADR-001, ADR-002). |
 | `ochna-query` | The protocol-independent Operation IR (`Read`, `Create`, `Update`, `Delete`), the JSON filter language, and a compiler that validates against a snapshot, applies a permission `Scope` and emits parameterised SQL (ADR-003). It never decides permissions. |
 | `ochna-auth` | Users, roles, permissions (field allow-list, row filter, validation, presets), password hashing (Argon2), JWT access tokens, rotating refresh tokens, API tokens, login throttling, first-administrator bootstrap, and the in-memory policy engine that reloads on `NOTIFY`. |
 | `ochna-soap` | The SOAP 1.1 / 1.2 adapter ([ADR-007](adr/007-soap-adapter.md), [soap.md](soap.md)): WSDL/XSD generation from the snapshot, hardened envelope parsing, request decoding into the same operations REST uses, faults, and the REST/SOAP parity helper. It never decides permissions; `ochna-server` mounts it at `/soap`. |
+| `ochna-mcp` | The MCP adapter ([ADR-011](adr/011-mcp-server.md), [mcp.md](mcp.md)) built on `rmcp`: stateless Streamable HTTP, read-only tools (`describe_schema`, `describe_collection`, `search_items`, `get_item`, `count_items`) and `ochna://collections/{name}` resources, result size limits. It never decides permissions: reads go through a `Backend` trait that `ochna-server` implements on its enforcement point; mounted at `/mcp`. |
 | `ochna-server` | The `ochna-server` binary and library: the axum REST adapter, request authentication, the enforcement point that joins `ochna-auth` and `ochna-query`, error mapping, the live OpenAPI generator. |
 
 Outside the workspace: `admin/` (the Svelte 5 + SvelteKit admin, a static site, ADR-005),

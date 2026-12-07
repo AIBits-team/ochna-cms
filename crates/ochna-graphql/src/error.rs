@@ -65,3 +65,85 @@ pub(crate) fn ensure_codes(errors: &mut [ServerError]) {
         ext.set("status", status);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Field errors with a path, and null for the failed field
+// ---------------------------------------------------------------------------
+
+use std::sync::{Arc, Mutex};
+
+use async_graphql::{
+    PathSegment, QueryPathSegment, Response,
+    extensions::{
+        Extension, ExtensionContext, ExtensionFactory, NextExecute, NextResolve, ResolveInfo,
+    },
+};
+
+/// The dynamic engine reports a failed field by leaving it out of `data` and
+/// without a `path`. GraphQL clients expect `null` plus an error that names
+/// the field (`path`), and a partial result: this extension gives them that
+/// for every nullable field (the generated schema makes the root fields, the
+/// relation fields and all user fields nullable for this reason).
+pub(crate) struct FieldErrors;
+
+impl ExtensionFactory for FieldErrors {
+    fn create(&self) -> Arc<dyn Extension> {
+        Arc::new(FieldErrorsExt::default())
+    }
+}
+
+#[derive(Default)]
+struct FieldErrorsExt {
+    collected: Mutex<Vec<ServerError>>,
+}
+
+#[async_graphql::async_trait::async_trait]
+impl Extension for FieldErrorsExt {
+    async fn resolve(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        info: ResolveInfo<'_>,
+        next: NextResolve<'_>,
+    ) -> async_graphql::ServerResult<Option<Value>> {
+        let mut path = vec![segment(info.path_node.segment)];
+        path.extend(info.path_node.parents().map(|p| segment(p.segment)));
+        path.reverse();
+        let nullable = !info.return_type.ends_with('!');
+        match next.run(ctx, info).await {
+            Err(mut e) => {
+                if e.path.is_empty() {
+                    e.path = path;
+                }
+                if nullable {
+                    self.collected
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(e);
+                    Ok(Some(Value::Null))
+                } else {
+                    Err(e)
+                }
+            }
+            ok => ok,
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        operation_name: Option<&str>,
+        next: NextExecute<'_>,
+    ) -> Response {
+        let mut response = next.run(ctx, operation_name).await;
+        let mut collected = self.collected.lock().unwrap_or_else(|p| p.into_inner());
+        response.errors.append(&mut collected);
+        response
+    }
+}
+
+fn segment(s: QueryPathSegment<'_>) -> PathSegment {
+    match s {
+        QueryPathSegment::Index(i) => PathSegment::Index(i),
+        QueryPathSegment::Name(n) => PathSegment::Field(n.to_string()),
+    }
+}

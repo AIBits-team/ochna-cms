@@ -126,9 +126,11 @@ pub fn build(
     if has_collections {
         b = b.register(mutation);
     }
-    b = b.extension(Limits {
-        options: options.clone(),
-    });
+    b = b
+        .extension(Limits {
+            options: options.clone(),
+        })
+        .extension(crate::error::FieldErrors);
     if options.introspection == Introspection::Off {
         b = b.disable_introspection();
     }
@@ -583,7 +585,7 @@ fn get_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Fie
 fn list_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Field {
     let plan = plan.clone();
     let cname = coll.name.clone();
-    let f = Field::new(&n.list, TypeRef::named_nn(&n.page), move |ctx| {
+    let f = Field::new(&n.list, TypeRef::named(&n.page), move |ctx| {
         let plan = plan.clone();
         let cname = cname.clone();
         FieldFuture::new(async move {
@@ -665,7 +667,7 @@ fn m2o_field(plan: &Arc<Plan>, rel: &ManyToOne, target_object: &str) -> Field {
 fn o2m_field(plan: &Arc<Plan>, rel: &OneToMany, source: &CollectionNames) -> Field {
     let plan = plan.clone();
     let rel = rel.clone();
-    let f = Field::new(rel.name.clone(), TypeRef::named_nn(&source.page), {
+    let f = Field::new(rel.name.clone(), TypeRef::named(&source.page), {
         let rel = rel.clone();
         move |ctx| {
             let plan = plan.clone();
@@ -763,26 +765,22 @@ fn add_mutations(
         let cname = coll.name.clone();
         let plan = plan.clone();
         m = m.field(
-            Field::new(
-                &n.create_many,
-                TypeRef::named_nn_list_nn(object),
-                move |ctx| {
-                    let (cname, plan) = (cname.clone(), plan.clone());
-                    FieldFuture::new(async move {
-                        let rc = ctx.data::<RequestCtx>()?;
-                        let coll = plan.coll(&cname)?;
-                        let list = ctx.args.try_get("data")?.list()?;
-                        let items = list
-                            .iter()
-                            .map(|v| item_from(coll, v))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let rows = rc.backend.create(&rc.who, &cname, items).await?;
-                        Ok(Some(FieldValue::list(
-                            rows.into_iter().map(|r| FieldValue::owned_any(Arc::new(r))),
-                        )))
-                    })
-                },
-            )
+            Field::new(&n.create_many, TypeRef::named_nn_list(object), move |ctx| {
+                let (cname, plan) = (cname.clone(), plan.clone());
+                FieldFuture::new(async move {
+                    let rc = ctx.data::<RequestCtx>()?;
+                    let coll = plan.coll(&cname)?;
+                    let list = ctx.args.try_get("data")?.list()?;
+                    let items = list
+                        .iter()
+                        .map(|v| item_from(coll, v))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let rows = rc.backend.create(&rc.who, &cname, items).await?;
+                    Ok(Some(FieldValue::list(
+                        rows.into_iter().map(|r| FieldValue::owned_any(Arc::new(r))),
+                    )))
+                })
+            })
             .description(format!(
                 "Create 1 to 1000 `{}` items, all or none.",
                 coll.name
@@ -824,7 +822,7 @@ fn add_mutations(
         let cname = coll.name.clone();
         let plan = plan.clone();
         m = m.field(
-            Field::new(&n.update_many, TypeRef::named_nn_list_nn(object), move |ctx| {
+            Field::new(&n.update_many, TypeRef::named_nn_list(object), move |ctx| {
                 let (cname, plan) = (cname.clone(), plan.clone());
                 FieldFuture::new(async move {
                     let rc = ctx.data::<RequestCtx>()?;
@@ -875,7 +873,7 @@ fn add_mutations(
     {
         let cname = coll.name.clone();
         m = m.field(
-            Field::new(&n.delete_many, TypeRef::named_nn(TypeRef::INT), move |ctx| {
+            Field::new(&n.delete_many, TypeRef::named(TypeRef::INT), move |ctx| {
                 let cname = cname.clone();
                 FieldFuture::new(async move {
                     let rc = ctx.data::<RequestCtx>()?;

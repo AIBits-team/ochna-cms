@@ -532,6 +532,24 @@ impl Parity {
         }
     }
 
+    /// Like [`Parity::run`] for operations with effects that cannot run twice
+    /// on one fixture (a delete, say): REST executes `rest_op` and GraphQL
+    /// `graphql_op`, the same logical operation on two equivalent fixtures
+    /// (for instance two identical rows).
+    pub async fn run_pair(
+        &self,
+        t: &dyn Transport,
+        rest_op: &LogicalOp,
+        graphql_op: &LogicalOp,
+    ) -> Comparison {
+        let rest = t.rest(self.rest_request(rest_op)).await;
+        let graphql = t.graphql(self.graphql_request(graphql_op)).await;
+        Comparison {
+            rest: self.rest_outcome(rest_op, &rest),
+            graphql: self.graphql_outcome(graphql_op, &graphql),
+        }
+    }
+
     /// Run `op` through both protocols and panic with both outcomes when they
     /// differ. Returns the (common) outcome.
     ///

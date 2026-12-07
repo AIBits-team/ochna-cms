@@ -14,13 +14,11 @@ ochna-schema.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 # `io-util` for the socket forwarder in the connection tests
 tokio = { workspace = true, features = ["io-util"] }
 

@@ -1217,7 +1217,6 @@ dependencies = [
 name = "ochna-flex"
 version = "0.0.1"
 dependencies = [
- "chrono",
  "ochna-core",
  "ochna-db",
  "ochna-query",
@@ -1225,7 +1224,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "thiserror",
  "tokio",
  "tracing",
  "uuid",

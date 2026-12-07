@@ -16,7 +16,14 @@
 //! registry for up to the configured TTL (invalidated at once by
 //! `LISTEN/NOTIFY` when [`FlexStore::listen`] is running).
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use ochna_query::{
     Bind, CreateOp, DeleteOp, MAX_BATCH, Operation, Output, QueryError, ReadOp, Record, Result,
@@ -96,6 +103,8 @@ pub struct AttributePatch {
 struct Inner {
     pool: PgPool,
     cache: Cache,
+    /// Longest an inference transaction waits for the collection lock, in ms.
+    inference_lock_timeout_ms: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -118,8 +127,24 @@ impl FlexStore {
             inner: Arc::new(Inner {
                 pool,
                 cache: Cache::new(registry_ttl),
+                inference_lock_timeout_ms: AtomicU64::new(5000),
             }),
         }
+    }
+
+    /// How long a write that has to define inferred attributes waits for the
+    /// collection lock (default 5 s) before failing with a `conflict`.
+    ///
+    /// Inference runs in its own short transaction. If the caller of
+    /// [`FlexStore::execute_in`] already holds the collection lock through an
+    /// earlier write in the same transaction, that transaction can never get
+    /// it, so the wait must be bounded; define attributes up front with
+    /// [`FlexStore::define_attribute`] to avoid it.
+    pub fn set_inference_lock_timeout(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.inner
+            .inference_lock_timeout_ms
+            .store(ms, Ordering::Relaxed);
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -571,7 +596,24 @@ impl FlexStore {
         wanted: BTreeMap<String, FieldType>,
     ) -> Result<()> {
         let mut tx = self.inner.pool.begin().await?;
-        let meta = self.lock_collection(&mut tx, collection).await?;
+        let ms = self.inner.inference_lock_timeout_ms.load(Ordering::Relaxed);
+        sqlx::query(AssertSqlSafe(format!("SET LOCAL lock_timeout = '{ms}ms'")))
+            .execute(&mut *tx)
+            .await?;
+        let meta = match self.lock_collection(&mut tx, collection).await {
+            Err(QueryError::Database(sqlx::Error::Database(e)))
+                if e.code().as_deref() == Some("55P03") =>
+            {
+                return Err(QueryError::Conflict {
+                    constraint: None,
+                    message: format!(
+                        "the attribute registry of '{collection}' is locked (by this \
+                         transaction or a registry change); define the attributes first"
+                    ),
+                });
+            }
+            other => other?,
+        };
         let mut changed = false;
         for (name, ty) in wanted {
             if meta.attribute(&name).is_some() {

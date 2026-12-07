@@ -54,6 +54,12 @@ test *args:
     cargo nextest run --workspace --all-features {{args}}
     cargo test --workspace --all-features --doc
 
+# The Phase 2 exit gate: every conformance scenario through REST, GraphQL and SOAP 1.1/1.2 (needs PostgreSQL).
+# Regenerates conformance/REPORT.md; CONFORMANCE_FILTER=<id substring> runs a subset, CONFORMANCE_TRACE=<id> prints
+# what each protocol answered. See conformance/README.md.
+conformance *args:
+    cargo test -p ochna-conformance --all-features {{args}}
+
 # Dependency checks (advisories, bans, sources, licences); needs cargo-deny.
 deny:
     cargo deny check

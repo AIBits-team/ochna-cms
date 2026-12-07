@@ -3,7 +3,7 @@
 //! Needs PostgreSQL (`TEST_DATABASE_URL`, see `crates/scripts/test-pg.sh`). Writes
 //! `conformance/REPORT.md`. Environment: `CONFORMANCE_FILTER=<substring of a
 //! scenario id>` runs a subset (the report is then not written), and
-//! `CONFORMANCE_JOBS=<n>` sets how many runs share the database server (default 4).
+//! `CONFORMANCE_JOBS=<n>` sets how many runs share the database server (default 3).
 
 use ochna_conformance::{catalog, report, run, scenario::Proto};
 
@@ -36,7 +36,7 @@ async fn the_three_protocols_agree() {
     let jobs = std::env::var("CONFORMANCE_JOBS")
         .ok()
         .and_then(|j| j.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(3);
     let all = catalog::all();
     let scenarios: Vec<_> = all
         .into_iter()

@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 ochna-core.workspace = true
-ochna-db.workspace = true
 arc-swap.workspace = true
 chrono.workspace = true
 sea-query.workspace = true

@@ -375,6 +375,133 @@ fn fixed_paths(paths: &mut Map<String, Value>) {
     );
 }
 
+/// `/change-sets` (ochna-changeset, docs/change-sets.md).
+fn change_set_paths(paths: &mut Map<String, Value>) {
+    let id_param = json!([{ "name": "id", "in": "path", "required": true,
+        "schema": { "type": "string", "format": "uuid" } }]);
+    let set_ok = |description: &str| {
+        json!({ "description": description, "content": json_content(json!({
+        "type": "object", "properties": { "data": schema_ref("ChangeSet") }, "required": ["data"],
+    })) })
+    };
+    let proposed_ok = |description: &str| {
+        json!({ "description": description, "content": json_content(json!({
+        "type": "object",
+        "properties": { "data": schema_ref("ChangeSetProposed") },
+        "required": ["data"],
+    })) })
+    };
+    paths.insert(
+        "/change-sets".into(),
+        json!({
+            "get": {
+                "operationId": "listChangeSets", "summary": "List change sets (administrators see all, others their own), newest first", "tags": ["change-sets"],
+                "parameters": [
+                    { "name": "status", "in": "query", "schema": { "type": "string",
+                        "enum": ["proposed", "approved", "applied", "rejected", "failed", "undone", "superseded"] } },
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+                ],
+                "responses": {
+                    "200": { "description": "change sets", "content": json_content(json!({
+                        "type": "object",
+                        "properties": { "data": { "type": "array", "items": schema_ref("ChangeSet") } },
+                        "required": ["data"],
+                    })) },
+                    "401": error_response("authentication required"),
+                },
+            },
+            "post": {
+                "operationId": "proposeChangeSet",
+                "summary": "Propose a change set: it is stored, planned (dry run with the caller's permissions) and decided",
+                "tags": ["change-sets"],
+                "requestBody": { "required": true, "content": json_content(json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "maxLength": 200 },
+                        "reason": { "type": "string", "maxLength": 4000 },
+                        "ops": { "type": "array", "minItems": 1, "maxItems": 200, "items": schema_ref("ChangeOp") },
+                        "on_behalf_of": { "type": ["string", "null"], "format": "uuid" },
+                    },
+                    "required": ["ops"], "additionalProperties": false,
+                })) },
+                "responses": {
+                    "201": proposed_ok("stored, planned and decided (a refused set is stored as rejected)"),
+                    "401": error_response("authentication required"),
+                    "422": error_response("malformed change set"),
+                },
+            },
+        }),
+    );
+    paths.insert(
+        "/change-sets/{id}".into(),
+        json!({ "get": {
+            "operationId": "getChangeSet", "summary": "One change set with its operations and last plan", "tags": ["change-sets"],
+            "parameters": id_param,
+            "responses": { "200": set_ok("the change set"), "404": error_response("not found or not visible") },
+        } }),
+    );
+    paths.insert(
+        "/change-sets/{id}/plan".into(),
+        json!({ "post": {
+            "operationId": "planChangeSet", "summary": "Re-plan a proposed change set against the current schema and permissions", "tags": ["change-sets"],
+            "parameters": id_param,
+            "responses": {
+                "200": { "description": "plan and decision", "content": json_content(json!({
+                    "type": "object",
+                    "properties": { "data": { "type": "object", "properties": {
+                        "plan": schema_ref("PlanReport"), "decision": schema_ref("Decision"),
+                    } } },
+                    "required": ["data"],
+                })) },
+                "404": error_response("not found or not visible"),
+                "409": error_response("not proposed"),
+            },
+        } }),
+    );
+    paths.insert(
+        "/change-sets/{id}/approve".into(),
+        json!({ "post": {
+            "operationId": "approveChangeSet",
+            "summary": "Approve and apply in one transaction, with the author's permissions (administrators only)",
+            "tags": ["change-sets"],
+            "parameters": id_param,
+            "responses": {
+                "200": set_ok("applied"),
+                "403": error_response("administrator access is required"),
+                "409": error_response("not proposed, or the schema moved and the plan changed (details.plan holds the new plan)"),
+                "422": error_response("applying failed and was rolled back; the set is now failed"),
+                "501": error_response("an operation kind that cannot be applied yet (permission, publish)"),
+            },
+        } }),
+    );
+    paths.insert(
+        "/change-sets/{id}/reject".into(),
+        json!({ "post": {
+            "operationId": "rejectChangeSet", "summary": "Reject a proposed change set (administrators, or the author withdrawing it)", "tags": ["change-sets"],
+            "parameters": id_param,
+            "requestBody": { "required": false, "content": json_content(json!({
+                "type": "object", "properties": { "note": { "type": "string" } }, "additionalProperties": false,
+            })) },
+            "responses": { "200": set_ok("rejected"), "403": error_response("forbidden"), "409": error_response("not proposed") },
+        } }),
+    );
+    paths.insert(
+        "/change-sets/{id}/undo".into(),
+        json!({ "post": {
+            "operationId": "undoChangeSet",
+            "summary": "Undo an applied change set: a new change set of its inverses, applied at once for an administrator, proposed otherwise",
+            "tags": ["change-sets"],
+            "parameters": id_param,
+            "responses": {
+                "201": proposed_ok("the undo change set"),
+                "409": error_response("not applied"),
+                "422": error_response("an operation has no inverse, or applying failed"),
+            },
+        } }),
+    );
+}
+
 fn fixed_schemas(schemas: &mut Map<String, Value>) {
     schemas.insert(
         "Error".into(),
@@ -423,12 +550,119 @@ fn fixed_schemas(schemas: &mut Map<String, Value>) {
             "required": ["id", "email", "role", "admin", "app_access"],
         }),
     );
+    schemas.insert(
+        "ChangeOp".into(),
+        json!({
+            "type": "object",
+            "description": "One operation. kind: schema (with action create_collection | drop_collection | add_field | update_field | drop_field and the body of the matching /schema endpoint), item_create {collection, data, draft?}, item_update {collection, key, data, draft?}, item_delete {collection, key}, item_restore {collection, data} (administrators), permission {role, permissions}, publish {collection, key, unpublish?}. See docs/change-sets.md.",
+            "properties": {
+                "kind": { "type": "string", "enum": ["schema", "item_create", "item_update", "item_delete", "item_restore", "permission", "publish"] },
+                "action": { "type": "string", "enum": ["create_collection", "drop_collection", "add_field", "update_field", "drop_field"] },
+                "collection": { "type": "string" },
+                "key": { "type": "string", "format": "uuid" },
+                "data": { "type": "object" },
+                "draft": { "type": "boolean" },
+            },
+            "required": ["kind"],
+        }),
+    );
+    schemas.insert(
+        "PlanReport".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "base_schema_version": { "type": "integer" },
+                "risk": { "type": "string", "enum": ["instant", "rewrite", "destructive"] },
+                "valid": { "type": "boolean" },
+                "permitted": { "type": "boolean" },
+                "requires_human": { "type": "boolean" },
+                "reasons": { "type": "array", "items": { "type": "string" } },
+                "planned_at": { "type": "string", "format": "date-time" },
+                "ops": { "type": "array", "items": { "type": "object", "properties": {
+                    "seq": { "type": "integer" },
+                    "kind": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "class": { "type": "string", "enum": ["instant", "rewrite", "destructive"] },
+                    "affected_rows": { "type": "integer" },
+                    "permission": { "type": "object", "properties": {
+                        "allowed": { "type": "boolean" }, "reason": { "type": "string" } } },
+                    "error": { "type": "string" },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
+                    "reversible": { "type": "boolean" },
+                    "steps": { "type": "array", "items": { "type": "object" } },
+                } } },
+            },
+            "required": ["base_schema_version", "risk", "valid", "permitted", "requires_human", "ops"],
+        }),
+    );
+    schemas.insert(
+        "Decision".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "outcome": { "type": "string", "enum": ["auto_apply", "needs_approval", "refused"] },
+                "reasons": { "type": "array", "items": { "type": "string" } },
+            },
+            "required": ["outcome"],
+        }),
+    );
+    schemas.insert(
+        "ChangeSet".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "title": { "type": "string" },
+                "reason": { "type": "string" },
+                "status": { "type": "string", "enum": ["proposed", "approved", "applied", "rejected", "failed", "undone", "superseded"] },
+                "risk": { "type": "string", "enum": ["instant", "rewrite", "destructive"] },
+                "author": { "type": "object", "properties": {
+                    "kind": { "type": "string", "enum": ["user", "api_token", "agent"] },
+                    "id": { "type": "string", "format": "uuid" },
+                    "on_behalf_of": { "type": "string", "format": "uuid" },
+                    "autonomy": { "type": "string", "enum": ["suggest", "draft", "edit", "publish"] },
+                } },
+                "base_schema_version": { "type": "integer" },
+                "plan": { "oneOf": [schema_ref("PlanReport"), { "type": "null" }] },
+                "decision": { "oneOf": [schema_ref("Decision"), { "type": "null" }] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "decided_by": { "type": ["string", "null"], "format": "uuid" },
+                "decided_at": { "type": ["string", "null"], "format": "date-time" },
+                "applied_at": { "type": ["string", "null"], "format": "date-time" },
+                "undo_of": { "type": ["string", "null"], "format": "uuid" },
+                "error": { "type": ["string", "null"] },
+                "ops": { "type": "array", "items": { "type": "object", "properties": {
+                    "seq": { "type": "integer" },
+                    "kind": { "type": "string" },
+                    "class": { "type": "string" },
+                    "payload": schema_ref("ChangeOp"),
+                    "inverse": { "type": ["array", "null"], "items": schema_ref("ChangeOp"),
+                        "description": "operations that undo this one (administrators only)" },
+                } } },
+            },
+            "required": ["id", "status", "risk", "author", "ops"],
+        }),
+    );
+    schemas.insert(
+        "ChangeSetProposed".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "change_set": schema_ref("ChangeSet"),
+                "plan": schema_ref("PlanReport"),
+                "decision": schema_ref("Decision"),
+                "applied": { "type": "boolean" },
+            },
+            "required": ["change_set", "plan", "decision", "applied"],
+        }),
+    );
 }
 
 /// Build the whole document for one schema snapshot.
 pub fn build(snapshot: &SchemaSnapshot) -> Value {
     let mut paths = Map::new();
     fixed_paths(&mut paths);
+    change_set_paths(&mut paths);
     let mut schemas = Map::new();
     fixed_schemas(&mut schemas);
     for c in snapshot.collections.values() {
@@ -500,6 +734,8 @@ mod tests {
             "/items/article/{id}",
             "/auth/login",
             "/users/me",
+            "/change-sets",
+            "/change-sets/{id}/approve",
         ] {
             assert!(doc["paths"][p].is_object(), "{p}");
         }

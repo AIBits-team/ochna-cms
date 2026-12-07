@@ -20,6 +20,7 @@ ochna-db.workspace = true
 ochna-schema.workspace = true
 ochna-query.workspace = true
 ochna-auth.workspace = true
+ochna-changeset.workspace = true
 ochna-graphql.workspace = true
 async-trait.workspace = true
 ochna-soap.workspace = true

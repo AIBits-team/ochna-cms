@@ -59,7 +59,8 @@ another in under a second) is exercised by `crates/ochna-server/tests/multi_node
 | `ochna-query` | The protocol-independent Operation IR (`Read`, `Create`, `Update`, `Delete`), the JSON filter language, and a compiler that validates against a snapshot, applies a permission `Scope` and emits parameterised SQL (ADR-003). It never decides permissions. |
 | `ochna-auth` | Users, roles, permissions (field allow-list, row filter, validation, presets), password hashing (Argon2), JWT access tokens, rotating refresh tokens, API tokens, login throttling, first-administrator bootstrap, and the in-memory policy engine that reloads on `NOTIFY`. |
 | `ochna-soap` | The SOAP 1.1 / 1.2 adapter ([ADR-007](adr/007-soap-adapter.md), [soap.md](soap.md)): WSDL/XSD generation from the snapshot, hardened envelope parsing, request decoding into the same operations REST uses, faults, and the REST/SOAP parity helper. It never decides permissions; `ochna-server` mounts it at `/soap`. |
-| `ochna-server` | The `ochna-server` binary and library: the axum REST adapter, request authentication, the enforcement point that joins `ochna-auth` and `ochna-query`, error mapping, the live OpenAPI generator. |
+| `ochna-changeset` | Change sets ([ADR-012](adr/012-change-sets.md), [change-sets.md](change-sets.md)): agent writes as stored operation lists that are planned by a rolled-back dry run, decided by a pure autonomy policy (destructive steps and permission changes always need a person), applied in one transaction with the author's permissions, and undone through inverses captured at apply time. Reaches the enforcement point through its `ItemGate` trait; owns its tables and migrations. |
+| `ochna-server` | The `ochna-server` binary and library: the axum REST adapter, request authentication, the enforcement point that joins `ochna-auth` and `ochna-query`, error mapping, the live OpenAPI generator, the `/change-sets` routes. |
 
 Outside the workspace: `admin/` (the Svelte 5 + SvelteKit admin, a static site, ADR-005),
 `sdks/js` (`@ochna/client`, a typed client and type generator), `infra/` (compose, Dockerfile,
@@ -97,6 +98,18 @@ a future protocol adapter only translates its wire format to the IR and back (AD
 Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-phase1.md)
 (authentication, items, administration, OpenAPI).
 
+## Change set flow (agent writes)
+
+1. A caller posts operations to `/change-sets`. `ochna-changeset` runs them in a transaction
+   that is always rolled back: schema operations through `SchemaService::apply_in`, item
+   operations through `Enforcer::write_in` with the author's scope. The plan records class,
+   affected rows, permission verdict and failures per operation.
+2. `decide(plan, autonomy)` returns auto-apply, needs-approval or refused. Until agent accounts
+   exist, nobody has an autonomy level, so every set waits for an administrator.
+3. Approve runs the same code in one committed transaction, after checking that the schema
+   version still matches the plan (re-planning, or a conflict, if not), and stores an inverse per
+   operation. Undo applies the inverses as a new change set.
+
 ## Decisions and their state
 
 | ADR | Decision | State in code |
@@ -107,6 +120,7 @@ Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-pha
 | [003](adr/003-operation-ir-and-protocol-adapters.md) Operation IR | Every protocol converts to one IR; one enforcement point. | IR, enforcement point and the REST, GraphQL (`POST /graphql`, [ADR-006](adr/006-graphql-adapter.md)) and SOAP ([ADR-007](adr/007-soap-adapter.md)) adapters are implemented. |
 | [004](adr/004-single-binary-service-roles.md) One binary, service roles | All-in-one by default; split deployment later behind a gateway, with NATS. | One all-in-one process. No role selection, gateway or bus. |
 | [005](adr/005-svelte-spa-admin.md) Svelte SPA admin | Static Svelte 5 + SvelteKit SPA embedded in the binary. | The SPA exists and works against the real API (and an in-memory mock). It is **not** embedded or served by the binary; it is a separate static site. |
+| [012](adr/012-change-sets.md) Change sets | Agent writes are planned, decided by autonomy level, applied in one transaction with the author's scope, and undoable. | Implemented (`ochna-changeset`, `/change-sets`). Permission and publish operations are planned but cannot be applied yet; autonomy levels are not read from accounts yet (agent accounts land separately). |
 
 ## Not built yet
 

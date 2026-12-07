@@ -214,3 +214,53 @@ export interface TokenInput {
   user_id?: string;
   expires_at?: string;
 }
+
+/* ------------------------------------------------------------------ agents (ADR-010) */
+
+export const AUTONOMY_LEVELS = ['suggest', 'draft', 'edit', 'publish'] as const;
+
+/** How much an agent may do on its own (ordered: suggest < draft < edit < publish). */
+export type AutonomyLevel = (typeof AUTONOMY_LEVELS)[number];
+
+export type AgentStatus = 'active' | 'paused';
+
+export interface Agent {
+  id: string;
+  name: string;
+  description: string;
+  owner_user_id: string;
+  status: AgentStatus;
+  autonomy_level: AutonomyLevel;
+  /** Role whose permissions cap the agent; null = the owner's role only. */
+  cap_role_id: string | null;
+  max_runs_per_day: number | null;
+  max_tokens_per_day: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentInput {
+  name?: string;
+  description?: string;
+  owner_user_id?: string;
+  autonomy_level?: AutonomyLevel;
+  cap_role_id?: string | null;
+  max_runs_per_day?: number | null;
+  max_tokens_per_day?: number | null;
+}
+
+export interface AgentToken {
+  id: string;
+  agent_id: string;
+  name: string;
+  prefix: string;
+  created_at: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+/** Response of POST /agents/{id}/tokens: the secret is never shown again. */
+export interface CreatedAgentToken extends AgentToken {
+  token: string;
+}

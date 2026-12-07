@@ -375,6 +375,198 @@ fn fixed_paths(paths: &mut Map<String, Value>) {
     );
 }
 
+/// Agent administration (ADR-010); administrators only.
+fn agent_paths(paths: &mut Map<String, Value>) {
+    let one = |desc: &str, schema: &str| {
+        json!({ "description": desc, "content": json_content(json!({
+            "type": "object", "properties": { "data": schema_ref(schema) }, "required": ["data"],
+        })) })
+    };
+    let many = |desc: &str, schema: &str| {
+        json!({ "description": desc, "content": json_content(json!({
+            "type": "object",
+            "properties": { "data": { "type": "array", "items": schema_ref(schema) } },
+            "required": ["data"],
+        })) })
+    };
+    let id_param = json!({ "name": "id", "in": "path", "required": true,
+        "schema": { "type": "string", "format": "uuid" } });
+    let tid_param = json!({ "name": "tid", "in": "path", "required": true,
+        "schema": { "type": "string", "format": "uuid" } });
+    let denied = |m: &mut Map<String, Value>| {
+        m.insert("401".into(), error_response("authentication required"));
+        m.insert(
+            "403".into(),
+            error_response("administrator access is required"),
+        );
+    };
+    let responses = |pairs: Vec<(&str, Value)>| {
+        let mut m = Map::new();
+        for (k, v) in pairs {
+            m.insert(k.into(), v);
+        }
+        denied(&mut m);
+        Value::Object(m)
+    };
+    paths.insert(
+        "/agents".into(),
+        json!({
+            "get": { "operationId": "listAgents", "summary": "List agents", "tags": ["agents"],
+                "responses": responses(vec![("200", many("agents", "Agent"))]) },
+            "post": { "operationId": "createAgent", "summary": "Create an agent", "tags": ["agents"],
+                "requestBody": { "required": true, "content": json_content(schema_ref("AgentCreate")) },
+                "responses": responses(vec![
+                    ("201", one("the agent", "Agent")),
+                    ("404", error_response("owner or cap role not found")),
+                    ("422", error_response("invalid input")),
+                ]) },
+        }),
+    );
+    paths.insert(
+        "/agents/{id}".into(),
+        json!({
+            "parameters": [id_param.clone()],
+            "get": { "operationId": "getAgent", "summary": "One agent", "tags": ["agents"],
+                "responses": responses(vec![("200", one("the agent", "Agent")),
+                    ("404", error_response("not found"))]) },
+            "patch": { "operationId": "updateAgent", "summary": "Change an agent", "tags": ["agents"],
+                "requestBody": { "required": true, "content": json_content(schema_ref("AgentUpdate")) },
+                "responses": responses(vec![("200", one("the agent", "Agent")),
+                    ("404", error_response("not found"))]) },
+            "delete": { "operationId": "deleteAgent", "summary": "Delete an agent and its tokens", "tags": ["agents"],
+                "responses": responses(vec![("204", json!({ "description": "deleted" })),
+                    ("404", error_response("not found"))]) },
+        }),
+    );
+    for (path, op, summary) in [
+        (
+            "/agents/{id}/pause",
+            "pauseAgent",
+            "Pause an agent: its tokens are refused (403)",
+        ),
+        (
+            "/agents/{id}/resume",
+            "resumeAgent",
+            "Resume a paused agent",
+        ),
+    ] {
+        paths.insert(
+            path.into(),
+            json!({ "parameters": [id_param.clone()], "post": {
+                "operationId": op, "summary": summary, "tags": ["agents"],
+                "responses": responses(vec![("200", one("the agent", "Agent")),
+                    ("404", error_response("not found"))]),
+            } }),
+        );
+    }
+    paths.insert(
+        "/agents/{id}/tokens".into(),
+        json!({
+            "parameters": [id_param.clone()],
+            "get": { "operationId": "listAgentTokens", "summary": "Tokens of an agent", "tags": ["agents"],
+                "responses": responses(vec![("200", many("tokens", "AgentToken")),
+                    ("404", error_response("agent not found"))]) },
+            "post": { "operationId": "createAgentToken",
+                "summary": "Issue an agent token; the secret is returned only here", "tags": ["agents"],
+                "requestBody": { "required": true, "content": json_content(json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "expires_at": { "type": "string", "format": "date-time",
+                            "description": "default: now + OCHNA_AGENT_TOKEN_TTL_SECS (24 h)" },
+                    },
+                    "required": ["name"], "additionalProperties": false,
+                })) },
+                "responses": responses(vec![("201", one("the token, with its secret", "CreatedAgentToken")),
+                    ("404", error_response("agent not found"))]) },
+        }),
+    );
+    paths.insert(
+        "/agents/{id}/tokens/{tid}".into(),
+        json!({ "parameters": [id_param, tid_param], "delete": {
+            "operationId": "revokeAgentToken", "summary": "Revoke an agent token (idempotent)", "tags": ["agents"],
+            "responses": responses(vec![("204", json!({ "description": "revoked" })),
+                ("404", error_response("not found"))]),
+        } }),
+    );
+}
+
+fn agent_schemas(schemas: &mut Map<String, Value>) {
+    let autonomy = json!({ "type": "string", "enum": ["suggest", "draft", "edit", "publish"] });
+    let uuid = json!({ "type": "string", "format": "uuid" });
+    let nullable_uuid = json!({ "type": ["string", "null"], "format": "uuid" });
+    schemas.insert(
+        "Agent".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "id": uuid, "name": { "type": "string" }, "description": { "type": "string" },
+                "owner_user_id": uuid,
+                "status": { "type": "string", "enum": ["active", "paused"] },
+                "autonomy_level": autonomy,
+                "cap_role_id": nullable_uuid,
+                "max_runs_per_day": { "type": ["integer", "null"] },
+                "max_tokens_per_day": { "type": ["integer", "null"], "format": "int64" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" },
+            },
+            "required": ["id", "name", "description", "owner_user_id", "status", "autonomy_level",
+                "cap_role_id", "created_at", "updated_at"],
+        }),
+    );
+    schemas.insert(
+        "AgentCreate".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" }, "description": { "type": "string" },
+                "owner_user_id": { "type": "string", "format": "uuid", "description": "default: the caller" },
+                "autonomy_level": autonomy,
+                "cap_role_id": nullable_uuid,
+                "max_runs_per_day": { "type": ["integer", "null"] },
+                "max_tokens_per_day": { "type": ["integer", "null"] },
+            },
+            "required": ["name"], "additionalProperties": false,
+        }),
+    );
+    schemas.insert(
+        "AgentUpdate".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" }, "description": { "type": "string" },
+                "owner_user_id": uuid,
+                "status": { "type": "string", "enum": ["active", "paused"] },
+                "autonomy_level": autonomy,
+                "cap_role_id": nullable_uuid,
+                "max_runs_per_day": { "type": ["integer", "null"] },
+                "max_tokens_per_day": { "type": ["integer", "null"] },
+            },
+            "minProperties": 1, "additionalProperties": false,
+        }),
+    );
+    let token_props = json!({
+        "id": uuid, "agent_id": uuid, "name": { "type": "string" },
+        "prefix": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": ["string", "null"], "format": "date-time" },
+        "last_used_at": { "type": ["string", "null"], "format": "date-time" },
+        "revoked_at": { "type": ["string", "null"], "format": "date-time" },
+    });
+    schemas.insert(
+        "AgentToken".into(),
+        json!({ "type": "object", "properties": token_props.clone(),
+            "required": ["id", "agent_id", "name", "prefix", "created_at"] }),
+    );
+    let mut created = token_props;
+    created["token"] = json!({ "type": "string", "description": "ochna_agt_..., shown once" });
+    schemas.insert(
+        "CreatedAgentToken".into(),
+        json!({ "type": "object", "properties": created,
+            "required": ["id", "agent_id", "name", "prefix", "created_at", "token"] }),
+    );
+}
+
 fn fixed_schemas(schemas: &mut Map<String, Value>) {
     schemas.insert(
         "Error".into(),
@@ -419,6 +611,13 @@ fn fixed_schemas(schemas: &mut Map<String, Value>) {
                 } },
                 "admin": { "type": "boolean" },
                 "app_access": { "type": "boolean" },
+                "agent": { "type": "object", "description": "present for agent tokens",
+                    "properties": {
+                        "id": { "type": "string", "format": "uuid" },
+                        "on_behalf_of": { "type": "string", "format": "uuid" },
+                        "autonomy_level": { "type": "string", "enum": ["suggest", "draft", "edit", "publish"] },
+                        "cap_role_id": { "type": ["string", "null"], "format": "uuid" },
+                    } },
             },
             "required": ["id", "email", "role", "admin", "app_access"],
         }),
@@ -429,8 +628,10 @@ fn fixed_schemas(schemas: &mut Map<String, Value>) {
 pub fn build(snapshot: &SchemaSnapshot) -> Value {
     let mut paths = Map::new();
     fixed_paths(&mut paths);
+    agent_paths(&mut paths);
     let mut schemas = Map::new();
     fixed_schemas(&mut schemas);
+    agent_schemas(&mut schemas);
     for c in snapshot.collections.values() {
         item_paths(c, &mut paths);
         for (name, schema) in collection_schemas(c) {
@@ -446,7 +647,7 @@ pub fn build(snapshot: &SchemaSnapshot) -> Value {
         },
         "x-ochna-schema-version": snapshot.version,
         "servers": [{ "url": "/" }],
-        "security": [{ "bearerAuth": [] }, { "apiToken": [] }, {}],
+        "security": [{ "bearerAuth": [] }, { "apiToken": [] }, { "agentToken": [] }, {}],
         "paths": paths,
         "components": {
             "securitySchemes": {
@@ -454,6 +655,8 @@ pub fn build(snapshot: &SchemaSnapshot) -> Value {
                     "description": "access token from POST /auth/login" },
                 "apiToken": { "type": "http", "scheme": "bearer", "bearerFormat": "ochna_pat_...",
                     "description": "static API token (sent as a bearer credential)" },
+                "agentToken": { "type": "http", "scheme": "bearer", "bearerFormat": "ochna_agt_...",
+                    "description": "agent token: acts as the agent, on behalf of its owner (ADR-010)" },
             },
             "schemas": schemas,
         },
@@ -529,6 +732,21 @@ mod tests {
             json!(["id", "created_at", "updated_at"])
         );
         assert!(s["Error"].is_object());
+        for p in [
+            "/agents",
+            "/agents/{id}",
+            "/agents/{id}/tokens",
+            "/agents/{id}/tokens/{tid}",
+            "/agents/{id}/pause",
+            "/agents/{id}/resume",
+        ] {
+            assert!(doc["paths"][p].is_object(), "{p}");
+        }
+        assert_eq!(
+            s["Agent"]["properties"]["autonomy_level"]["enum"][1],
+            "draft"
+        );
+        assert!(doc["components"]["securitySchemes"]["agentToken"].is_object());
         assert!(doc["components"]["securitySchemes"]["bearerAuth"].is_object());
     }
 

@@ -17,8 +17,8 @@ use crate::{
     service::{AuthService, revoke_all_refresh_tokens},
     session::{RefreshDecision, RefreshState, evaluate_refresh},
     tokens::{
-        API_TOKEN_PREFIX, REFRESH_TOKEN_PREFIX, api_token_display_prefix, generate_api_token,
-        generate_refresh_token, hash_token, hashes_equal,
+        AGENT_TOKEN_PREFIX, API_TOKEN_PREFIX, REFRESH_TOKEN_PREFIX, api_token_display_prefix,
+        generate_api_token, generate_refresh_token, hash_token, hashes_equal,
     },
 };
 
@@ -65,13 +65,7 @@ impl AuthRow {
     }
 
     fn accountability(&self) -> Accountability {
-        Accountability {
-            user_id: self.id,
-            role_id: self.role_id,
-            admin: self.admin,
-            app_access: self.app,
-            ip: None,
-        }
+        Accountability::user(self.id, self.role_id, self.admin, self.app)
     }
 }
 
@@ -376,8 +370,8 @@ impl AuthService {
 
     // --------------------------------------------------------------- bearer
 
-    /// Authenticate a bearer credential: either an access JWT or an API token
-    /// (`ochna_pat_...`). Pass the bare token, without the `Bearer ` prefix
+    /// Authenticate a bearer credential: an access JWT, an API token
+    /// (`ochna_pat_...`) or an agent token (`ochna_agt_...`, see ADR-010). Pass the bare token, without the `Bearer ` prefix
     /// (see [`bearer_from_header`]).
     ///
     /// JWTs are verified statelessly unless `revalidate_jwt` is set: a
@@ -388,6 +382,9 @@ impl AuthService {
         let token = token.trim();
         if token.starts_with(API_TOKEN_PREFIX) {
             return self.verify_api_token(token).await;
+        }
+        if token.starts_with(AGENT_TOKEN_PREFIX) {
+            return self.verify_agent_token(token).await;
         }
         if token.matches('.').count() != 2 {
             return Err(AuthError::TokenInvalid);
@@ -401,13 +398,12 @@ impl AuthService {
                 .ok_or(AuthError::TokenInvalid)?;
             return Ok(user.accountability());
         }
-        Ok(Accountability {
-            user_id: claims.sub,
-            role_id: claims.role,
-            admin: claims.admin,
-            app_access: claims.app,
-            ip: None,
-        })
+        Ok(Accountability::user(
+            claims.sub,
+            claims.role,
+            claims.admin,
+            claims.app,
+        ))
     }
 
     /// Like [`verify_bearer`](Self::verify_bearer), recording the client address.

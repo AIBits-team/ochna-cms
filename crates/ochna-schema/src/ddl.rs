@@ -156,6 +156,8 @@ pub fn compile(op: &Operation) -> Result<Vec<String>> {
                 .table(Alias::new(table.as_str()))
                 .to_string(PostgresQueryBuilder),
         ],
+        // Registry-only: the planner marks these `flex` and never compiles them.
+        Operation::SetFlexOptions { .. } => Vec::new(),
     })
 }
 

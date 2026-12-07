@@ -64,11 +64,11 @@ permissions for the administrator, field-restricted, row-filtered and preset rol
 changes) runs through REST, GraphQL and SOAP 1.1/1.2 against an in-process node and PostgreSQL, and the normalised outcomes and database
 post-states must agree. The by-design differences are declared per step and listed in `conformance/REPORT.md`.
 
-Flex foundation (done, not integrated): `crates/ochna-flex` is the EAV storage engine of [ADR-008](adr/008-flex-eav-service.md) in its own
+Flex foundation (done) and flex collections in the server (done, [flex.md](flex.md)): `crates/ochna-flex` is the EAV storage engine of [ADR-008](adr/008-flex-eav-service.md) in its own
 database, with a versioned attribute registry, typed value tables, a JSONB projection, the filter language, sort, paging and
 `total_count` compiled onto EAV with the same `Scope` semantics as typed collections, Unix socket or TCP connectivity, tests against
-PostgreSQL and a benchmark. Still to do: the collection `mode` in the schema registry, REST `/items` on flex collections, hybrid
-collections, promotion of a flex field to a typed column, entity change events and the gRPC `ochna.flex.v1` service.
+PostgreSQL and a benchmark; collections have a `mode` (`typed` | `flex`) and flex collections are served through REST, GraphQL, SOAP and
+OpenAPI with the same permission semantics. Still to do: hybrid collections, promotion of a flex field to a typed column, entity change events and the gRPC `ochna.flex.v1` service.
 
 ## Phase 3 - Content, publishing, AI panel (months 5-8)
 

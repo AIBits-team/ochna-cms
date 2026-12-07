@@ -78,12 +78,18 @@ impl Default for FlexSettings {
 
 /// A user-defined collection (data model).
 ///
-/// Serialised as `{id, name, mode, fields}`; a flex collection also carries
-/// `infer_attributes` and `max_attributes`.
+/// Serialised as `{id, name, [description], [agent_hint], mode, fields}`; a
+/// flex collection also carries `infer_attributes` and `max_attributes`. The
+/// annotations appear only when set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectionDef {
     pub id: Uuid,
     pub name: String,
+    /// What the collection holds, for people and agents (optional).
+    pub description: Option<String>,
+    /// Guidance written for AI agents (optional). Data, never instructions
+    /// to the server.
+    pub agent_hint: Option<String>,
     pub mode: CollectionMode,
     /// Only meaningful (and only serialised) when `mode` is `Flex`.
     pub flex: FlexSettings,
@@ -93,9 +99,18 @@ pub struct CollectionDef {
 impl Serialize for CollectionDef {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let flex = self.mode == CollectionMode::Flex;
-        let mut st = s.serialize_struct("CollectionDef", if flex { 6 } else { 4 })?;
+        let len = if flex { 6 } else { 4 }
+            + usize::from(self.description.is_some())
+            + usize::from(self.agent_hint.is_some());
+        let mut st = s.serialize_struct("CollectionDef", len)?;
         st.serialize_field("id", &self.id)?;
         st.serialize_field("name", &self.name)?;
+        if let Some(d) = &self.description {
+            st.serialize_field("description", d)?;
+        }
+        if let Some(h) = &self.agent_hint {
+            st.serialize_field("agent_hint", h)?;
+        }
         st.serialize_field("mode", &self.mode)?;
         if flex {
             st.serialize_field("infer_attributes", &self.flex.infer_attributes)?;
@@ -111,9 +126,31 @@ impl CollectionDef {
         CollectionDef {
             id: Uuid::nil(),
             name: name.into(),
+            description: None,
+            agent_hint: None,
             mode: CollectionMode::Typed,
             flex: FlexSettings::default(),
             fields,
+        }
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn with_agent_hint(mut self, hint: impl Into<String>) -> Self {
+        self.agent_hint = Some(hint.into());
+        self
+    }
+
+    /// Trim every annotation of the collection and its fields; empty ones
+    /// become `None`.
+    pub fn normalize_annotations(&mut self) {
+        crate::annotation::normalize(&mut self.description);
+        crate::annotation::normalize(&mut self.agent_hint);
+        for f in &mut self.fields {
+            f.normalize_annotations();
         }
     }
 
@@ -150,6 +187,9 @@ impl CollectionDef {
     /// Validate the whole definition: names, defaults, duplicates.
     pub fn validate(&self) -> Result<()> {
         ident::validate_collection_name(&self.name)?;
+        let what = format!("collection '{}'", self.name);
+        crate::annotation::validate(&what, "description", self.description.as_deref())?;
+        crate::annotation::validate(&what, "agent_hint", self.agent_hint.as_deref())?;
         if self.mode == CollectionMode::Flex {
             if self.flex.max_attributes == 0 || self.flex.max_attributes > FLEX_MAX_ATTRIBUTES_LIMIT
             {
@@ -319,6 +359,42 @@ mod tests {
         assert_eq!(v["collections"][0]["fields"][0]["type"], "string");
         assert_eq!(v["collections"][0]["fields"][0]["nullable"], true);
         assert!(v["collections"][0]["fields"][0]["default"].is_null());
+    }
+
+    #[test]
+    fn annotations_serialise_only_when_set() {
+        let mut c = CollectionDef::new(
+            "post",
+            vec![
+                FieldDef::new("title", FieldType::String).with_agent_hint("short"),
+                FieldDef::new("body", FieldType::Text),
+            ],
+        )
+        .with_description("Posts");
+        c.assign_ids();
+        let v = serde_json::to_value(SchemaSnapshot::new(1, [c])).unwrap();
+        let post = &v["collections"][0];
+        assert_eq!(post["description"], "Posts");
+        assert!(post.get("agent_hint").is_none());
+        assert_eq!(post["fields"][0]["agent_hint"], "short");
+        assert!(post["fields"][1].get("description").is_none());
+        // and the field form round-trips
+        let f: FieldDef = serde_json::from_value(post["fields"][0].clone()).unwrap();
+        assert_eq!(f.agent_hint.as_deref(), Some("short"));
+    }
+
+    #[test]
+    fn normalize_and_validate_annotations() {
+        let mut c = CollectionDef::new(
+            "post",
+            vec![FieldDef::new("title", FieldType::String).with_description("  ")],
+        )
+        .with_agent_hint("  keep  ");
+        c.normalize_annotations();
+        assert_eq!(c.agent_hint.as_deref(), Some("keep"));
+        assert_eq!(c.fields[0].description, None);
+        c.description = Some("x".repeat(crate::annotation::MAX_DESCRIPTION_CHARS + 1));
+        assert!(c.validate().is_err());
     }
 
     #[test]

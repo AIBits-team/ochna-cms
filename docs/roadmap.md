@@ -72,12 +72,16 @@ OpenAPI with the same permission semantics. Still to do: hybrid collections, pro
 
 ## Phase 2.5 - Agent foundations
 
-Agents never write directly: every agent write becomes a reviewable change set. The foundations:
+Groundwork for agents working on the content model: agents never write directly; every agent write becomes a change set
+(risk class from the schema planner, preview, stored inverse, one-click undo), and destructive steps and permission
+changes always need a person.
 
-- Revisions and activity log: `crates/ochna-audit`, append-only activity log and per-item revisions recorded in the write's transaction for every protocol and every schema change, `/activity` and revision routes ([ADR-009](adr/009-revisions-and-activity-log.md)) - in review.
-- Agent accounts (done, [ADR-010](adr/010-agent-principals.md)): agents in `ochna-auth` with an owner, an optional cap role (effective permissions are owner role intersected with the cap), an autonomy level (`suggest` < `draft` < `edit` < `publish`), pause/resume and short-lived `ochna_agt_` tokens; admin REST endpoints and an Agents page in the admin. Budgets are stored but not enforced yet.
-- MCP server (`ochna-mcp`): read tools and schema annotations.
-- Change sets (`ochna-changeset`): planned ops with risk class, preview, stored inverse, one-click undo.
+| Item | State |
+| ---- | ----- |
+| Revisions and activity log (`ochna-audit`, [ADR-009](adr/009-revisions-and-activity-log.md)) | Done: `crates/ochna-audit`, append-only activity log and per-item revisions recorded in the write's transaction for every protocol and every schema change, `/activity` and revision routes ([ADR-009](adr/009-revisions-and-activity-log.md)) - in review. |
+| Agent accounts with autonomy levels (`ochna-auth`, [ADR-010](adr/010-agent-principals.md)) | Done: agents in `ochna-auth` with an owner, an optional cap role (effective permissions are owner role intersected with the cap), an autonomy level (`suggest` < `draft` < `edit` < `publish`), pause/resume and short-lived `ochna_agt_` tokens; admin REST endpoints and an Agents page in the admin. Budgets are stored but not enforced yet. |
+| MCP server with read tools and schema annotations (`ochna-mcp`, [ADR-011](adr/011-mcp-server.md), [mcp.md](mcp.md)) | Done: stateless Streamable HTTP at `/mcp`, read-only tools and resources through the enforcement point, `description` / `agent_hint` annotations; `propose_changes` waits for change sets |
+| Change sets (`ochna-changeset`) | In progress |
 
 ## Phase 3 - Content, publishing, AI panel (months 5-8)
 

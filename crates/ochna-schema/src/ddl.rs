@@ -20,6 +20,8 @@ use crate::{
 /// Compile one operation into one or more SQL statements (no trailing `;`).
 pub fn compile(op: &Operation) -> Result<Vec<String>> {
     Ok(match op {
+        // Registry-only metadata: no SQL on the collection table.
+        Operation::SetAnnotations { .. } => Vec::new(),
         Operation::CreateTable { table, columns } => {
             let mut stmt = Table::create();
             stmt.table(Alias::new(table.as_str()));

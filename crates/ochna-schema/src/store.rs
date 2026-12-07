@@ -25,6 +25,8 @@ fn field_from_row(row: &sqlx::postgres::PgRow) -> Result<FieldDef> {
         nullable: row.try_get("nullable")?,
         unique: row.try_get("is_unique")?,
         default: default.map(Value::from),
+        description: row.try_get("description")?,
+        agent_hint: row.try_get("agent_hint")?,
     })
 }
 
@@ -34,6 +36,8 @@ fn collection_from_row(r: &sqlx::postgres::PgRow) -> Result<CollectionDef> {
     Ok(CollectionDef {
         id: r.try_get("id")?,
         name: r.try_get("name")?,
+        description: r.try_get("description")?,
+        agent_hint: r.try_get("agent_hint")?,
         mode: CollectionMode::parse(&mode)?,
         flex: FlexSettings {
             infer_attributes: r.try_get("infer_attributes")?,
@@ -66,7 +70,8 @@ pub async fn load_snapshot(pool: &PgPool) -> Result<SchemaSnapshot> {
         .await?;
 
     let coll_rows = sqlx::query(
-        "SELECT id, name, mode, infer_attributes, max_attributes FROM ochna_collections ORDER BY name",
+        "SELECT id, name, description, agent_hint, mode, infer_attributes, max_attributes \
+         FROM ochna_collections ORDER BY name",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -79,7 +84,8 @@ pub async fn load_snapshot(pool: &PgPool) -> Result<SchemaSnapshot> {
     }
 
     let field_rows = sqlx::query(
-        "SELECT collection_id, id, name, field_type, nullable, is_unique, default_value \
+        "SELECT collection_id, id, name, field_type, nullable, is_unique, default_value, \
+                description, agent_hint \
          FROM ochna_fields ORDER BY collection_id, position",
     )
     .fetch_all(&mut *tx)
@@ -97,7 +103,8 @@ pub async fn load_snapshot(pool: &PgPool) -> Result<SchemaSnapshot> {
 /// Load one collection by name through an open transaction/connection.
 pub async fn load_collection(conn: &mut PgConnection, name: &str) -> Result<Option<CollectionDef>> {
     let Some(row) = sqlx::query(
-        "SELECT id, name, mode, infer_attributes, max_attributes FROM ochna_collections WHERE name = $1",
+        "SELECT id, name, description, agent_hint, mode, infer_attributes, max_attributes \
+         FROM ochna_collections WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(&mut *conn)
@@ -108,7 +115,7 @@ pub async fn load_collection(conn: &mut PgConnection, name: &str) -> Result<Opti
     let mut def = collection_from_row(&row)?;
     let id = def.id;
     let rows = sqlx::query(
-        "SELECT id, name, field_type, nullable, is_unique, default_value \
+        "SELECT id, name, field_type, nullable, is_unique, default_value, description, agent_hint \
          FROM ochna_fields WHERE collection_id = $1 ORDER BY position",
     )
     .bind(id)
@@ -154,8 +161,9 @@ pub async fn insert_collection(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO ochna_collections \
-           (id, name, table_name, created_version, updated_version, mode, infer_attributes, max_attributes) \
-         VALUES ($1, $2, $3, $4, $4, $5, $6, $7)",
+           (id, name, table_name, created_version, updated_version, mode, infer_attributes, \
+            max_attributes, description, agent_hint) \
+         VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9)",
     )
     .bind(def.id)
     .bind(&def.name)
@@ -164,17 +172,29 @@ pub async fn insert_collection(
     .bind(def.mode.as_str())
     .bind(def.flex.infer_attributes)
     .bind(i32::try_from(def.flex.max_attributes).unwrap_or(i32::MAX))
+    .bind(&def.description)
+    .bind(&def.agent_hint)
     .execute(conn)
     .await?;
     Ok(())
 }
 
-pub async fn touch_collection(conn: &mut PgConnection, id: Uuid, version: i64) -> Result<()> {
-    sqlx::query("UPDATE ochna_collections SET updated_version = $2 WHERE id = $1")
-        .bind(id)
-        .bind(version)
-        .execute(conn)
-        .await?;
+/// Record that a collection changed in `version` and store its annotations.
+pub async fn touch_collection(
+    conn: &mut PgConnection,
+    def: &CollectionDef,
+    version: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE ochna_collections SET updated_version = $2, description = $3, agent_hint = $4 \
+         WHERE id = $1",
+    )
+    .bind(def.id)
+    .bind(version)
+    .bind(&def.description)
+    .bind(&def.agent_hint)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -186,6 +206,8 @@ pub async fn update_flex_settings(conn: &mut PgConnection, def: &CollectionDef) 
     .bind(def.id)
     .bind(def.flex.infer_attributes)
     .bind(i32::try_from(def.flex.max_attributes).unwrap_or(i32::MAX))
+    .bind(&def.description)
+    .bind(&def.agent_hint)
     .execute(conn)
     .await?;
     Ok(())
@@ -222,12 +244,14 @@ pub async fn sync_fields(
         let pos = i32::try_from(pos).map_err(|_| Error::Internal("too many fields".into()))?;
         sqlx::query(
             "INSERT INTO ochna_fields \
-               (id, collection_id, name, position, field_type, nullable, is_unique, default_value) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+               (id, collection_id, name, position, field_type, nullable, is_unique, default_value, \
+                description, agent_hint) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (id) DO UPDATE SET \
                name = EXCLUDED.name, position = EXCLUDED.position, field_type = EXCLUDED.field_type, \
                nullable = EXCLUDED.nullable, is_unique = EXCLUDED.is_unique, \
-               default_value = EXCLUDED.default_value",
+               default_value = EXCLUDED.default_value, description = EXCLUDED.description, \
+               agent_hint = EXCLUDED.agent_hint",
         )
         .bind(f.id)
         .bind(collection_id)
@@ -237,6 +261,8 @@ pub async fn sync_fields(
         .bind(f.nullable)
         .bind(f.unique)
         .bind(default)
+        .bind(&f.description)
+        .bind(&f.agent_hint)
         .execute(&mut *conn)
         .await?;
     }

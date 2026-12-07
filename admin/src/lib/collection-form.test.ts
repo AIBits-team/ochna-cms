@@ -42,3 +42,30 @@ describe('toRequest', () => {
     });
   });
 });
+
+describe('annotations', () => {
+  it('are sent only when filled in, trimmed', () => {
+    const rows = [
+      newRow({ name: 'title', description: '  Headline ', agent_hint: '' }),
+      newRow({ name: 'body', type: 'text' })
+    ];
+    expect(toRequest('posts', rows, { description: ' Blog posts ', agent_hint: '   ' })).toEqual({
+      name: 'posts',
+      description: 'Blog posts',
+      fields: [
+        { name: 'title', type: 'string', nullable: false, unique: false, description: 'Headline' },
+        { name: 'body', type: 'text', nullable: false, unique: false }
+      ]
+    });
+  });
+
+  it('are limited in length', () => {
+    const long = 'x'.repeat(2001);
+    const row = newRow({ name: 'title', agent_hint: long });
+    const errors = validateForm('posts', [row], { description: long, agent_hint: '' });
+    expect(errors.notes).toMatch(/2000/);
+    expect(errors.rows[row.key]).toMatch(/Agent hint/);
+    expect(isValid(errors)).toBe(false);
+    expect(isValid(validateForm('posts', [newRow({ name: 'ok' })], { description: 'fine', agent_hint: '' }))).toBe(true);
+  });
+});

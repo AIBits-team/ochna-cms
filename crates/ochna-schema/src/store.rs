@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     field::{FieldDef, FieldType},
-    model::{CollectionDef, SchemaSnapshot},
+    model::{CollectionDef, CollectionMode, FlexSettings, SchemaSnapshot},
 };
 
 fn field_from_row(row: &sqlx::postgres::PgRow) -> Result<FieldDef> {
@@ -25,6 +25,22 @@ fn field_from_row(row: &sqlx::postgres::PgRow) -> Result<FieldDef> {
         nullable: row.try_get("nullable")?,
         unique: row.try_get("is_unique")?,
         default: default.map(Value::from),
+    })
+}
+
+fn collection_from_row(r: &sqlx::postgres::PgRow) -> Result<CollectionDef> {
+    let mode: String = r.try_get("mode")?;
+    let max: i32 = r.try_get("max_attributes")?;
+    Ok(CollectionDef {
+        id: r.try_get("id")?,
+        name: r.try_get("name")?,
+        mode: CollectionMode::parse(&mode)?,
+        flex: FlexSettings {
+            infer_attributes: r.try_get("infer_attributes")?,
+            max_attributes: u32::try_from(max)
+                .map_err(|_| Error::Internal("registry holds a negative max_attributes".into()))?,
+        },
+        fields: Vec::new(),
     })
 }
 
@@ -59,19 +75,17 @@ pub async fn load_snapshot_in(conn: &mut PgConnection) -> Result<SchemaSnapshot>
         .fetch_one(&mut *conn)
         .await?;
 
-    let coll_rows = sqlx::query("SELECT id, name FROM ochna_collections ORDER BY name")
-        .fetch_all(&mut *conn)
-        .await?;
+    let coll_rows = sqlx::query(
+        "SELECT id, name, mode, infer_attributes, max_attributes FROM ochna_collections ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     let mut collections: Vec<CollectionDef> = Vec::with_capacity(coll_rows.len());
     let mut index: HashMap<Uuid, usize> = HashMap::new();
     for r in &coll_rows {
-        let id: Uuid = r.try_get("id")?;
-        index.insert(id, collections.len());
-        collections.push(CollectionDef {
-            id,
-            name: r.try_get("name")?,
-            fields: Vec::new(),
-        });
+        let def = collection_from_row(r)?;
+        index.insert(def.id, collections.len());
+        collections.push(def);
     }
 
     let field_rows = sqlx::query(
@@ -91,14 +105,17 @@ pub async fn load_snapshot_in(conn: &mut PgConnection) -> Result<SchemaSnapshot>
 
 /// Load one collection by name through an open transaction/connection.
 pub async fn load_collection(conn: &mut PgConnection, name: &str) -> Result<Option<CollectionDef>> {
-    let Some(row) = sqlx::query("SELECT id, name FROM ochna_collections WHERE name = $1")
-        .bind(name)
-        .fetch_optional(&mut *conn)
-        .await?
+    let Some(row) = sqlx::query(
+        "SELECT id, name, mode, infer_attributes, max_attributes FROM ochna_collections WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(None);
     };
-    let id: Uuid = row.try_get("id")?;
+    let mut def = collection_from_row(&row)?;
+    let id = def.id;
     let rows = sqlx::query(
         "SELECT id, name, field_type, nullable, is_unique, default_value \
          FROM ochna_fields WHERE collection_id = $1 ORDER BY position",
@@ -106,15 +123,11 @@ pub async fn load_collection(conn: &mut PgConnection, name: &str) -> Result<Opti
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
-    let fields = rows
+    def.fields = rows
         .iter()
         .map(field_from_row)
         .collect::<Result<Vec<_>>>()?;
-    Ok(Some(CollectionDef {
-        id,
-        name: row.try_get("name")?,
-        fields,
-    }))
+    Ok(Some(def))
 }
 
 /// Bump the single global version counter and return the new version.
@@ -149,13 +162,17 @@ pub async fn insert_collection(
     version: i64,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO ochna_collections (id, name, table_name, created_version, updated_version) \
-         VALUES ($1, $2, $3, $4, $4)",
+        "INSERT INTO ochna_collections \
+           (id, name, table_name, created_version, updated_version, mode, infer_attributes, max_attributes) \
+         VALUES ($1, $2, $3, $4, $4, $5, $6, $7)",
     )
     .bind(def.id)
     .bind(&def.name)
     .bind(def.table_name())
     .bind(version)
+    .bind(def.mode.as_str())
+    .bind(def.flex.infer_attributes)
+    .bind(i32::try_from(def.flex.max_attributes).unwrap_or(i32::MAX))
     .execute(conn)
     .await?;
     Ok(())
@@ -167,6 +184,19 @@ pub async fn touch_collection(conn: &mut PgConnection, id: Uuid, version: i64) -
         .bind(version)
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+/// Store the flex settings of a collection.
+pub async fn update_flex_settings(conn: &mut PgConnection, def: &CollectionDef) -> Result<()> {
+    sqlx::query(
+        "UPDATE ochna_collections SET infer_attributes = $2, max_attributes = $3 WHERE id = $1",
+    )
+    .bind(def.id)
+    .bind(def.flex.infer_attributes)
+    .bind(i32::try_from(def.flex.max_attributes).unwrap_or(i32::MAX))
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

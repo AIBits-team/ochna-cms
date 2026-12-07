@@ -1,0 +1,303 @@
+//! Flex collections in the server: the connection to the flex database, the
+//! mirror of schema changes into flex attributes, and the startup repair.
+//!
+//! The main registry (`ochna_collections` / `ochna_fields`) stays the source of
+//! truth for a flex collection's *declared* fields; each declared field is
+//! mirrored as an attribute of the same name in the flex database
+//! (ADR-008, `docs/flex.md`). The mirror runs inside the registry transaction
+//! (see [`ochna_schema::FlexHook`]), so a flex change that is refused rolls the
+//! registry change back.
+
+use std::sync::Arc;
+
+use ochna_core::{Error, Result};
+use ochna_flex::{AttributePatch, AttributeSpec, CollectionOptions, FlexConfig, FlexStore};
+use ochna_query::QueryError;
+use ochna_schema::{Change, CollectionDef, FieldDef, FlexHook, HookFuture, SchemaSnapshot};
+use serde_json::Value as Json;
+use tracing::{info, warn};
+
+/// The node's connection to the flex database.
+pub struct FlexRuntime {
+    store: FlexStore,
+}
+
+impl FlexRuntime {
+    /// Connect (running the flex migrations unless configured otherwise) and
+    /// start the registry listener, so a registry change made by any node
+    /// clears this node's cache at once.
+    pub async fn connect(cfg: &FlexConfig) -> Result<Arc<FlexRuntime>> {
+        let pool = ochna_flex::connect(cfg).await?;
+        let store = FlexStore::new(pool, cfg.registry_ttl);
+        store
+            .listen()
+            .await
+            .map_err(|e| Error::Config(format!("flex registry listener: {e}")))?;
+        Ok(Arc::new(FlexRuntime { store }))
+    }
+
+    /// Use an existing store (tests, embedding).
+    pub fn from_store(store: FlexStore) -> Arc<FlexRuntime> {
+        Arc::new(FlexRuntime { store })
+    }
+
+    pub fn store(&self) -> &FlexStore {
+        &self.store
+    }
+
+    /// Bring the flex database up to what the registry declares, for every flex
+    /// collection of `snapshot`: create what is missing (collections,
+    /// attributes) and align the settings. Deliberately **non-destructive**:
+    /// nothing is retired, retyped or renamed, and a difference in an existing
+    /// attribute is only logged. It repairs a mirror that did not complete (for
+    /// example when the registry commit failed after the flex side committed,
+    /// or the flex database was restored from an older backup).
+    pub async fn reconcile(&self, snapshot: &SchemaSnapshot) -> Result<()> {
+        for def in snapshot.collections.values().filter(|c| c.is_flex()) {
+            self.reconcile_collection(def).await.map_err(map_query)?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_collection(
+        &self,
+        def: &CollectionDef,
+    ) -> std::result::Result<(), QueryError> {
+        let meta = match self.store.fresh_registry(&def.name).await {
+            Ok(m) => m,
+            Err(QueryError::UnknownCollection(_)) => {
+                warn!(collection = %def.name, "flex collection missing in the flex database; creating it");
+                create_collection(&self.store, def).await?;
+                self.store.fresh_registry(&def.name).await?
+            }
+            Err(e) => return Err(e),
+        };
+        if meta.infer_attributes != def.flex.infer_attributes
+            || meta.max_attributes != def.flex.max_attributes
+        {
+            self.store
+                .update_collection(
+                    &def.name,
+                    Some(def.flex.infer_attributes),
+                    Some(def.flex.max_attributes),
+                )
+                .await?;
+        }
+        for f in &def.fields {
+            match meta.attribute(&f.name) {
+                None => {
+                    info!(collection = %def.name, field = %f.name, "defining the missing flex attribute");
+                    self.store.define_attribute(&def.name, spec_of(f)).await?;
+                }
+                Some(a) => {
+                    let spec = spec_of(f);
+                    if a.value_type != spec.value_type
+                        || a.required != spec.required
+                        || a.default != spec.default
+                    {
+                        warn!(
+                            collection = %def.name,
+                            field = %f.name,
+                            "flex attribute differs from the declared field; not changed by the startup repair"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The attribute that mirrors a declared field.
+fn spec_of(f: &FieldDef) -> AttributeSpec {
+    AttributeSpec {
+        name: f.name.clone(),
+        value_type: f.field_type,
+        required: !f.nullable,
+        default: f.default.clone().filter(|d| !d.is_null()).map(Json::from),
+    }
+}
+
+fn patch_of(f: &FieldDef) -> AttributePatch {
+    let spec = spec_of(f);
+    AttributePatch {
+        name: None,
+        value_type: Some(spec.value_type),
+        required: Some(spec.required),
+        default: Some(spec.default),
+    }
+}
+
+/// Create the flex collection for `def` with its settings and attributes. A
+/// flex collection of that name that already exists is a leftover (the main
+/// registry says the name is free), so it is replaced.
+async fn create_collection(
+    store: &FlexStore,
+    def: &CollectionDef,
+) -> std::result::Result<(), QueryError> {
+    let opts = CollectionOptions {
+        infer_attributes: def.flex.infer_attributes,
+        projection: true,
+    };
+    match store.create_collection(&def.name, opts).await {
+        Ok(_) => {}
+        Err(QueryError::Conflict { .. }) => {
+            warn!(collection = %def.name, "replacing a leftover flex collection of the same name");
+            store.drop_collection(&def.name).await?;
+            store.create_collection(&def.name, opts).await?;
+        }
+        Err(e) => return Err(e),
+    }
+    store
+        .update_collection(&def.name, None, Some(def.flex.max_attributes))
+        .await?;
+    for f in &def.fields {
+        store.define_attribute(&def.name, spec_of(f)).await?;
+    }
+    Ok(())
+}
+
+/// Define the attribute for `f`, or adopt an existing one of that name (for
+/// example one inferred earlier) by aligning it with the declared field.
+async fn ensure_attribute(
+    store: &FlexStore,
+    collection: &str,
+    f: &FieldDef,
+) -> std::result::Result<(), QueryError> {
+    let meta = store.fresh_registry(collection).await?;
+    if meta.attribute(&f.name).is_some() {
+        store
+            .alter_attribute(collection, &f.name, patch_of(f))
+            .await?;
+    } else {
+        store.define_attribute(collection, spec_of(f)).await?;
+    }
+    Ok(())
+}
+
+async fn mirror(
+    store: &FlexStore,
+    change: &Change,
+    new: Option<&CollectionDef>,
+) -> std::result::Result<(), QueryError> {
+    match change {
+        Change::CreateCollection(_) => {
+            if let Some(def) = new {
+                create_collection(store, def).await?;
+            }
+        }
+        Change::DropCollection { collection } => match store.drop_collection(collection).await {
+            // Nothing to drop (never mirrored, or already gone).
+            Ok(()) | Err(QueryError::UnknownCollection(_)) => {}
+            Err(e) => return Err(e),
+        },
+        Change::AddField { collection, field } => {
+            if let Some(f) = new.and_then(|d| d.field(&field.name)) {
+                ensure_attribute(store, collection, f).await?;
+            }
+        }
+        Change::UpdateField {
+            collection,
+            field,
+            patch,
+        } => {
+            let target = patch.name.as_deref().unwrap_or(field);
+            let Some(f) = new.and_then(|d| d.field(target)) else {
+                return Ok(());
+            };
+            let meta = store.fresh_registry(collection).await?;
+            if meta.attribute(field).is_some() {
+                let mut p = patch_of(f);
+                p.name = patch.name.clone();
+                store.alter_attribute(collection, field, p).await?;
+            } else {
+                // The attribute went missing (an interrupted earlier mirror):
+                // define it as the registry now declares it.
+                ensure_attribute(store, collection, f).await?;
+            }
+        }
+        Change::DropField { collection, field } => {
+            match store.retire_attribute(collection, field).await {
+                Ok(()) | Err(QueryError::UnknownField { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Change::UpdateCollection { collection, patch } => {
+            store
+                .update_collection(collection, patch.infer_attributes, patch.max_attributes)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+impl FlexHook for FlexRuntime {
+    fn apply<'a>(
+        &'a self,
+        change: &'a Change,
+        _old: Option<&'a CollectionDef>,
+        new: Option<&'a CollectionDef>,
+    ) -> HookFuture<'a> {
+        Box::pin(async move { mirror(&self.store, change, new).await.map_err(map_query) })
+    }
+}
+
+/// A flex failure as a schema-layer error (so the schema API answers it like
+/// any other refused change).
+fn map_query(e: QueryError) -> Error {
+    match e {
+        QueryError::Conflict { message, .. } => Error::conflict(message),
+        QueryError::UnknownCollection(_) | QueryError::UnknownField { .. } => {
+            Error::not_found(e.to_string())
+        }
+        QueryError::Database(e) => Error::Database(e),
+        QueryError::Internal(m) => Error::Internal(m),
+        other => Error::validation(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ochna_core::Value;
+    use ochna_schema::FieldType;
+
+    use super::*;
+
+    #[test]
+    fn a_field_maps_to_an_attribute() {
+        let mut f = FieldDef::new("views", FieldType::Integer);
+        f.nullable = false;
+        f.default = Some(Value::from(serde_json::json!(0)));
+        let s = spec_of(&f);
+        assert_eq!(s.name, "views");
+        assert!(s.required);
+        assert_eq!(s.default, Some(serde_json::json!(0)));
+        let p = patch_of(&f);
+        assert_eq!(p.value_type, Some(FieldType::Integer));
+        assert_eq!(p.required, Some(true));
+        assert_eq!(p.default, Some(Some(serde_json::json!(0))));
+        assert!(p.name.is_none());
+
+        let n = spec_of(&FieldDef::new("note", FieldType::Text));
+        assert!(!n.required && n.default.is_none());
+    }
+
+    #[test]
+    fn flex_errors_keep_their_class() {
+        assert!(matches!(
+            map_query(QueryError::Conflict {
+                constraint: None,
+                message: "x".into()
+            }),
+            Error::Conflict(_)
+        ));
+        assert!(matches!(
+            map_query(QueryError::LimitExceeded("x".into())),
+            Error::Validation(_)
+        ));
+        assert!(matches!(
+            map_query(QueryError::UnknownCollection("x".into())),
+            Error::NotFound(_)
+        ));
+    }
+}

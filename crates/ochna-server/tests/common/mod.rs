@@ -77,6 +77,17 @@ impl TestDb {
         }
     }
 
+    /// URL of this database (the test URL with the database name replaced).
+    pub fn url(&self) -> String {
+        let url = test_url();
+        let (head, query) = match url.split_once('?') {
+            Some((h, q)) => (h.to_string(), format!("?{q}")),
+            None => (url, String::new()),
+        };
+        let (base, _) = head.rsplit_once('/').expect("TEST_DATABASE_URL has a path");
+        format!("{base}/{}{query}", self.name)
+    }
+
     /// A new pool on this database (each node gets its own, like separate processes).
     pub async fn pool(&self, max: u32) -> PgPool {
         PgPoolOptions::new()
@@ -364,6 +375,9 @@ pub fn list_uri(collection: &str, filter: &Value, extra: &str) -> String {
 /// collections, roles and users through the public API.
 pub struct Env {
     pub db: TestDb,
+    /// The flex database (a second database in the same server), when the
+    /// environment was created with [`Env::with_flex`].
+    pub flex_db: Option<TestDb>,
     pub node: Node,
     pub admin: Client,
     pub anon: Client,
@@ -374,20 +388,43 @@ impl Env {
     pub async fn new() -> Env {
         let db = TestDb::create().await;
         let node = db.node("n1").await;
-        Env::from_parts(db, node).await
+        Env::from_parts(db, None, node).await
     }
 
     pub async fn with_options(opts: ServerOptions) -> Env {
         let db = TestDb::create().await;
         let node = db.node_opts("n1", SyncConfig::default(), opts).await;
-        Env::from_parts(db, node).await
+        Env::from_parts(db, None, node).await
     }
 
-    async fn from_parts(db: TestDb, node: Node) -> Env {
+    /// Like [`Env::new`] with a flex database configured (flex collections work).
+    pub async fn with_flex() -> Env {
+        Env::with_flex_options(test_options()).await
+    }
+
+    pub async fn with_flex_options(mut opts: ServerOptions) -> Env {
+        let db = TestDb::create().await;
+        let flex_db = TestDb::create().await;
+        opts.flex = Some(ochna_flex::FlexConfig::new(flex_db.url()));
+        let node = db.node_opts("n1", SyncConfig::default(), opts).await;
+        Env::from_parts(db, Some(flex_db), node).await
+    }
+
+    /// A pool on the flex database (panics when there is none).
+    pub async fn flex_pool(&self) -> PgPool {
+        self.flex_db
+            .as_ref()
+            .expect("environment without a flex database")
+            .pool(2)
+            .await
+    }
+
+    async fn from_parts(db: TestDb, flex_db: Option<TestDb>, node: Node) -> Env {
         let admin = Client::admin(&node).await;
         let anon = Client::new(&node);
         Env {
             db,
+            flex_db,
             node,
             admin,
             anon,
@@ -396,9 +433,14 @@ impl Env {
     }
 
     pub async fn cleanup(self) {
-        let Env { db, node, .. } = self;
+        let Env {
+            db, node, flex_db, ..
+        } = self;
         drop(node);
         db.cleanup().await;
+        if let Some(f) = flex_db {
+            f.cleanup().await;
+        }
     }
 
     fn next(&self) -> usize {

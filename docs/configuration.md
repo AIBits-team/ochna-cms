@@ -30,14 +30,17 @@ For a first run you only need `DATABASE_URL` and either `OCHNA_JWT_SECRET` or
 
 ### Flex service database
 
-The Flex (EAV) storage engine (`crates/ochna-flex`, [ADR-008](adr/008-flex-eav-service.md)) uses
-**its own PostgreSQL database**, separate from `DATABASE_URL`. It is a library today: `ochna-server`
-does not start it yet, so these variables are read by `ochna_flex::FlexConfig::from_env()` (embedding
-applications, the future Flex service role), not by the current server binary.
+Flex collections (`"mode": "flex"`, [flex.md](flex.md), [ADR-008](adr/008-flex-eav-service.md)) are stored by the EAV engine
+(`crates/ochna-flex`) in **its own PostgreSQL database**, separate from `DATABASE_URL`. Flex is **opt-in**: the server opens the
+flex pool at startup only when `OCHNA_FLEX_DATABASE_URL` is set (an empty value counts as unset; the other `OCHNA_FLEX_*`
+variables alone do not enable it, but are validated, with a startup error, once the URL is set). Without it, typed collections work
+as always, creating a flex collection is `422 flex_not_configured`, and the items of an existing flex collection (registry shared
+with a node that has flex) answer `503 flex_unavailable` on this node. The flex migrations are applied at startup
+(`OCHNA_FLEX_MIGRATE`). All nodes of a deployment should be configured alike.
 
 | Variable | Default | Meaning |
 | -------- | ------- | ------- |
-| `OCHNA_FLEX_DATABASE_URL` | **required** | URL of the flex database (TCP or Unix socket, see below). The role needs permission to create tables (`flex_*`) and to use `LISTEN`/`NOTIFY`. Do not point it at the main database: both use the `_sqlx_migrations` table with different migration histories. |
+| `OCHNA_FLEX_DATABASE_URL` | unset (flex off) | URL of the flex database (TCP or Unix socket, see below). The role needs permission to create tables (`flex_*`) and to use `LISTEN`/`NOTIFY`. Do not point it at the main database: both use the `_sqlx_migrations` table with different migration histories. |
 | `OCHNA_FLEX_DB_MAX_CONNECTIONS` | `10` | Pool size (at least 1). |
 | `OCHNA_FLEX_REGISTRY_TTL_MS` | `5000` | How long a node serves reads from its cached attribute registry before reloading it. A registry change made through any node also clears the cache at once on nodes that run the registry listener (`FlexStore::listen`); writes never rely on the cache (they compare `schema_version` under a row lock). |
 | `OCHNA_FLEX_MIGRATE` | `true` | Apply the embedded flex migrations at connect time. `false` for a role without DDL rights, after an administrator ran them. |

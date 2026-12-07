@@ -8,6 +8,7 @@ pub mod encode;
 pub mod envelope;
 pub mod fault;
 pub mod names;
+pub mod parity;
 pub mod service;
 pub mod types;
 pub mod writer;

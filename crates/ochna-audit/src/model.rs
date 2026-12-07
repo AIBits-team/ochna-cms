@@ -31,7 +31,7 @@ pub const SCHEMA_COLLECTION: &str = "$schema";
 pub enum ActorKind {
     /// A signed-in user (JWT).
     User,
-    /// An AI agent account (Phase 2.5; not produced yet, see [`Actor::from_accountability`]).
+    /// An AI agent account acting for its owner (ADR-010).
     Agent,
     /// A static API token.
     Token,
@@ -108,19 +108,18 @@ impl Actor {
 
     /// The actor behind a request.
     ///
-    /// `Accountability` cannot tell today whether a user authenticated with a
-    /// JWT or with one of their API tokens (both resolve to the token owner's
-    /// `user_id`), so both are recorded as [`ActorKind::User`].
-    ///
-    /// TODO(phase-2.5 agent accounts): when `Accountability` carries the
-    /// principal kind (agent id + the user it acts for, or the API token id),
-    /// map it here to [`ActorKind::Agent`] / [`ActorKind::Token`] with
-    /// `on_behalf_of` set. This is the only place that needs to change.
+    /// A user's JWT and their API tokens both resolve to the user, so both are
+    /// recorded as [`ActorKind::User`]. An agent (ADR-010) is recorded as
+    /// [`ActorKind::Agent`] with `on_behalf_of` set to its owner.
     pub fn from_accountability(who: &Accountability) -> Actor {
-        if who.is_anonymous() {
-            Actor::anonymous()
-        } else {
-            Actor::user(who.user_id)
+        match who.actor() {
+            ochna_auth::Actor::Anonymous => Actor::anonymous(),
+            ochna_auth::Actor::User { id } => Actor::user(id),
+            ochna_auth::Actor::Agent { id, owner } => Actor {
+                kind: ActorKind::Agent,
+                id,
+                on_behalf_of: Some(owner),
+            },
         }
     }
 }
@@ -314,6 +313,25 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actor_from_agent_accountability() {
+        let owner = Uuid::new_v4();
+        let agent = Uuid::new_v4();
+        assert_eq!(
+            Actor::from_accountability(&Accountability::anonymous()).kind,
+            ActorKind::Anonymous
+        );
+        let user = Accountability::user(owner, None, false, true);
+        assert_eq!(Actor::from_accountability(&user), Actor::user(owner));
+        let mut who = Accountability::user(owner, None, false, true);
+        who.agent_id = Some(agent);
+        who.on_behalf_of = Some(owner);
+        let a = Actor::from_accountability(&who);
+        assert_eq!(a.kind, ActorKind::Agent);
+        assert_eq!(a.id, agent);
+        assert_eq!(a.on_behalf_of, Some(owner));
+    }
 
     #[test]
     fn action_names() {

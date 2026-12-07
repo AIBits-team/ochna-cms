@@ -15,7 +15,9 @@
 //! * a caller without a role (anonymous) gets the Public permissions, i.e. rows
 //!   with `role_id IS NULL`;
 //! * there is no implicit inheritance from Public to authenticated roles;
-//! * the engine is fail-closed: before the first load it denies non-admins.
+//! * the engine is fail-closed: before the first load it denies non-admins;
+//! * an agent gets the **intersection** of its owner's role and its cap role
+//!   (see [`PolicySnapshot::resolve`] and ADR-010).
 //!
 //! The `filter` is opaque JSON in the Ochna filter language. This crate never
 //! interprets it; the query crate combines it with the caller's own filter.
@@ -171,19 +173,93 @@ impl PolicySnapshot {
     }
 
     /// See the module documentation for the rules.
+    ///
+    /// For an agent ([`Accountability::agent_id`] set) the result is the
+    /// intersection of two sides, the owner's role and the agent's cap role:
+    ///
+    /// * the action is allowed only if both sides allow it;
+    /// * `fields` is the intersection (in the owner's order);
+    /// * `filter` and `validation` are the `_and` of both sides;
+    /// * `presets` are the owner's, then the cap's applied on top (the cap
+    ///   wins on a conflicting key).
+    ///
+    /// A side with `admin_access` allows everything, except that an admin
+    /// owner counts as unrestricted only when the agent has a cap role: an
+    /// admin-owned agent without a cap gets just the stored rows of the
+    /// owner's role (normally none). The agent is a full admin only when both
+    /// the owner's role and the cap role have `admin_access`. A cap of `None`
+    /// adds no restriction for a non-admin owner. An agent caller without its
+    /// [`AgentCap`](crate::AgentCap) is denied.
     pub fn resolve(
         &self,
         who: &Accountability,
         collection: &str,
         action: Action,
     ) -> Option<ResolvedPermission> {
-        if who.admin && !who.is_anonymous() {
+        if who.is_effective_admin() {
             return Some(ResolvedPermission::unrestricted());
         }
+        if who.agent_id.is_some() {
+            return self.resolve_agent(who, collection, action);
+        }
         // `who.role_id == None` is the Public role, which is stored as NULL.
+        self.stored(who.role_id, collection, action)
+    }
+
+    fn stored(
+        &self,
+        role_id: Option<Uuid>,
+        collection: &str,
+        action: Action,
+    ) -> Option<ResolvedPermission> {
         self.map
-            .get(&(who.role_id, collection.to_string(), action))
+            .get(&(role_id, collection.to_string(), action))
             .map(ResolvedPermission::from)
+    }
+
+    fn resolve_agent(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+    ) -> Option<ResolvedPermission> {
+        let cap = who.agent_cap.as_ref()?;
+        let owner_side = if cap.owner_admin && cap.cap_role_id.is_some() {
+            ResolvedPermission::unrestricted()
+        } else {
+            self.stored(who.role_id, collection, action)?
+        };
+        let cap_side = match cap.cap_role_id {
+            None => ResolvedPermission::unrestricted(),
+            Some(_) if cap.cap_admin => ResolvedPermission::unrestricted(),
+            Some(role) => self.stored(Some(role), collection, action)?,
+        };
+        Some(intersect(owner_side, cap_side))
+    }
+}
+
+/// Both permissions at once: see [`PolicySnapshot::resolve`].
+pub fn intersect(a: ResolvedPermission, b: ResolvedPermission) -> ResolvedPermission {
+    let fields = match (a.fields, b.fields) {
+        (None, other) | (other, None) => other,
+        (Some(x), Some(y)) => Some(x.into_iter().filter(|f| y.contains(f)).collect()),
+    };
+    let and = |x: Option<Value>, y: Option<Value>| match (x, y) {
+        (None, other) | (other, None) => other,
+        (Some(x), Some(y)) => Some(json!({ "_and": [x, y] })),
+    };
+    let mut presets = match a.presets {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    if let Value::Object(m) = b.presets {
+        presets.extend(m);
+    }
+    ResolvedPermission {
+        fields,
+        filter: and(a.filter, b.filter),
+        validation: and(a.validation, b.validation),
+        presets: Value::Object(presets),
     }
 }
 
@@ -383,13 +459,7 @@ mod tests {
     }
 
     fn user(role: Option<Uuid>, admin: bool) -> Accountability {
-        Accountability {
-            user_id: Uuid::new_v4(),
-            role_id: role,
-            admin,
-            app_access: true,
-            ip: None,
-        }
+        Accountability::user(Uuid::new_v4(), role, admin, true)
     }
 
     #[test]
@@ -569,6 +639,160 @@ mod tests {
         );
         // ...while new requests see the new state.
         assert!(!e.is_allowed(&user(Some(role), false), "a", Action::Read));
+    }
+
+    fn agent(
+        owner_role: Option<Uuid>,
+        owner_admin: bool,
+        cap: Option<Uuid>,
+        cap_admin: bool,
+    ) -> Accountability {
+        let owner = Uuid::new_v4();
+        Accountability {
+            agent_id: Some(Uuid::new_v4()),
+            on_behalf_of: Some(owner),
+            autonomy: Some(crate::AutonomyLevel::Draft),
+            agent_cap: Some(crate::AgentCap {
+                owner_admin,
+                cap_role_id: cap,
+                cap_admin,
+            }),
+            ..Accountability::user(owner, owner_role, owner_admin && cap_admin, true)
+        }
+    }
+
+    #[test]
+    fn agent_action_matrix_needs_both_roles() {
+        let (owner, cap) = (Uuid::new_v4(), Uuid::new_v4());
+        let snap = PolicySnapshot::new(vec![
+            // both allow read
+            rec(Some(owner), "a", Action::Read, None, None),
+            rec(Some(cap), "a", Action::Read, None, None),
+            // owner allows update, cap does not
+            rec(Some(owner), "a", Action::Update, None, None),
+            // cap allows delete, owner does not
+            rec(Some(cap), "a", Action::Delete, None, None),
+        ]);
+        let ag = agent(Some(owner), false, Some(cap), false);
+        assert!(snap.resolve(&ag, "a", Action::Read).is_some());
+        assert!(snap.resolve(&ag, "a", Action::Update).is_none());
+        assert!(snap.resolve(&ag, "a", Action::Delete).is_none());
+        assert!(snap.resolve(&ag, "a", Action::Create).is_none());
+        // no cap: exactly the owner's role
+        let nocap = agent(Some(owner), false, None, false);
+        assert!(snap.resolve(&nocap, "a", Action::Update).is_some());
+        assert!(snap.resolve(&nocap, "a", Action::Delete).is_none());
+        // an agent without its cap information is denied everything
+        let mut broken = ag.clone();
+        broken.agent_cap = None;
+        assert!(snap.resolve(&broken, "a", Action::Read).is_none());
+    }
+
+    #[test]
+    fn agent_fields_filters_validation_presets_combine() {
+        let (owner, cap) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut o = rec(
+            Some(owner),
+            "p",
+            Action::Update,
+            Some(vec!["title", "body", "status"]),
+            Some(json!({"author": {"_eq": "$CURRENT_USER"}})),
+        );
+        o.validation = Some(json!({"title": {"_nempty": true}}));
+        o.presets = Some(json!({"status": "draft", "lang": "en"}));
+        let mut c = rec(
+            Some(cap),
+            "p",
+            Action::Update,
+            Some(vec!["body", "title", "secret"]),
+            Some(json!({"status": {"_neq": "published"}})),
+        );
+        c.validation = Some(json!({"body": {"_nnull": true}}));
+        c.presets = Some(json!({"status": "review"}));
+        let snap = PolicySnapshot::new(vec![o, c]);
+        let r = snap
+            .resolve(
+                &agent(Some(owner), false, Some(cap), false),
+                "p",
+                Action::Update,
+            )
+            .unwrap();
+        assert_eq!(r.fields, Some(vec!["title".into(), "body".into()]));
+        assert_eq!(
+            r.filter,
+            Some(json!({"_and": [
+                {"author": {"_eq": "$CURRENT_USER"}},
+                {"status": {"_neq": "published"}}
+            ]}))
+        );
+        assert_eq!(
+            r.validation,
+            Some(json!({"_and": [{"title": {"_nempty": true}}, {"body": {"_nnull": true}}]}))
+        );
+        assert_eq!(r.presets, json!({"status": "review", "lang": "en"}));
+    }
+
+    #[test]
+    fn intersect_edge_cases() {
+        let all = ResolvedPermission::unrestricted();
+        let none_fields = ResolvedPermission {
+            fields: Some(vec![]),
+            ..ResolvedPermission::unrestricted()
+        };
+        assert_eq!(intersect(all.clone(), all.clone()), all);
+        assert_eq!(
+            intersect(all.clone(), none_fields.clone()).fields,
+            Some(vec![])
+        );
+        assert_eq!(intersect(none_fields, all).fields, Some(vec![]));
+    }
+
+    #[test]
+    fn agents_are_admin_only_with_admin_owner_and_admin_cap() {
+        let (owner, cap) = (Uuid::new_v4(), Uuid::new_v4());
+        let snap = PolicySnapshot::new(vec![
+            rec(Some(cap), "a", Action::Read, Some(vec!["title"]), None),
+            rec(
+                Some(owner),
+                "a",
+                Action::Read,
+                Some(vec!["title", "body"]),
+                None,
+            ),
+        ]);
+        // admin owner + admin cap: unrestricted
+        let both = agent(Some(owner), true, Some(cap), true);
+        assert!(both.is_effective_admin());
+        assert!(
+            snap.resolve(&both, "zzz", Action::Delete)
+                .unwrap()
+                .is_unrestricted()
+        );
+        // admin owner + non-admin cap: the cap's permissions, not admin
+        let capped = agent(Some(owner), true, Some(cap), false);
+        assert!(!capped.is_effective_admin());
+        assert_eq!(
+            snap.resolve(&capped, "a", Action::Read).unwrap().fields,
+            Some(vec!["title".into()])
+        );
+        assert!(snap.resolve(&capped, "zzz", Action::Read).is_none());
+        // admin owner, no cap: only the owner role's stored rows (safe default)
+        let mut forged = agent(Some(owner), true, None, false);
+        forged.admin = true; // a forged flag does not help
+        assert!(!forged.is_effective_admin());
+        assert!(snap.resolve(&forged, "zzz", Action::Read).is_none());
+        assert_eq!(
+            snap.resolve(&forged, "a", Action::Read).unwrap().fields,
+            Some(vec!["title".into(), "body".into()])
+        );
+        // non-admin owner + admin cap: the owner's permissions, not admin
+        let owner_only = agent(Some(owner), false, Some(cap), true);
+        assert!(!owner_only.is_effective_admin());
+        assert_eq!(
+            snap.resolve(&owner_only, "a", Action::Read).unwrap().fields,
+            Some(vec!["title".into(), "body".into()])
+        );
+        assert!(snap.resolve(&owner_only, "zzz", Action::Read).is_none());
     }
 
     #[test]

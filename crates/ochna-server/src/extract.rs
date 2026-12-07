@@ -1,7 +1,8 @@
 //! Request extractors: the caller's [`Accountability`] and JSON / query
 //! parsing that reports problems in the API's error shape.
 //!
-//! Authorisation extractors ([`Auth`], [`Authed`], [`AppAccess`], [`Admin`])
+//! Authorisation extractors ([`Auth`], [`Authed`], [`AppAccess`], [`Admin`],
+//! [`HumanAdmin`])
 //! run before a body extractor when they come first in a handler's argument
 //! list, so an unauthenticated caller gets 401 rather than a body error.
 
@@ -104,6 +105,28 @@ impl FromRequestParts<AppState> for Admin {
         who.require_admin()
             .map_err(|_| ApiError::forbidden("administrator access is required"))?;
         Ok(Admin(who))
+    }
+}
+
+/// An administrator who is a person, not an agent. Used by the endpoints that
+/// manage identities, permissions, tokens and agents (ADR-010): even an agent
+/// whose owner and cap role are both admin roles may not change who can do
+/// what, mint credentials that escape its cap, or manage agents.
+pub struct HumanAdmin(pub Accountability);
+
+impl FromRequestParts<AppState> for HumanAdmin {
+    type Rejection = ApiError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Admin(who) = Admin::from_request_parts(parts, state).await?;
+        if who.is_agent() {
+            return Err(ApiError::forbidden(
+                "agents cannot manage users, roles, permissions, tokens or agents",
+            ));
+        }
+        Ok(HumanAdmin(who))
     }
 }
 

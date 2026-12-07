@@ -52,6 +52,8 @@ pub struct CollectionMeta {
     pub name: String,
     pub schema_version: i64,
     pub infer_attributes: bool,
+    /// Most live attributes the collection may have (declared + inferred).
+    pub max_attributes: u32,
     pub projection: bool,
     pub attributes: BTreeMap<String, AttributeDef>,
 }
@@ -69,7 +71,7 @@ pub(crate) fn parse_type(s: &str) -> Result<FieldType> {
 /// Load a collection and its live attributes in one statement (one snapshot).
 pub(crate) async fn load(conn: &mut PgConnection, name: &str) -> Result<Option<CollectionMeta>> {
     let rows = sqlx::query(
-        "SELECT c.schema_version, c.infer_attributes, c.projection, \
+        "SELECT c.schema_version, c.infer_attributes, c.max_attributes, c.projection, \
                 a.id, a.name, a.value_type, a.required, a.default_value, a.version, a.inferred \
          FROM flex_collections c \
          LEFT JOIN flex_attributes a ON a.collection = c.name AND a.retired_at IS NULL \
@@ -85,6 +87,8 @@ pub(crate) async fn load(conn: &mut PgConnection, name: &str) -> Result<Option<C
         name: name.to_string(),
         schema_version: first.try_get("schema_version")?,
         infer_attributes: first.try_get("infer_attributes")?,
+        max_attributes: u32::try_from(first.try_get::<i32, _>("max_attributes")?)
+            .map_err(|_| QueryError::Internal("registry holds a negative max_attributes".into()))?,
         projection: first.try_get("projection")?,
         attributes: BTreeMap::new(),
     };

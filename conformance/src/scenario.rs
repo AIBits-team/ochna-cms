@@ -1,0 +1,428 @@
+//! The protocol-neutral scenario format.
+//!
+//! A [`Scenario`] is plain Rust data: a [`Fixture`] (collections, roles with
+//! permissions, users, API tokens, seed rows) and a list of [`Step`]s. A step
+//! is either a *logical operation* ([`Op`], the type of the GraphQL parity
+//! helper, which says "list `article` where ..." without naming a protocol) run
+//! as one principal, or an administrator call that changes the world (a schema
+//! change, new permissions). The runner plays the same steps through REST,
+//! GraphQL, SOAP 1.1 and SOAP 1.2, each on its own fresh database, and
+//! compares the normalised outcomes.
+//!
+//! Row references. Seed rows get deterministic ids, and any string `"$row:<key>"`
+//! in an operation is replaced by the id of the seed row with that key;
+//! `"$user:<name>"` is the id of the fixture user. Results are normalised back
+//! to the same labels, so ids never make two protocols look different.
+
+use serde_json::Value as Json;
+
+pub use ochna_graphql::parity::{BulkTarget, ListOp, LogicalOp as Op};
+
+/// The four ways of reaching the node. SOAP 1.1 and 1.2 share an adapter but
+/// not their wire format, so both are run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Proto {
+    Rest,
+    GraphQl,
+    Soap11,
+    Soap12,
+}
+
+impl Proto {
+    pub const ALL: [Proto; 4] = [Proto::Rest, Proto::GraphQl, Proto::Soap11, Proto::Soap12];
+    /// Everything but the reference protocol.
+    pub const OTHERS: [Proto; 3] = [Proto::GraphQl, Proto::Soap11, Proto::Soap12];
+    pub const SOAP: [Proto; 2] = [Proto::Soap11, Proto::Soap12];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Proto::Rest => "REST",
+            Proto::GraphQl => "GraphQL",
+            Proto::Soap11 => "SOAP 1.1",
+            Proto::Soap12 => "SOAP 1.2",
+        }
+    }
+}
+
+// ----------------------------------------------------------------- fixture
+
+/// A collection created through `POST /schema/collections`.
+#[derive(Debug, Clone)]
+pub struct CollectionSpec {
+    pub name: &'static str,
+    /// The `fields` array of the request.
+    pub fields: Json,
+}
+
+/// A role and its permissions (`PUT /roles/{id}/permissions`). The name
+/// `public` configures the Public role instead of creating one.
+#[derive(Debug, Clone)]
+pub struct RoleSpec {
+    pub name: &'static str,
+    pub permissions: Json,
+}
+
+/// A user, logged in through `/auth/login` (a JWT principal).
+#[derive(Debug, Clone)]
+pub struct UserSpec {
+    pub name: &'static str,
+    /// A role of the fixture; `None` is a user without a role.
+    pub role: Option<&'static str>,
+}
+
+/// An API token (`ochna_pat_...`) of a fixture user, a principal of its own.
+#[derive(Debug, Clone)]
+pub struct TokenSpec {
+    pub name: &'static str,
+    pub user: &'static str,
+}
+
+/// A row present before the first step. Inserted directly into the table with
+/// a deterministic id (`"$row:<key>"`), so that ties in a sort break the same
+/// way in every run.
+#[derive(Debug, Clone)]
+pub struct SeedRow {
+    pub key: &'static str,
+    pub collection: &'static str,
+    /// Column values; `"$user:<name>"` strings are replaced by the user's id.
+    pub data: Json,
+}
+
+/// The state a scenario starts from.
+#[derive(Debug, Clone, Default)]
+pub struct Fixture {
+    pub collections: Vec<CollectionSpec>,
+    pub roles: Vec<RoleSpec>,
+    pub users: Vec<UserSpec>,
+    pub tokens: Vec<TokenSpec>,
+    pub seed: Vec<SeedRow>,
+}
+
+impl Fixture {
+    pub fn new() -> Fixture {
+        Fixture::default()
+    }
+
+    pub fn collection(mut self, name: &'static str, fields: Json) -> Self {
+        self.collections.push(CollectionSpec { name, fields });
+        self
+    }
+
+    pub fn role(mut self, name: &'static str, permissions: Json) -> Self {
+        self.roles.push(RoleSpec { name, permissions });
+        self
+    }
+
+    pub fn user(mut self, name: &'static str, role: Option<&'static str>) -> Self {
+        self.users.push(UserSpec { name, role });
+        self
+    }
+
+    pub fn token(mut self, name: &'static str, user: &'static str) -> Self {
+        self.tokens.push(TokenSpec { name, user });
+        self
+    }
+
+    pub fn row(mut self, key: &'static str, collection: &'static str, data: Json) -> Self {
+        self.seed.push(SeedRow {
+            key,
+            collection,
+            data,
+        });
+        self
+    }
+}
+
+// ------------------------------------------------------------------- steps
+
+/// What the reference protocol (REST) must answer. The other protocols are
+/// compared with REST, so this pins the scenario to the intended behaviour:
+/// all four protocols failing the same wrong way cannot pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expect {
+    /// Success, whatever the data.
+    Ok,
+    /// Success with `null` (a `get` of a missing or invisible row).
+    Null,
+    /// Success with this many rows.
+    Rows(usize),
+    /// Success with this `total_count`.
+    Total(u64),
+    /// This error code and HTTP status.
+    Err(&'static str, u16),
+}
+
+/// What a protocol is allowed to do differently, pinned exactly.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Alt {
+    /// It fails with this code and status instead.
+    Err(&'static str, u16),
+    /// The protocol cannot say this at all (its schema or types forbid it); no
+    /// request is sent.
+    NotExpressible,
+}
+
+/// A documented, by-design difference. The step still runs on that protocol
+/// and its outcome must be exactly `alt`: a divergence cannot hide a different
+/// bug, and one that stops happening is reported as stale.
+#[derive(Debug, Clone)]
+pub struct Divergence {
+    pub on: Vec<Proto>,
+    pub alt: Alt,
+    pub reason: &'static str,
+}
+
+/// A call made as the administrator that changes the world (never compared
+/// across protocols, it must simply succeed the same way in each run).
+#[derive(Debug, Clone)]
+pub struct Admin {
+    pub method: &'static str,
+    pub path: String,
+    pub body: Option<Json>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Op(Op),
+    Admin(Admin),
+}
+
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub label: &'static str,
+    /// `admin`, `anon`, a user name or a token name of the fixture.
+    pub who: &'static str,
+    pub action: Action,
+    pub expect: Expect,
+    pub diverge: Vec<Divergence>,
+}
+
+impl Step {
+    /// A logical operation run as `who`.
+    pub fn op(label: &'static str, who: &'static str, op: Op) -> Step {
+        Step {
+            label,
+            who,
+            action: Action::Op(op),
+            expect: Expect::Ok,
+            diverge: Vec::new(),
+        }
+    }
+
+    /// An administrator call; `expect` is checked against its HTTP status
+    /// (`Ok` = 2xx).
+    pub fn admin(
+        label: &'static str,
+        method: &'static str,
+        path: impl Into<String>,
+        body: Option<Json>,
+    ) -> Step {
+        Step {
+            label,
+            who: "admin",
+            action: Action::Admin(Admin {
+                method,
+                path: path.into(),
+                body,
+            }),
+            expect: Expect::Ok,
+            diverge: Vec::new(),
+        }
+    }
+
+    pub fn expect(mut self, e: Expect) -> Step {
+        self.expect = e;
+        self
+    }
+
+    pub fn fails(self, code: &'static str, status: u16) -> Step {
+        self.expect(Expect::Err(code, status))
+    }
+
+    pub fn diverges(mut self, on: &[Proto], alt: Alt, reason: &'static str) -> Step {
+        self.diverge.push(Divergence {
+            on: on.to_vec(),
+            alt,
+            reason,
+        });
+        self
+    }
+}
+
+/// One conformance scenario.
+#[derive(Debug, Clone)]
+pub struct Scenario {
+    /// Stable id, `group.name`.
+    pub id: &'static str,
+    pub title: &'static str,
+    pub fixture: Fixture,
+    pub steps: Vec<Step>,
+}
+
+impl Scenario {
+    pub fn new(id: &'static str, title: &'static str, fixture: Fixture) -> Scenario {
+        Scenario {
+            id,
+            title,
+            fixture,
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn step(mut self, s: Step) -> Scenario {
+        self.steps.push(s);
+        self
+    }
+
+    /// The group of the id (`list` for `list.sort`).
+    pub fn group(&self) -> &'static str {
+        self.id.split('.').next().unwrap_or(self.id)
+    }
+}
+
+// ---------------------------------------------------------------- builders
+
+/// Every field of the collection, system columns included. Expanded by the
+/// runner against the live schema (GraphQL has to name its fields); only use
+/// it for principals that may read everything.
+pub const ALL: &[&str] = &["*"];
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+/// `list` of a collection.
+pub fn list(collection: &str, fields: &[&str]) -> ListB {
+    ListB(ListOp {
+        collection: collection.into(),
+        fields: strings(fields),
+        ..ListOp::default()
+    })
+}
+
+/// Builder for a list operation.
+pub struct ListB(ListOp);
+
+impl ListB {
+    pub fn filter(mut self, f: Json) -> Self {
+        self.0.filter = Some(f);
+        self
+    }
+    /// Keys as in REST: `"-views"` is descending.
+    pub fn sort(mut self, keys: &[&str]) -> Self {
+        self.0.sort = keys
+            .iter()
+            .map(|k| match k.strip_prefix('-') {
+                Some(f) => ochna_query::SortSpec::desc(f),
+                None => ochna_query::SortSpec::asc(*k),
+            })
+            .collect();
+        self
+    }
+    pub fn limit(mut self, n: u32) -> Self {
+        self.0.limit = Some(n);
+        self
+    }
+    pub fn offset(mut self, n: u64) -> Self {
+        self.0.offset = Some(n);
+        self
+    }
+    pub fn count(mut self) -> Self {
+        self.0.total_count = true;
+        self
+    }
+    pub fn op(self) -> Op {
+        Op::List(self.0)
+    }
+}
+
+pub fn get(collection: &str, id: &str, fields: &[&str]) -> Op {
+    Op::Get {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+    }
+}
+
+pub fn create(collection: &str, fields: &[&str], data: Json) -> Op {
+    Op::Create {
+        collection: collection.into(),
+        fields: strings(fields),
+        data,
+    }
+}
+
+pub fn create_many(collection: &str, fields: &[&str], data: Vec<Json>) -> Op {
+    Op::CreateMany {
+        collection: collection.into(),
+        fields: strings(fields),
+        data,
+    }
+}
+
+pub fn update(collection: &str, id: &str, fields: &[&str], data: Json) -> Op {
+    Op::Update {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+        data,
+    }
+}
+
+pub fn update_keys(collection: &str, keys: &[&str], fields: &[&str], data: Json) -> Op {
+    Op::UpdateMany {
+        collection: collection.into(),
+        fields: strings(fields),
+        target: BulkTarget::Keys(keys.iter().map(|k| k.to_string()).collect()),
+        data,
+    }
+}
+
+pub fn update_where(collection: &str, filter: Json, fields: &[&str], data: Json) -> Op {
+    Op::UpdateMany {
+        collection: collection.into(),
+        fields: strings(fields),
+        target: BulkTarget::Filter(filter),
+        data,
+    }
+}
+
+pub fn delete(collection: &str, id: &str) -> Op {
+    Op::Delete {
+        collection: collection.into(),
+        id: id.into(),
+    }
+}
+
+pub fn delete_keys(collection: &str, keys: &[&str]) -> Op {
+    Op::DeleteMany {
+        collection: collection.into(),
+        target: BulkTarget::Keys(keys.iter().map(|k| k.to_string()).collect()),
+    }
+}
+
+pub fn delete_where(collection: &str, filter: Json) -> Op {
+    Op::DeleteMany {
+        collection: collection.into(),
+        target: BulkTarget::Filter(filter),
+    }
+}
+
+/// The collection an operation addresses.
+pub fn collection_of(op: &Op) -> &str {
+    match op {
+        Op::List(l) => &l.collection,
+        Op::Get { collection, .. }
+        | Op::Create { collection, .. }
+        | Op::CreateMany { collection, .. }
+        | Op::Update { collection, .. }
+        | Op::UpdateMany { collection, .. }
+        | Op::Delete { collection, .. }
+        | Op::DeleteMany { collection, .. } => collection,
+    }
+}
+
+/// Does the operation change data?
+pub fn is_write(op: &Op) -> bool {
+    !matches!(op, Op::List(_) | Op::Get { .. })
+}

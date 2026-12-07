@@ -58,7 +58,11 @@ relations between collections, the login throttle is per node, and the ADRs are 
 The remaining protocol adapters (GraphQL and SOAP; REST already exists from Phase 1), the `conformance/` suite, and the
 Flex (EAV) service with hybrid collections (ADR-001).
 
-**Exit gate:** the three protocols agree on a conformance suite.
+**Exit gate:** the three protocols agree on a conformance suite. **Met** by `conformance/` (`just conformance`): every scenario of
+the suite (lists with every filter operator, sorting, paging and counts; get; create, update and delete, single and bulk; errors;
+permissions for the administrator, field-restricted, row-filtered and preset roles, the Public role and API tokens; live schema
+changes) runs through REST, GraphQL and SOAP 1.1/1.2 against an in-process node and PostgreSQL, and the normalised outcomes and database
+post-states must agree. The by-design differences are declared per step and listed in `conformance/REPORT.md`.
 
 Flex foundation (done) and flex collections in the server (done, [flex.md](flex.md)): `crates/ochna-flex` is the EAV storage engine of [ADR-008](adr/008-flex-eav-service.md) in its own
 database, with a versioned attribute registry, typed value tables, a JSONB projection, the filter language, sort, paging and
@@ -74,8 +78,8 @@ changes always need a person.
 
 | Item | State |
 | ---- | ----- |
-| Revisions and activity log (`ochna-audit`) | In progress |
-| Agent accounts with autonomy levels (`ochna-auth`) | In progress |
+| Revisions and activity log (`ochna-audit`, [ADR-009](adr/009-revisions-and-activity-log.md)) | Done: `crates/ochna-audit`, append-only activity log and per-item revisions recorded in the write's transaction for every protocol and every schema change, `/activity` and revision routes ([ADR-009](adr/009-revisions-and-activity-log.md)) - in review. |
+| Agent accounts with autonomy levels (`ochna-auth`, [ADR-010](adr/010-agent-principals.md)) | Done: agents in `ochna-auth` with an owner, an optional cap role (effective permissions are owner role intersected with the cap), an autonomy level (`suggest` < `draft` < `edit` < `publish`), pause/resume and short-lived `ochna_agt_` tokens; admin REST endpoints and an Agents page in the admin. Budgets are stored but not enforced yet. |
 | MCP server with read tools and schema annotations (`ochna-mcp`, [ADR-011](adr/011-mcp-server.md), [mcp.md](mcp.md)) | Done: stateless Streamable HTTP at `/mcp`, read-only tools and resources through the enforcement point, `description` / `agent_hint` annotations; `propose_changes` waits for change sets |
 | Change sets (`ochna-changeset`) | In progress |
 

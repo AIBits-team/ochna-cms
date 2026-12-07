@@ -73,6 +73,7 @@ omit the password from the URL.
 | `OCHNA_ACCESS_TOKEN_TTL_SECS` | `900` (15 minutes) | Lifetime of an access token (JWT). Must be greater than 0. |
 | `OCHNA_REFRESH_TOKEN_TTL_SECS` | `2592000` (30 days) | Lifetime of a refresh token. Must be greater than 0. |
 | `OCHNA_JWT_REVALIDATE` | `false` | `1`, `true`, `TRUE` or `yes` re-reads the user and role from the database on every JWT-authenticated request, so suspending a user or changing their role takes effect at once instead of when the access token expires. Costs one query per request. Any other value is `false`. |
+| `OCHNA_AGENT_TOKEN_TTL_SECS` | `86400` (24 hours) | Lifetime of an agent token (`ochna_agt_...`, [ADR-010](adr/010-agent-principals.md)) created without an explicit `expires_at`. Agent tokens are short-lived by default; an administrator can still give a token a later expiry when creating it. Must be greater than 0. Agent tokens are checked against the database on every request, so revoking one, pausing its agent or suspending its owner takes effect on the next request regardless of this value. |
 | `OCHNA_LOGIN_MAX_FAILURES` | `5` | Failed logins allowed (per email and client address, counted in memory of each node) before throttling starts. |
 | `OCHNA_LOGIN_BASE_DELAY_SECS` | `5` | First lockout after the limit is exceeded; it doubles with every further failure. During a lockout the API answers `429 too_many_attempts` with a `Retry-After` header. |
 | `OCHNA_LOGIN_MAX_DELAY_SECS` | `900` (15 minutes) | Upper bound of the lockout. |

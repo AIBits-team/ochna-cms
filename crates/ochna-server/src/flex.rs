@@ -223,6 +223,10 @@ async fn mirror(
             }
         }
         Change::UpdateCollection { collection, patch } => {
+            if patch.infer_attributes.is_none() && patch.max_attributes.is_none() {
+                // Annotations only: registry metadata, nothing to mirror.
+                return Ok(());
+            }
             store
                 .update_collection(collection, patch.infer_attributes, patch.max_attributes)
                 .await?;

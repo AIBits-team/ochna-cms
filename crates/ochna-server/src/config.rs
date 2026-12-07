@@ -79,6 +79,8 @@ pub struct ServerOptions {
     pub graphql: ochna_graphql::GraphqlOptions,
     /// The SOAP adapter (`OCHNA_SOAP_*`).
     pub soap: ochna_soap::SoapConfig,
+    /// The MCP server (`OCHNA_MCP_*`).
+    pub mcp: ochna_mcp::McpOptions,
     /// The flex database (`OCHNA_FLEX_*`). `None`: flex collections are not
     /// available and creating one is refused.
     pub flex: Option<ochna_flex::FlexConfig>,
@@ -94,6 +96,7 @@ impl ServerOptions {
             admin: None,
             graphql: ochna_graphql::GraphqlOptions::default(),
             soap: ochna_soap::SoapConfig::default(),
+            mcp: ochna_mcp::McpOptions::default(),
             flex: None,
         }
     }
@@ -167,6 +170,9 @@ impl ServerOptions {
 
         let graphql = ochna_graphql::GraphqlOptions::from_lookup(&get).map_err(Error::Config)?;
         let soap = ochna_soap::SoapConfig::from_lookup(&get).map_err(Error::Config)?;
+        let mut mcp = ochna_mcp::McpOptions::from_lookup(&get).map_err(Error::Config)?;
+        // A JSON-RPC body is never larger than any other request body.
+        mcp.max_request_bytes = body_limit;
         // Flex is opt-in: only a configured database URL turns it on.
         let flex = match get("OCHNA_FLEX_DATABASE_URL").filter(|s| !s.trim().is_empty()) {
             Some(_) => Some(ochna_flex::FlexConfig::from_lookup(&get)?),
@@ -180,6 +186,7 @@ impl ServerOptions {
             admin,
             graphql,
             soap,
+            mcp,
             flex,
         })
     }

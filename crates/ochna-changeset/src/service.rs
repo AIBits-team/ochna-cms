@@ -594,13 +594,7 @@ impl ChangeSetService {
             }
             None => (false, false),
         };
-        Ok(Accountability {
-            user_id,
-            role_id: user.role_id,
-            admin,
-            app_access,
-            ip: None,
-        })
+        Ok(Accountability::user(user_id, user.role_id, admin, app_access))
     }
 }
 

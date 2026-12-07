@@ -26,6 +26,7 @@ fn who(role_id: Option<Uuid>, admin: bool) -> Accountability {
         admin,
         app_access: true,
         ip: None,
+        ..Default::default()
     }
 }
 

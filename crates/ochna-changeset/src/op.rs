@@ -120,6 +120,9 @@ impl From<&FieldPatchJson> for FieldPatch {
             nullable: p.nullable,
             unique: p.unique,
             default: p.default.clone(),
+            // Annotation edits through change sets are a follow-up.
+            description: None,
+            agent_hint: None,
         }
     }
 }

@@ -377,6 +377,61 @@ describe('administration', () => {
   });
 });
 
+describe('agents', () => {
+  it('are admin only', async () => {
+    expect(await code(editor.listAgents())).toBe('403 forbidden');
+    expect(await code(anon.listAgents())).toBe('401 unauthenticated');
+  });
+
+  it('crud, pause/resume, tokens that act for the owner and stop when revoked or paused', async () => {
+    const roles = await admin.listRoles();
+    const editorRole = roles.find((r) => r.name === 'Editor')!;
+    const owner = (await admin.listUsers()).find((u) => u.email === 'editor@example.com')!;
+    const a = await admin.createAgent({ name: 'Writer', owner_user_id: owner.id, cap_role_id: editorRole.id });
+    expect(a).toMatchObject({ name: 'Writer', status: 'active', autonomy_level: 'draft', cap_role_id: editorRole.id });
+    expect(await code(admin.createAgent({ name: 'x', autonomy_level: 'god' as never }))).toBe('422 validation_error');
+    expect(await code(admin.createAgent({ name: 'x', cap_role_id: 'nope' }))).toBe('404 not_found');
+    const u = await admin.updateAgent(a.id, { autonomy_level: 'edit', cap_role_id: null, max_runs_per_day: 3 });
+    expect(u).toMatchObject({ autonomy_level: 'edit', cap_role_id: null, max_runs_per_day: 3 });
+    expect((await admin.listAgents()).map((x) => x.name)).toEqual(['Writer']);
+
+    const t = await admin.createAgentToken(a.id, { name: 'run' });
+    expect(t.token).toMatch(/^ochna_agt_/);
+    expect(Date.parse(t.expires_at!) - Date.now()).toBeGreaterThan(23 * 3_600_000);
+    const listed = await admin.listAgentTokens(a.id);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).not.toHaveProperty('token');
+    const me = () => fakeBackendFetch('http://mock.test/users/me', { headers: { Authorization: `Bearer ${t.token}` } });
+    expect((await (await me()).json()).data.email).toBe('editor@example.com');
+
+    expect((await admin.pauseAgent(a.id)).status).toBe('paused');
+    expect((await me()).status).toBe(403);
+    expect((await admin.resumeAgent(a.id)).status).toBe('active');
+    expect((await me()).status).toBe(200);
+
+    await admin.revokeAgentToken(a.id, t.id);
+    await admin.revokeAgentToken(a.id, t.id); // idempotent
+    expect((await me()).status).toBe(401);
+    expect(await code(admin.createAgentToken(a.id, { name: 'x', expires_at: '2001-01-01T00:00:00Z' }))).toBe('422 invalid_input');
+
+    await admin.deleteAgent(a.id);
+    expect(await code(admin.listAgentTokens(a.id))).toBe('404 not_found');
+  });
+
+  it('an admin-owned agent is admin only with an admin cap role', async () => {
+    const roles = await admin.listRoles();
+    const adminRole = roles.find((r) => r.admin_access)!;
+    const plain = await admin.createAgent({ name: 'plain' });
+    const root = await admin.createAgent({ name: 'root', cap_role_id: adminRole.id });
+    const roleList = async (agentId: string) => {
+      const t = await admin.createAgentToken(agentId, { name: 'x' });
+      return (await fakeBackendFetch('http://mock.test/roles', { headers: { Authorization: `Bearer ${t.token}` } })).status;
+    };
+    expect(await roleList(plain.id)).toBe(403);
+    expect(await roleList(root.id)).toBe(200);
+  });
+});
+
 async function fetchJson(method: string, path: string, body: unknown, c: OchnaClient): Promise<Response> {
   return fakeBackendFetch(`http://mock.test${path}`, {
     method,

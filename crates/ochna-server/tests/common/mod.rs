@@ -410,6 +410,15 @@ impl Env {
         Env::from_parts(db, Some(flex_db), node).await
     }
 
+    /// A pool on the flex database (panics when there is none).
+    pub async fn flex_pool(&self) -> PgPool {
+        self.flex_db
+            .as_ref()
+            .expect("environment without a flex database")
+            .pool(2)
+            .await
+    }
+
     async fn from_parts(db: TestDb, flex_db: Option<TestDb>, node: Node) -> Env {
         let admin = Client::admin(&node).await;
         let anon = Client::new(&node);

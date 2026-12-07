@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { auth } from '#lib/stores/auth.svelte.ts';
   import { live } from '#lib/stores/live.svelte.ts';
 </script>
 
@@ -8,7 +9,7 @@
 
 <div class="title">
   <h1>Data model</h1>
-  <a class="btn" href="/collections/new">New collection</a>
+  {#if auth.isAdmin}<a class="btn" href="/collections/new">New collection</a>{/if}
 </div>
 
 {#if live.schemaError}
@@ -16,14 +17,17 @@
 {/if}
 
 {#if !live.schema}
-  {#if !live.schemaError}<p class="muted">Loading schema…</p>{/if}
+  {#if !live.schemaError}<p class="muted" role="status">Loading schema…</p>{/if}
 {:else if live.schema.collections.length === 0}
   <p class="card muted">No collections yet. Create the first one.</p>
 {:else}
   <div class="list">
     {#each live.schema.collections as col (col.name)}
       <section class="card" data-testid="collection" aria-labelledby="col-{col.name}">
-        <h2 id="col-{col.name}"><code>{col.name}</code></h2>
+        <div class="col-head">
+          <h2 id="col-{col.name}"><code>{col.name}</code></h2>
+          <a href="/content/{col.name}">Browse items</a>
+        </div>
         <table>
           <thead>
             <tr><th>Field</th><th>Type</th><th>Nullable</th><th>Unique</th><th>Default</th></tr>
@@ -62,6 +66,12 @@
     color: var(--accent-contrast);
     text-decoration: none;
     font-weight: 600;
+  }
+  .col-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--space-3);
   }
   .list {
     display: grid;

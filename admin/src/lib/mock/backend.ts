@@ -1,58 +1,151 @@
 /**
- * In-memory fake of the Ochna backend (phase 0 contract), exposed as a
+ * In-memory fake of the Ochna backend (docs/api-phase0.md + docs/api-phase1.md), exposed as a
  * fetch-compatible function so the real API client runs unchanged against it.
  *
- * Dev conveniences (documented in README):
- *  - collection names starting with `demo_rewrite_` get an extra rewrite step
- *  - collection names starting with `demo_destructive_` get a destructive step
+ * It implements the contract, not the storage: authentication (login, refresh rotation and
+ * reuse detection, logout, API tokens, a login throttle), the permission engine for items
+ * (field allow-lists, row filters, presets, validation), the filter language, roles, users,
+ * and the schema endpoints with migration plans. State lives in memory and resets on reload.
+ *
+ * Dev conveniences (documented in the README):
+ *  - collection names starting with `demo_rewrite_` / `demo_destructive_` get an extra
+ *    rewrite / destructive plan step
+ *  - `simulateRemoteChange()` bumps the schema version; `expireAccessTokens()` makes every
+ *    access token expire so the refresh path can be tried
  */
-import { FIELD_TYPES, type Collection, type Field, type PlanClass, type PlanStep } from '../api/types';
+import {
+  PERMISSION_ACTIONS,
+  type ApiToken,
+  type Collection,
+  type Field,
+  type Item,
+  type Permission,
+  type PermissionAction
+} from '../api/types';
+import {
+  QueryError,
+  checkFilter,
+  filterFieldNames,
+  matchesAst,
+  parseFilter,
+  resolveDeep,
+  sortItems,
+  type Ast,
+  type EvalContext,
+  type TypeMap
+} from './query';
+import {
+  COLLECTION_IDENT,
+  normaliseField,
+  planAddField,
+  planCreate,
+  planDropCollection,
+  planDropField,
+  planPatchField,
+  validateField,
+  worstClass,
+  type MockOperation
+} from './schema';
+import { MOCK_CREDENTIALS, buildSeed, type MockAccount, type MockRole } from './seed';
+
+export { MOCK_CREDENTIALS };
+
+/* -------------------------------------------------------------------- state */
+
+interface Session {
+  id: string;
+  userId: string;
+  revoked: boolean;
+}
+
+interface AccessToken {
+  userId: string;
+  sessionId: string;
+  expires: number;
+}
+
+interface StoredToken extends ApiToken {
+  secret: string;
+}
 
 interface MockState {
   version: number;
   nodeId: string;
   collections: Collection[];
+  items: Record<string, Item[]>;
+  roles: MockRole[];
+  permissions: Record<string, Permission[]>;
+  users: MockAccount[];
+  tokens: StoredToken[];
+  sessions: Map<string, Session>;
+  access: Map<string, AccessToken>;
+  /** refresh token -> session; `used` ones trigger reuse detection. */
+  refresh: Map<string, { sessionId: string; used: boolean; expires: number }>;
+  failures: Map<string, number[]>;
+  lockedUntil: Map<string, number>;
 }
 
-const SQL_TYPES: Record<string, string> = {
-  string: 'VARCHAR(255)',
-  text: 'TEXT',
-  integer: 'INTEGER',
-  bigint: 'BIGINT',
-  boolean: 'BOOLEAN',
-  decimal: 'NUMERIC(20, 6)',
-  timestamp: 'TIMESTAMPTZ',
-  uuid: 'UUID',
-  json: 'JSONB'
-};
+export interface MockOptions {
+  /** Artificial latency per request in ms (default 60; tests use 0). */
+  latencyMs?: number;
+  /** Failed logins per email before the throttle answers 429 (default 5). */
+  maxLoginFailures?: number;
+  /** How long the throttle lasts, in ms (default 15 000). */
+  lockoutMs?: number;
+  /** Access token lifetime in ms (default 15 minutes, like the server). */
+  accessTtlMs?: number;
+  /** Start without demo items. */
+  noItems?: boolean;
+}
 
-const IDENT = /^[a-z][a-z0-9_]*$/;
+const config = { latencyMs: 60, maxLoginFailures: 5, lockoutMs: 15_000, accessTtlMs: 15 * 60_000 };
+const REFRESH_TTL_MS = 30 * 24 * 3_600_000;
 
-function initialState(): MockState {
+let counter = 0;
+
+function uuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  counter += 1;
+  const hex = (n: number, w: number) => n.toString(16).padStart(w, '0');
+  return `${hex(Date.now() % 0xffffffff, 8)}-${hex(counter, 4)}-4000-8000-${hex(Math.floor(Math.random() * 0xffffffffffff), 12)}`;
+}
+
+function randomToken(len = 24): string {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let out = '';
+  for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
+const nowIso = () => new Date().toISOString();
+
+function freshState(opts: MockOptions = {}): MockState {
+  const seed = buildSeed({ items: !opts.noItems });
   return {
     version: 1,
     nodeId: 'mock-node-1',
-    collections: [
-      {
-        name: 'articles',
-        fields: [
-          { name: 'title', type: 'string', nullable: false, unique: false, default: null },
-          { name: 'slug', type: 'string', nullable: false, unique: true, default: null },
-          { name: 'body', type: 'text', nullable: true, unique: false, default: null },
-          { name: 'published_at', type: 'timestamp', nullable: true, unique: false, default: null }
-        ]
-      }
-    ]
+    collections: seed.collections,
+    items: seed.items,
+    roles: seed.roles,
+    permissions: seed.permissions,
+    users: seed.users,
+    tokens: [],
+    sessions: new Map(),
+    access: new Map(),
+    refresh: new Map(),
+    failures: new Map(),
+    lockedUntil: new Map()
   };
 }
 
-let state: MockState = initialState();
-/** Artificial latency in ms; tests set it to 0. */
-let latencyMs = 60;
+let state: MockState = freshState();
 
-export function resetMockBackend(opts: { latencyMs?: number } = {}): void {
-  state = initialState();
-  latencyMs = opts.latencyMs ?? 60;
+export function resetMockBackend(opts: MockOptions = {}): void {
+  config.latencyMs = opts.latencyMs ?? 60;
+  config.maxLoginFailures = opts.maxLoginFailures ?? 5;
+  config.lockoutMs = opts.lockoutMs ?? 15_000;
+  config.accessTtlMs = opts.accessTtlMs ?? 15 * 60_000;
+  state = freshState(opts);
 }
 
 /** Simulates another node/user changing the schema: bumps the version. */
@@ -61,156 +154,1084 @@ export function simulateRemoteChange(): number {
   return state.version;
 }
 
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' }
+/** Makes every issued access token expire, so the next request must refresh. */
+export function expireAccessTokens(): void {
+  for (const t of state.access.values()) t.expires = Date.now() - 1;
+}
+
+/** Test/debug peek into the fake database. */
+export function mockState(): Readonly<MockState> {
+  return state;
+}
+
+/* ------------------------------------------------------------------- plumbing */
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details?: unknown,
+    readonly headers: Record<string, string> = {}
+  ) {
+    super(message);
+  }
+}
+
+const json = (status: number, body: unknown, headers: Record<string, string> = {}): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+
+const data = (status: number, d: unknown, meta?: unknown) => json(status, meta ? { data: d, meta } : { data: d });
+const noContent = () => new Response(null, { status: 204 });
+
+function errorBody(code: string, message: string, details?: unknown) {
+  return { error: details === undefined ? { code, message } : { code, message, details } };
+}
+
+const fail = (status: number, code: string, message: string, details?: unknown): never => {
+  throw new HttpError(status, code, message, details);
+};
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const SYSTEM_FIELDS = ['id', 'created_at', 'updated_at'];
+
+/* ------------------------------------------------------------------ principals */
+
+type Principal =
+  | { kind: 'anonymous' }
+  | { kind: 'user'; user: MockAccount; role: MockRole | null; admin: boolean };
+
+function principalFor(user: MockAccount): Principal {
+  const role = state.roles.find((r) => r.id === user.role_id) ?? null;
+  return { kind: 'user', user, role, admin: role?.admin_access === true };
+}
+
+function authenticate(headers: Headers): Principal {
+  const auth = headers.get('authorization');
+  if (auth === null) return { kind: 'anonymous' };
+  const m = /^Bearer (\S+)$/.exec(auth);
+  if (!m) return fail(401, 'token_invalid', 'invalid credentials');
+  const token = m[1];
+
+  if (token.startsWith('ochna_pat_')) {
+    const t = state.tokens.find((x) => x.secret === token);
+    if (!t || t.revoked_at) return fail(401, 'token_invalid', 'invalid token');
+    if (t.expires_at && Date.parse(t.expires_at) <= Date.now()) return fail(401, 'token_expired', 'token expired');
+    const user = state.users.find((u) => u.id === t.user_id);
+    if (!user || user.status !== 'active') return fail(401, 'token_invalid', 'invalid token');
+    t.last_used_at = nowIso();
+    return principalFor(user);
+  }
+
+  const a = state.access.get(token);
+  if (!a) return fail(401, 'token_invalid', 'invalid token');
+  if (a.expires <= Date.now()) return fail(401, 'token_expired', 'access token expired');
+  const user = state.users.find((u) => u.id === a.userId);
+  if (!user) return fail(401, 'token_invalid', 'invalid token');
+  return principalFor(user);
+}
+
+function requireUser(p: Principal): Extract<Principal, { kind: 'user' }> {
+  if (p.kind === 'anonymous') return fail(401, 'unauthenticated', 'authentication required');
+  return p;
+}
+
+function requireAdmin(p: Principal): Extract<Principal, { kind: 'user' }> {
+  const u = requireUser(p);
+  if (!u.admin) return fail(403, 'forbidden', 'administrator access required');
+  return u;
+}
+
+function evalContext(p: Principal): EvalContext {
+  return p.kind === 'user' ? { userId: p.user.id, roleId: p.user.role_id } : { userId: null, roleId: null };
+}
+
+/* ------------------------------------------------------------------------ auth */
+
+function issueTokens(user: MockAccount, sessionId?: string) {
+  let session = sessionId ? state.sessions.get(sessionId) : undefined;
+  if (!session) {
+    session = { id: uuid(), userId: user.id, revoked: false };
+    state.sessions.set(session.id, session);
+  }
+  const access = `mock.${randomToken(32)}`;
+  const refresh = `ochna_rt_${randomToken(32)}`;
+  state.access.set(access, { userId: user.id, sessionId: session.id, expires: Date.now() + config.accessTtlMs });
+  state.refresh.set(refresh, { sessionId: session.id, used: false, expires: Date.now() + REFRESH_TTL_MS });
+  return { access_token: access, refresh_token: refresh, expires_in: Math.round(config.accessTtlMs / 1000) };
+}
+
+function revokeSessionsOf(userId: string): void {
+  for (const s of state.sessions.values()) if (s.userId === userId) s.revoked = true;
+  for (const [tok, a] of state.access) if (a.userId === userId) state.access.delete(tok);
+}
+
+function bodyObject(body: unknown): Record<string, unknown> {
+  if (!isObj(body)) return fail(400, 'invalid_request', 'request body must be a JSON object');
+  return body;
+}
+
+function login(body: unknown): Response {
+  const b = bodyObject(body);
+  const email = typeof b.email === 'string' ? b.email.trim().toLowerCase() : '';
+  const password = typeof b.password === 'string' ? b.password : '';
+  if (!email || !password) return fail(422, 'validation_error', 'email and password are required');
+
+  const now = Date.now();
+  const lock = state.lockedUntil.get(email) ?? 0;
+  if (lock > now) {
+    const secs = Math.max(1, Math.ceil((lock - now) / 1000));
+    throw new HttpError(429, 'too_many_attempts', 'too many failed attempts, try again later', { retry_after: secs }, { 'Retry-After': String(secs) });
+  }
+
+  const user = state.users.find((u) => u.email.toLowerCase() === email);
+  if (!user || user.status !== 'active' || user.password === null || user.password !== password) {
+    const recent = [...(state.failures.get(email) ?? []).filter((t) => now - t < 60_000), now];
+    state.failures.set(email, recent);
+    if (recent.length >= config.maxLoginFailures) {
+      state.lockedUntil.set(email, now + config.lockoutMs);
+      state.failures.delete(email);
+    }
+    return fail(401, 'invalid_credentials', 'invalid email or password');
+  }
+  state.failures.delete(email);
+  user.last_login_at = nowIso();
+  return data(200, issueTokens(user));
+}
+
+function refresh(body: unknown): Response {
+  const b = bodyObject(body);
+  const token = typeof b.refresh_token === 'string' ? b.refresh_token : '';
+  const rec = state.refresh.get(token);
+  if (!rec) return fail(401, 'token_invalid', 'invalid refresh token');
+  const session = state.sessions.get(rec.sessionId);
+  if (!session || session.revoked) return fail(401, 'token_invalid', 'session revoked');
+  if (rec.used) {
+    // Reuse of a rotated token: assume theft and end the whole session.
+    session.revoked = true;
+    return fail(401, 'token_invalid', 'refresh token already used; session revoked');
+  }
+  if (rec.expires <= Date.now()) return fail(401, 'token_expired', 'refresh token expired');
+  const user = state.users.find((u) => u.id === session.userId);
+  if (!user || user.status !== 'active') return fail(401, 'token_invalid', 'invalid refresh token');
+  rec.used = true;
+  return data(200, issueTokens(user, session.id));
+}
+
+function logout(body: unknown): Response {
+  const b = bodyObject(body);
+  const rec = typeof b.refresh_token === 'string' ? state.refresh.get(b.refresh_token) : undefined;
+  const session = rec ? state.sessions.get(rec.sessionId) : undefined;
+  if (session) session.revoked = true;
+  return noContent();
+}
+
+function me(p: Principal): Response {
+  const u = requireUser(p);
+  return data(200, {
+    id: u.user.id,
+    email: u.user.email,
+    first_name: u.user.first_name,
+    last_name: u.user.last_name,
+    role: u.role ? { id: u.role.id, name: u.role.name } : null,
+    admin: u.admin,
+    app_access: u.admin || u.role?.app_access === true
   });
 }
 
-function fieldSql(f: Field): string {
-  return `${f.name} ${SQL_TYPES[f.type]}${f.nullable ? '' : ' NOT NULL'}${f.unique ? ' UNIQUE' : ''}`;
+/* ---------------------------------------------------------------------- schema */
+
+const typesOf = (c: Collection): TypeMap => ({
+  id: 'uuid',
+  created_at: 'timestamp',
+  updated_at: 'timestamp',
+  ...Object.fromEntries(c.fields.map((f) => [f.name, f.type]))
+});
+
+function collectionOf(name: string): Collection {
+  return state.collections.find((c) => c.name === name) ?? fail(404, 'unknown_collection', `unknown collection '${name}'`);
 }
 
-function normaliseField(raw: Record<string, unknown>): Field {
-  return {
-    name: String(raw.name ?? ''),
-    type: raw.type as Field['type'],
-    nullable: raw.nullable === true,
-    unique: raw.unique === true,
-    default: raw.default ?? null
+interface ChangeInput {
+  ops: MockOperation[];
+  dryRun: boolean;
+  confirm: boolean;
+  /** Applies the change; returns the resulting collection definition. */
+  apply: () => Collection | null;
+  /** Throws when the change cannot run (a migration_failed). */
+  precheck?: () => void;
+  status: number;
+}
+
+function change(input: ChangeInput): Response {
+  const cls = input.ops.length ? worstClass(input.ops) : 'instant';
+  const base = {
+    node_id: state.nodeId,
+    dry_run: input.dryRun,
+    class: cls,
+    operations: input.ops
   };
+  if (input.dryRun) {
+    return json(200, { ...base, applied: false, confirmation_required: false, version: state.version, collection: null });
+  }
+  if (input.ops.length === 0) {
+    return json(200, { ...base, applied: false, confirmation_required: false, version: state.version, collection: null });
+  }
+  if (cls !== 'instant' && !input.confirm) {
+    return json(409, {
+      ...base,
+      applied: false,
+      confirmation_required: true,
+      version: state.version,
+      collection: null,
+      error: { code: 'confirmation_required', message: `this change is ${cls}; confirm it to apply` }
+    });
+  }
+  input.precheck?.();
+  const collection = input.apply();
+  state.version += 1;
+  return json(input.status, { ...base, applied: true, confirmation_required: false, version: state.version, collection });
 }
 
-function validateField(f: Field): string | null {
-  if (!IDENT.test(f.name)) return `invalid field name "${f.name}"`;
-  if (!(FIELD_TYPES as readonly string[]).includes(f.type)) return `unknown field type "${f.type}"`;
+function handleSchema(method: string, path: string, query: URLSearchParams, body: unknown, p: Principal): Response | null {
+  if (!path.startsWith('/schema')) return null;
+  if (method === 'GET' && path === '/schema') {
+    const u = requireUser(p);
+    if (!u.admin && !u.role?.app_access) return fail(403, 'forbidden', 'no access to the admin app');
+    return json(200, { version: state.version, node_id: state.nodeId, collections: state.collections });
+  }
+  requireAdmin(p);
+  const dryRun = query.get('dry_run') === 'true';
+  const b = isObj(body) ? body : {};
+  const confirm = b.confirm === true || query.get('confirm') === 'true';
+  const validation = (message: string) => fail(422, 'validation_error', message);
+
+  if (method === 'POST' && path === '/schema/collections') {
+    bodyObject(body);
+    const name = String(b.name ?? '');
+    if (!COLLECTION_IDENT.test(name) || name.startsWith('ochna_')) {
+      return validation(`invalid collection name '${name}': must match [a-z][a-z0-9_]{0,60}`);
+    }
+    const raw = b.fields === undefined ? [] : b.fields;
+    if (!Array.isArray(raw)) return validation('fields must be an array');
+    const fields = (raw as Record<string, unknown>[]).map(normaliseField);
+    const seen = new Set<string>();
+    for (const f of fields) {
+      const err = validateField(f) ?? (seen.has(f.name) ? `duplicate field name '${f.name}'` : null);
+      if (err) return validation(err);
+      seen.add(f.name);
+    }
+    if (state.collections.some((c) => c.name === name)) return fail(409, 'conflict', `collection '${name}' already exists`);
+    return change({
+      ops: planCreate(name, fields),
+      dryRun,
+      confirm,
+      status: 201,
+      apply: () => {
+        const col: Collection = { id: uuid(), name, fields: fields.map((f) => ({ ...f, id: uuid() })) };
+        state.collections.push(col);
+        state.collections.sort((a, c) => a.name.localeCompare(c.name));
+        state.items[name] = [];
+        return col;
+      }
+    });
+  }
+
+  const fieldsPath = /^\/schema\/collections\/([^/]+)\/fields$/.exec(path);
+  if (method === 'POST' && fieldsPath) {
+    const col = collectionOf(decodeURIComponent(fieldsPath[1]));
+    bodyObject(body);
+    const field = normaliseField(b);
+    const err = validateField(field);
+    if (err) return validation(err);
+    if (col.fields.some((f) => f.name === field.name)) return fail(409, 'conflict', `field '${field.name}' already exists`);
+    const rows = state.items[col.name]?.length ?? 0;
+    return change({
+      ops: planAddField(col.name, field),
+      dryRun,
+      confirm,
+      status: 201,
+      precheck: () => {
+        if (!field.nullable && field.default === null && rows > 0) {
+          throw new HttpError(409, 'migration_failed', `cannot add a NOT NULL column without default to a table with ${rows} rows`);
+        }
+      },
+      apply: () => {
+        col.fields.push({ ...field, id: uuid() });
+        for (const item of state.items[col.name] ?? []) item[field.name] = field.default;
+        return col;
+      }
+    });
+  }
+
+  const fieldPath = /^\/schema\/collections\/([^/]+)\/fields\/([^/]+)$/.exec(path);
+  if (fieldPath && (method === 'PATCH' || method === 'DELETE')) {
+    const col = collectionOf(decodeURIComponent(fieldPath[1]));
+    const fname = decodeURIComponent(fieldPath[2]);
+    const old = col.fields.find((f) => f.name === fname);
+    if (!old) return fail(404, 'not_found', `unknown field '${fname}'`);
+    if (method === 'DELETE') {
+      return change({
+        ops: planDropField(col.name, fname),
+        dryRun,
+        confirm,
+        status: 200,
+        apply: () => {
+          col.fields = col.fields.filter((f) => f.name !== fname);
+          for (const item of state.items[col.name] ?? []) delete item[fname];
+          return col;
+        }
+      });
+    }
+    bodyObject(body);
+    const next: Field = {
+      ...old,
+      name: typeof b.name === 'string' ? b.name : old.name,
+      type: (b.type as Field['type'] | undefined) ?? old.type,
+      nullable: typeof b.nullable === 'boolean' ? b.nullable : old.nullable,
+      unique: typeof b.unique === 'boolean' ? b.unique : old.unique,
+      default: 'default' in b ? (b.default ?? null) : old.default
+    };
+    const err = validateField(next);
+    if (err) return validation(err);
+    if (next.name !== old.name && col.fields.some((f) => f.name === next.name)) return validation(`duplicate field name '${next.name}'`);
+    return change({
+      ops: planPatchField(col.name, old, next),
+      dryRun,
+      confirm,
+      status: 200,
+      apply: () => {
+        Object.assign(old, next);
+        if (next.name !== fname) {
+          for (const item of state.items[col.name] ?? []) {
+            item[next.name] = item[fname];
+            delete item[fname];
+          }
+        }
+        return col;
+      }
+    });
+  }
+
+  const colPath = /^\/schema\/collections\/([^/]+)$/.exec(path);
+  if (method === 'DELETE' && colPath) {
+    const col = collectionOf(decodeURIComponent(colPath[1]));
+    return change({
+      ops: planDropCollection(col.name),
+      dryRun,
+      confirm,
+      status: 200,
+      apply: () => {
+        state.collections = state.collections.filter((c) => c !== col);
+        delete state.items[col.name];
+        return null;
+      }
+    });
+  }
+  return fail(404, 'not_found', `no route for ${method} ${path}`);
+}
+
+/* ----------------------------------------------------------------------- items */
+
+type Scope = 'admin' | Permission;
+
+function scopeFor(p: Principal, collection: string, action: PermissionAction): Scope {
+  if (p.kind === 'user' && p.admin) return 'admin';
+  const roleId = p.kind === 'user' ? (p.user.role_id ?? 'public') : 'public';
+  const perm = (state.permissions[roleId] ?? []).find((x) => x.collection === collection && x.action === action);
+  if (!perm) {
+    return p.kind === 'anonymous'
+      ? fail(401, 'unauthenticated', 'authentication required')
+      : fail(403, 'forbidden', `no permission to ${action} '${collection}'`);
+  }
+  return perm;
+}
+
+const allowedFields = (scope: Scope, c: Collection): string[] =>
+  scope !== 'admin' && scope.fields ? [...SYSTEM_FIELDS, ...scope.fields] : [...SYSTEM_FIELDS, ...c.fields.map((f) => f.name)];
+
+function scopeAst(scope: Scope, types: TypeMap): Ast | null {
+  if (scope === 'admin' || !scope.filter || Object.keys(scope.filter).length === 0) return null;
+  const ast = parseFilter(scope.filter);
+  checkFilter(ast, types);
+  return ast;
+}
+
+function inScope(item: Item, ast: Ast | null, types: TypeMap, ctx: EvalContext): boolean {
+  return ast === null || matchesAst(item, ast, types, ctx);
+}
+
+function project(item: Item, fields: readonly string[]): Item {
+  const out: Record<string, unknown> = {};
+  for (const f of fields) if (f in item) out[f] = item[f];
+  return out as Item;
+}
+
+/** What the caller may read back from a write: the readable fields, or just the system columns. */
+function readBack(p: Principal, c: Collection, item: Item): Item {
+  let fields: string[] = SYSTEM_FIELDS;
+  try {
+    fields = allowedFields(scopeFor(p, c.name, 'read'), c);
+  } catch (e) {
+    if (!(e instanceof HttpError)) throw e;
+  }
+  return project(item, fields);
+}
+
+function queryError(e: unknown): never {
+  if (e instanceof QueryError) throw new HttpError(e.status, e.code, e.message, e.details);
+  throw e;
+}
+
+const RFC3339 = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2})$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function invalidValue(field: string, message: string): never {
+  return fail(400, 'invalid_value', `invalid value for field '${field}': ${message}`, { field });
+}
+
+/** Convert one written value to its stored form, as the server does. */
+function coerce(f: Field, v: unknown): unknown {
+  if (v === null) {
+    if (!f.nullable) invalidValue(f.name, 'null is not allowed (NOT NULL)');
+    return null;
+  }
+  switch (f.type) {
+    case 'string':
+      if (typeof v !== 'string') return invalidValue(f.name, 'expected a string');
+      if (v.length > 255) return invalidValue(f.name, 'at most 255 characters');
+      return v;
+    case 'text':
+      return typeof v === 'string' ? v : invalidValue(f.name, 'expected a string');
+    case 'integer':
+    case 'bigint': {
+      const n = typeof v === 'number' ? v : typeof v === 'string' && /^[+-]?\d+$/.test(v.trim()) ? Number(v) : NaN;
+      if (!Number.isInteger(n)) return invalidValue(f.name, 'expected an integer');
+      if (f.type === 'integer' && (n < -2147483648 || n > 2147483647)) return invalidValue(f.name, 'out of range for integer');
+      return n;
+    }
+    case 'boolean':
+      return typeof v === 'boolean' ? v : invalidValue(f.name, 'expected true or false');
+    case 'decimal': {
+      const s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
+      return /^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(s) ? s : invalidValue(f.name, 'expected a decimal number');
+    }
+    case 'timestamp': {
+      if (typeof v !== 'string' || !RFC3339.test(v)) return invalidValue(f.name, 'expected an RFC 3339 timestamp');
+      const t = Date.parse(v);
+      return Number.isNaN(t) ? invalidValue(f.name, 'expected an RFC 3339 timestamp') : new Date(t).toISOString();
+    }
+    case 'uuid':
+      return typeof v === 'string' && UUID_RE.test(v) ? v.toLowerCase() : invalidValue(f.name, 'expected a UUID');
+    case 'json':
+      return v;
+  }
+}
+
+function checkNoSystemFields(row: Record<string, unknown>): void {
+  for (const k of SYSTEM_FIELDS) if (k in row) invalidValue(k, 'system fields cannot be written');
+}
+
+/**
+ * Build the stored form of a write: validates names, applies the allow-list and presets, coerces.
+ * `partial` rows (updates) keep untouched fields.
+ */
+function prepareWrite(
+  c: Collection,
+  scope: Scope,
+  raw: unknown,
+  ctx: EvalContext,
+  existing: Item | null
+): Record<string, unknown> {
+  if (!isObj(raw)) fail(400, 'invalid_request', 'items must be JSON objects');
+  const row = raw as Record<string, unknown>;
+  checkNoSystemFields(row);
+  const allowed = new Set(allowedFields(scope, c));
+  for (const key of Object.keys(row)) {
+    if (!c.fields.some((f) => f.name === key)) fail(422, 'unknown_field', `unknown field '${key}' in collection '${c.name}'`);
+    if (!allowed.has(key)) fail(403, 'field_not_allowed', `field '${key}' is not allowed (not in the role's allow-list)`, { field: key });
+  }
+  const presets = scope !== 'admin' && scope.presets ? (resolveDeep(scope.presets, ctx) as Record<string, unknown>) : {};
+  for (const key of Object.keys(presets)) {
+    if (!c.fields.some((f) => f.name === key)) fail(422, 'unknown_field', `unknown field '${key}' in a preset`);
+  }
+  const merged = { ...row, ...presets };
+  const out: Record<string, unknown> = {};
+  for (const f of c.fields) {
+    if (f.name in merged) out[f.name] = coerce(f, merged[f.name]);
+    else if (!existing) {
+      if (f.default !== null && f.default !== undefined) out[f.name] = coerce(f, f.default);
+      else if (!f.nullable) fail(422, 'missing_field', `field '${f.name}' is required`);
+      else out[f.name] = null;
+    }
+  }
+  return out;
+}
+
+function checkUnique(c: Collection, rows: Record<string, unknown>[], skipId?: (string | null)[]): void {
+  const existing = state.items[c.name] ?? [];
+  for (const f of c.fields.filter((x) => x.unique)) {
+    const seen = new Set<unknown>();
+    rows.forEach((r, i) => {
+      const v = r[f.name];
+      if (v === null || v === undefined) return;
+      const clash =
+        seen.has(v) || existing.some((e) => e[f.name] === v && e.id !== (skipId?.[i] ?? null));
+      if (clash) fail(409, 'conflict', 'a unique constraint was violated', { constraint: `c_${c.name}_${f.name}_key` });
+      seen.add(v);
+    });
+  }
+}
+
+/** Scope + validation checks on rows about to be written (in-transaction checks). */
+function checkWritten(scope: Scope, types: TypeMap, rows: Item[], ctx: EvalContext): void {
+  if (scope === 'admin') return;
+  const ast = scopeAst(scope, types);
+  try {
+    if (ast && rows.some((r) => !matchesAst(r, ast, types, ctx))) {
+      fail(403, 'forbidden', 'the written row falls outside the rows this role may write');
+    }
+    if (scope.validation && Object.keys(scope.validation).length > 0) {
+      const v = parseFilter(scope.validation);
+      checkFilter(v, types);
+      const bad = rows.filter((r) => !matchesAst(r, v, types, ctx)).length;
+      if (bad > 0) fail(400, 'validation_failed', `${bad} row(s) violate the role's validation rule`, { rows: bad });
+    }
+  } catch (e) {
+    queryError(e);
+  }
+}
+
+function listItems(p: Principal, c: Collection, query: URLSearchParams): Response {
+  for (const k of query.keys()) {
+    if (!['fields', 'filter', 'sort', 'limit', 'offset', 'meta'].includes(k)) fail(400, 'invalid_request', `unknown query parameter '${k}'`);
+  }
+  const scope = scopeFor(p, c.name, 'read');
+  const types = typesOf(c);
+  const ctx = evalContext(p);
+  const readable = allowedFields(scope, c);
+  const mustRead = (field: string) => {
+    if (!(field in types)) fail(422, 'unknown_field', `unknown field '${field}' in collection '${c.name}'`);
+    if (!readable.includes(field)) fail(403, 'field_not_allowed', `field '${field}' is not allowed`, { field });
+  };
+
+  const fieldsParam = query.get('fields');
+  let fields = readable;
+  if (fieldsParam !== null && fieldsParam !== '*') {
+    fields = fieldsParam.split(',').map((s) => s.trim()).filter(Boolean);
+    fields.forEach(mustRead);
+  }
+
+  let rows = state.items[c.name] ?? [];
+  try {
+    const scoped = scopeAst(scope, types);
+    rows = rows.filter((r) => inScope(r, scoped, types, ctx));
+    const filterParam = query.get('filter');
+    if (filterParam) {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(filterParam);
+      } catch {
+        fail(400, 'invalid_filter', 'filter is not valid JSON');
+      }
+      const ast = parseFilter(raw);
+      checkFilter(ast, types);
+      new Set(filterFieldNames(ast)).forEach(mustRead);
+      rows = rows.filter((r) => matchesAst(r, ast, types, ctx));
+    }
+    const sortParam = query.get('sort');
+    const sort = sortParam ? sortParam.split(',').map((s) => s.trim()).filter(Boolean) : ['created_at'];
+    sort.forEach((s) => mustRead(s.replace(/^-/, '')));
+    rows = sortItems(rows, sort, types);
+  } catch (e) {
+    queryError(e);
+  }
+
+  const limitParam = query.get('limit');
+  const offsetParam = query.get('offset');
+  const limit = limitParam === null ? 100 : Number(limitParam);
+  const offset = offsetParam === null ? 0 : Number(offsetParam);
+  if (!Number.isInteger(limit) || limit < 0) fail(400, 'invalid_request', 'limit must be a non-negative integer');
+  if (limit > 1000) fail(400, 'limit_exceeded', 'limit is at most 1000');
+  if (!Number.isInteger(offset) || offset < 0) fail(400, 'invalid_request', 'offset must be a non-negative integer');
+
+  const meta = query.get('meta');
+  const page = rows.slice(offset, offset + limit).map((r) => project(r, fields));
+  return data(200, page, meta === 'total_count' || meta === '*' ? { total_count: rows.length } : undefined);
+}
+
+/** Rows a single-item or bulk operation may touch: in the permission scope. */
+function visibleRows(p: Principal, c: Collection, scope: Scope): Item[] {
+  const types = typesOf(c);
+  const ctx = evalContext(p);
+  try {
+    const ast = scopeAst(scope, types);
+    return (state.items[c.name] ?? []).filter((r) => inScope(r, ast, types, ctx));
+  } catch (e) {
+    return queryError(e);
+  }
+}
+
+function createItems(p: Principal, c: Collection, body: unknown): Response {
+  const scope = scopeFor(p, c.name, 'create');
+  const ctx = evalContext(p);
+  const types = typesOf(c);
+  const isBatch = Array.isArray(body);
+  const list = isBatch ? (body as unknown[]) : [body];
+  if (list.length === 0) fail(400, 'invalid_operation', 'at least one item is required');
+  if (list.length > 1000) fail(400, 'limit_exceeded', 'at most 1000 items per request');
+  try {
+    const prepared = list.map((r) => prepareWrite(c, scope, r, ctx, null));
+    checkUnique(c, prepared);
+    const stamp = nowIso();
+    const rows: Item[] = prepared.map((r) => ({ id: uuid(), created_at: stamp, updated_at: stamp, ...r }));
+    checkWritten(scope, types, rows, ctx);
+    state.items[c.name] = [...(state.items[c.name] ?? []), ...rows];
+    const out = rows.map((r) => readBack(p, c, r));
+    return data(201, isBatch ? out : out[0]);
+  } catch (e) {
+    return queryError(e);
+  }
+}
+
+function getItem(p: Principal, c: Collection, id: string, query: URLSearchParams): Response {
+  for (const k of query.keys()) if (k !== 'fields') fail(400, 'invalid_request', `unknown query parameter '${k}'`);
+  const scope = scopeFor(p, c.name, 'read');
+  const item = visibleRows(p, c, scope).find((r) => r.id === id);
+  if (!item) return fail(404, 'not_found', 'item not found');
+  const readable = allowedFields(scope, c);
+  const param = query.get('fields');
+  let fields = readable;
+  if (param !== null && param !== '*') {
+    fields = param.split(',').map((s) => s.trim()).filter(Boolean);
+    for (const f of fields) {
+      if (!readable.includes(f)) fail(403, 'field_not_allowed', `field '${f}' is not allowed`, { field: f });
+    }
+  }
+  return data(200, project(item, fields));
+}
+
+function applyUpdate(p: Principal, c: Collection, scope: Scope, targets: Item[], patch: unknown): Item[] {
+  const ctx = evalContext(p);
+  const types = typesOf(c);
+  if (!isObj(patch) || Object.keys(patch).length === 0) fail(400, 'invalid_operation', 'a patch needs at least one field');
+  try {
+    const prepared = targets.map((t) => ({ t, row: prepareWrite(c, scope, patch, ctx, t) }));
+    const merged = prepared.map(({ t, row }) => ({ ...t, ...row, updated_at: nowIso() }) as Item);
+    checkUnique(c, merged, targets.map((t) => t.id));
+    checkWritten(scope, types, merged, ctx);
+    merged.forEach((m, i) => {
+      const list = state.items[c.name];
+      list[list.indexOf(targets[i])] = m;
+    });
+    return merged;
+  } catch (e) {
+    return queryError(e);
+  }
+}
+
+/** Bulk target selection: exactly one of `keys` / `filter`. */
+function bulkTargets(p: Principal, c: Collection, scope: Scope, b: Record<string, unknown>): Item[] {
+  const hasKeys = 'keys' in b;
+  const hasFilter = 'filter' in b;
+  if (hasKeys === hasFilter) fail(400, 'invalid_operation', 'give exactly one of keys or filter');
+  const visible = visibleRows(p, c, scope);
+  if (hasKeys) {
+    if (!Array.isArray(b.keys)) fail(400, 'invalid_request', 'keys must be an array');
+    const keys = b.keys as unknown[];
+    if (keys.length > 1000) fail(400, 'limit_exceeded', 'at most 1000 keys');
+    return visible.filter((r) => keys.includes(r.id));
+  }
+  if (!isObj(b.filter) || Object.keys(b.filter).length === 0) fail(400, 'invalid_operation', 'an empty filter never means every row');
+  try {
+    const ast = parseFilter(b.filter);
+    const types = typesOf(c);
+    checkFilter(ast, types);
+    const ctx = evalContext(p);
+    return visible.filter((r) => matchesAst(r, ast, types, ctx));
+  } catch (e) {
+    return queryError(e);
+  }
+}
+
+function handleItems(method: string, path: string, query: URLSearchParams, body: unknown, p: Principal): Response | null {
+  const m = /^\/items\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+  if (!m) return null;
+  const name = decodeURIComponent(m[1]);
+  const id = m[2] ? decodeURIComponent(m[2]) : null;
+  const action: PermissionAction = method === 'GET' ? 'read' : method === 'POST' ? 'create' : method === 'DELETE' ? 'delete' : 'update';
+  // Permission first: callers without access must not learn which collections exist.
+  scopeFor(p, name, action);
+  const c = collectionOf(name);
+
+  if (!id) {
+    if (method === 'GET') return listItems(p, c, query);
+    if (method === 'POST') return createItems(p, c, body);
+    if (method === 'PATCH') {
+      const b = bodyObject(body);
+      const s = scopeFor(p, name, 'update');
+      const targets = bulkTargets(p, c, s, b);
+      if (!('data' in b)) fail(400, 'invalid_request', 'data is required');
+      if (targets.length === 0) return data(200, []);
+      return data(200, applyUpdate(p, c, s, targets, b.data).map((r) => readBack(p, c, r)));
+    }
+    if (method === 'DELETE') {
+      const b = bodyObject(body);
+      const s = scopeFor(p, name, 'delete');
+      const targets = bulkTargets(p, c, s, b);
+      state.items[c.name] = state.items[c.name].filter((r) => !targets.includes(r));
+      return noContent();
+    }
+    return null;
+  }
+
+  if (method === 'GET') return getItem(p, c, id, query);
+  if (method === 'PATCH') {
+    const s = scopeFor(p, name, 'update');
+    const target = visibleRows(p, c, s).find((r) => r.id === id);
+    if (!target) return fail(404, 'not_found', 'item not found');
+    return data(200, readBack(p, c, applyUpdate(p, c, s, [target], body)[0]));
+  }
+  if (method === 'DELETE') {
+    const s = scopeFor(p, name, 'delete');
+    const target = visibleRows(p, c, s).find((r) => r.id === id);
+    if (!target) return fail(404, 'not_found', 'item not found');
+    state.items[c.name] = state.items[c.name].filter((r) => r !== target);
+    return noContent();
+  }
   return null;
 }
 
-function step(op: string, sql: string, cls: PlanClass): PlanStep {
-  return { op, sql, class: cls };
+/* -------------------------------------------------------------- administration */
+
+const PUBLIC_ROLE = {
+  id: 'public',
+  name: 'Public',
+  description: 'Permissions of anonymous callers and users without a role',
+  admin_access: false,
+  app_access: false,
+  is_system: true
+};
+
+function roleOf(id: string): MockRole | typeof PUBLIC_ROLE {
+  if (id === 'public') return PUBLIC_ROLE;
+  return state.roles.find((r) => r.id === id) ?? fail(404, 'not_found', 'role not found');
 }
 
-function planCreate(name: string, fields: Field[]): PlanStep[] {
-  const plan: PlanStep[] = [
-    step(
-      'create_table',
-      `CREATE TABLE ${name} (\n  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),\n  ${fields.map(fieldSql).join(',\n  ')}\n)`,
-      'instant'
-    )
-  ];
-  for (const f of fields.filter((f) => f.unique)) {
-    plan.push(step('create_unique_index', `CREATE UNIQUE INDEX ${name}_${f.name}_key ON ${name} (${f.name})`, 'instant'));
+function strField(b: Record<string, unknown>, key: string, required = false): string | undefined {
+  const v = b[key];
+  if (v === undefined) {
+    if (required) fail(422, 'validation_error', `${key} is required`);
+    return undefined;
   }
-  if (name.startsWith('demo_rewrite_')) {
-    plan.push(step('rewrite_demo', `ALTER TABLE ${name} SET (fillfactor = 70); VACUUM FULL ${name}`, 'rewrite'));
-  }
-  if (name.startsWith('demo_destructive_')) {
-    plan.push(step('drop_demo', `DROP TABLE IF EXISTS ${name}_legacy CASCADE`, 'destructive'));
-  }
-  return plan;
+  if (typeof v !== 'string') return fail(422, 'validation_error', `${key} must be a string`);
+  return v;
 }
 
-function planAddField(table: string, f: Field): PlanStep[] {
-  // NOT NULL without a default forces a table rewrite; otherwise it is metadata only.
-  const rewrite = !f.nullable && f.default === null;
-  const plan = [
-    step(
-      'add_column',
-      `ALTER TABLE ${table} ADD COLUMN ${fieldSql(f)}`,
-      rewrite ? 'rewrite' : 'instant'
-    )
-  ];
-  if (f.unique) {
-    plan.push(step('create_unique_index', `CREATE UNIQUE INDEX ${table}_${f.name}_key ON ${table} (${f.name})`, 'instant'));
-  }
-  return plan;
+function checkKnownKeys(b: Record<string, unknown>, allowed: string[]): void {
+  for (const k of Object.keys(b)) if (!allowed.includes(k)) fail(422, 'validation_error', `unknown field '${k}' in the request body`);
 }
 
-const needsConfirm = (plan: PlanStep[]) => plan.some((s) => s.class !== 'instant');
+function validatePermissions(raw: unknown): Permission[] {
+  if (!Array.isArray(raw)) return fail(422, 'validation_error', 'permissions must be an array');
+  const seen = new Set<string>();
+  return raw.map((r, i) => {
+    if (!isObj(r)) return fail(422, 'validation_error', `permission ${i} must be an object`);
+    if (typeof r.collection !== 'string' || !r.collection) fail(422, 'validation_error', `permission ${i}: collection is required`);
+    if (!(PERMISSION_ACTIONS as readonly string[]).includes(r.action as string)) fail(422, 'validation_error', `permission ${i}: action must be create, read, update or delete`);
+    if (r.fields != null && !(Array.isArray(r.fields) && r.fields.every((f) => typeof f === 'string'))) fail(422, 'validation_error', `permission ${i}: fields must be null or an array of names`);
+    for (const key of ['filter', 'validation'] as const) {
+      const v = r[key];
+      if (v == null) continue;
+      if (!isObj(v)) fail(422, 'validation_error', `permission ${i}: ${key} must be null or an object`);
+      try {
+        parseFilter(v);
+      } catch (e) {
+        if (e instanceof QueryError) fail(422, 'validation_error', `permission ${i}: ${key} is not a valid filter: ${e.message}`);
+        throw e;
+      }
+    }
+    if (r.presets != null && !isObj(r.presets)) fail(422, 'validation_error', `permission ${i}: presets must be null or an object`);
+    const key = `${r.collection}:${r.action}`;
+    if (seen.has(key)) fail(409, 'duplicate_permission', `duplicate permission for ${r.collection} ${r.action}`);
+    seen.add(key);
+    return {
+      collection: r.collection as string,
+      action: r.action as PermissionAction,
+      fields: (r.fields as string[] | null | undefined) ?? null,
+      filter: (r.filter as Record<string, unknown> | null | undefined) ?? null,
+      validation: (r.validation as Record<string, unknown> | null | undefined) ?? null,
+      presets: (r.presets as Record<string, unknown> | null | undefined) ?? null
+    };
+  });
+}
 
-function readBody(init?: RequestInit): Record<string, unknown> | null {
-  if (typeof init?.body !== 'string' || init.body === '') return {};
-  try {
-    const v: unknown = JSON.parse(init.body);
-    return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-  } catch {
+function handleRoles(method: string, path: string, body: unknown): Response | null {
+  const m = /^\/roles(?:\/([^/]+)(\/permissions)?)?$/.exec(path);
+  if (!m) return null;
+  const id = m[1] ? decodeURIComponent(m[1]) : null;
+
+  if (!id) {
+    if (method === 'GET') return data(200, [...state.roles].sort((a, b) => a.name.localeCompare(b.name)));
+    if (method === 'POST') {
+      const b = bodyObject(body);
+      checkKnownKeys(b, ['name', 'description', 'admin_access', 'app_access']);
+      const name = strField(b, 'name', true)!.trim();
+      if (!name) fail(422, 'validation_error', 'name must not be empty');
+      if (state.roles.some((r) => r.name.toLowerCase() === name.toLowerCase()) || name.toLowerCase() === 'public') {
+        fail(409, 'role_exists', `a role named '${name}' already exists`);
+      }
+      const stamp = nowIso();
+      const role: MockRole = {
+        id: uuid(),
+        name,
+        description: strField(b, 'description') ?? '',
+        admin_access: b.admin_access === true,
+        app_access: b.app_access === true || b.admin_access === true,
+        is_system: false,
+        created_at: stamp,
+        updated_at: stamp
+      };
+      state.roles.push(role);
+      state.permissions[role.id] = [];
+      return data(201, role);
+    }
     return null;
+  }
+
+  const role = roleOf(id);
+  if (m[2]) {
+    if (method === 'GET') return data(200, state.permissions[role.id] ?? []);
+    if (method === 'PUT') {
+      const perms = validatePermissions(body);
+      state.permissions[role.id] = perms;
+      return data(200, perms);
+    }
+    return null;
+  }
+  if (method === 'GET') return data(200, role);
+  if (method === 'PATCH') {
+    if (role.id === 'public') return fail(400, 'invalid_operation', 'the public role cannot be edited');
+    const real = role as MockRole;
+    const b = bodyObject(body);
+    checkKnownKeys(b, ['name', 'description', 'admin_access', 'app_access']);
+    const name = strField(b, 'name');
+    if (name !== undefined) {
+      if (!name.trim()) fail(422, 'validation_error', 'name must not be empty');
+      if (state.roles.some((r) => r !== real && r.name.toLowerCase() === name.trim().toLowerCase())) fail(409, 'role_exists', `a role named '${name}' already exists`);
+      real.name = name.trim();
+    }
+    const desc = strField(b, 'description');
+    if (desc !== undefined) real.description = desc;
+    if (typeof b.admin_access === 'boolean') real.admin_access = b.admin_access;
+    if (typeof b.app_access === 'boolean') real.app_access = b.app_access;
+    if (real.admin_access) real.app_access = true;
+    real.updated_at = nowIso();
+    return data(200, real);
+  }
+  if (method === 'DELETE') {
+    const real = role as MockRole;
+    if (role.id === 'public' || real.is_system) fail(409, 'role_in_use', 'built-in roles cannot be deleted');
+    if (state.users.some((u) => u.role_id === role.id)) fail(409, 'role_in_use', 'users still have this role');
+    state.roles = state.roles.filter((r) => r !== real);
+    delete state.permissions[real.id];
+    return noContent();
+  }
+  return null;
+}
+
+function publicUser(u: MockAccount) {
+  const { password, ...rest } = u;
+  void password;
+  return rest;
+}
+
+function handleUsers(method: string, path: string, query: URLSearchParams, body: unknown, p: Principal): Response | null {
+  if (method === 'GET' && path === '/users/me') return me(p);
+  const m = /^\/users(?:\/([^/]+))?$/.exec(path);
+  if (!m) return null;
+  requireAdmin(p);
+  const id = m[1] ? decodeURIComponent(m[1]) : null;
+
+  if (!id) {
+    if (method === 'GET') {
+      const limit = query.get('limit') === null ? 100 : Number(query.get('limit'));
+      const offset = query.get('offset') === null ? 0 : Number(query.get('offset'));
+      if (!Number.isInteger(limit) || limit < 1 || limit > 1000) fail(400, 'invalid_request', 'limit must be 1..1000');
+      if (!Number.isInteger(offset) || offset < 0) fail(400, 'invalid_request', 'offset must be >= 0');
+      const sorted = [...state.users].sort((a, b) => a.email.localeCompare(b.email));
+      return data(200, sorted.slice(offset, offset + limit).map(publicUser));
+    }
+    if (method === 'POST') {
+      const b = bodyObject(body);
+      checkKnownKeys(b, ['email', 'password', 'first_name', 'last_name', 'role_id']);
+      const email = strField(b, 'email', true)!.trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail(422, 'validation_error', 'email is not valid');
+      if (state.users.some((u) => u.email.toLowerCase() === email.toLowerCase())) fail(409, 'user_exists', 'a user with this email already exists');
+      const password = strField(b, 'password');
+      if (password !== undefined && password.length < 8) fail(422, 'weak_password', 'password must be at least 8 characters');
+      const roleId = b.role_id == null ? null : strField(b, 'role_id')!;
+      if (roleId && !state.roles.some((r) => r.id === roleId)) fail(422, 'validation_error', 'unknown role_id');
+      const stamp = nowIso();
+      const user: MockAccount = {
+        id: uuid(),
+        email,
+        password: password ?? null,
+        first_name: strField(b, 'first_name') ?? null,
+        last_name: strField(b, 'last_name') ?? null,
+        status: password === undefined ? 'invited' : 'active',
+        role_id: roleId,
+        created_at: stamp,
+        updated_at: stamp,
+        last_login_at: null
+      };
+      state.users.push(user);
+      return data(201, publicUser(user));
+    }
+    return null;
+  }
+
+  const user = state.users.find((u) => u.id === id) ?? fail(404, 'not_found', 'user not found');
+  if (method === 'GET') return data(200, publicUser(user));
+  if (method === 'PATCH') {
+    const b = bodyObject(body);
+    checkKnownKeys(b, ['email', 'first_name', 'last_name', 'role_id', 'status', 'password']);
+    if (b.email !== undefined) {
+      const email = strField(b, 'email')!.trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail(422, 'validation_error', 'email is not valid');
+      if (state.users.some((u) => u !== user && u.email.toLowerCase() === email.toLowerCase())) fail(409, 'user_exists', 'a user with this email already exists');
+      user.email = email;
+    }
+    if ('first_name' in b) user.first_name = b.first_name === null ? null : (strField(b, 'first_name') ?? null);
+    if ('last_name' in b) user.last_name = b.last_name === null ? null : (strField(b, 'last_name') ?? null);
+    if ('role_id' in b) {
+      const rid = b.role_id === null ? null : strField(b, 'role_id')!;
+      if (rid && !state.roles.some((r) => r.id === rid)) fail(422, 'validation_error', 'unknown role_id');
+      user.role_id = rid;
+    }
+    if (b.status !== undefined) {
+      if (b.status !== 'active' && b.status !== 'suspended') fail(422, 'validation_error', 'status must be active or suspended');
+      user.status = b.status as 'active' | 'suspended';
+      if (b.status === 'suspended') revokeSessionsOf(user.id);
+    }
+    if (b.password !== undefined) {
+      const pw = strField(b, 'password')!;
+      if (pw.length < 8) fail(422, 'weak_password', 'password must be at least 8 characters');
+      user.password = pw;
+      if (user.status === 'invited') user.status = 'active';
+      revokeSessionsOf(user.id);
+    }
+    user.updated_at = nowIso();
+    return data(200, publicUser(user));
+  }
+  if (method === 'DELETE') {
+    state.users = state.users.filter((u) => u !== user);
+    state.tokens = state.tokens.filter((t) => t.user_id !== user.id);
+    revokeSessionsOf(user.id);
+    return noContent();
+  }
+  return null;
+}
+
+function publicToken(t: StoredToken): ApiToken {
+  const { secret, ...rest } = t;
+  void secret;
+  return rest;
+}
+
+function handleTokens(method: string, path: string, query: URLSearchParams, body: unknown, p: Principal): Response | null {
+  const m = /^\/tokens(?:\/([^/]+))?$/.exec(path);
+  if (!m) return null;
+  const admin = requireAdmin(p);
+  const id = m[1] ? decodeURIComponent(m[1]) : null;
+  if (!id) {
+    if (method === 'GET') {
+      const userId = query.get('user_id') ?? admin.user.id;
+      const list = state.tokens.filter((t) => t.user_id === userId).sort((a, b) => b.created_at.localeCompare(a.created_at));
+      return data(200, list.map(publicToken));
+    }
+    if (method === 'POST') {
+      const b = bodyObject(body);
+      checkKnownKeys(b, ['name', 'user_id', 'expires_at']);
+      const name = strField(b, 'name', true)!.trim();
+      if (!name) fail(422, 'validation_error', 'name must not be empty');
+      const userId = strField(b, 'user_id') ?? admin.user.id;
+      if (!state.users.some((u) => u.id === userId)) fail(404, 'not_found', 'user not found');
+      const expires = strField(b, 'expires_at');
+      if (expires !== undefined && (Number.isNaN(Date.parse(expires)) || Date.parse(expires) <= Date.now())) {
+        fail(422, 'validation_error', 'expires_at must be a future RFC 3339 timestamp');
+      }
+      const random = randomToken(40);
+      const token: StoredToken = {
+        id: uuid(),
+        user_id: userId,
+        name,
+        prefix: random.slice(0, 8),
+        created_at: nowIso(),
+        expires_at: expires ? new Date(Date.parse(expires)).toISOString() : null,
+        last_used_at: null,
+        revoked_at: null,
+        secret: `ochna_pat_${random}`
+      };
+      state.tokens.push(token);
+      return data(201, { ...publicToken(token), token: token.secret });
+    }
+    return null;
+  }
+  const token = state.tokens.find((t) => t.id === id) ?? fail(404, 'not_found', 'token not found');
+  if (method === 'DELETE') {
+    token.revoked_at ??= nowIso();
+    return noContent();
+  }
+  return null;
+}
+
+/* ----------------------------------------------------------------------- router */
+
+function readBody(init?: RequestInit): unknown {
+  if (typeof init?.body !== 'string' || init.body === '') return undefined;
+  try {
+    return JSON.parse(init.body);
+  } catch {
+    return fail(400, 'invalid_request', 'request body is not valid JSON');
   }
 }
 
 function handle(method: string, url: URL, init?: RequestInit): Response {
   const path = url.pathname.replace(/\/+$/, '') || '/';
-  const dryRun = url.searchParams.get('dry_run') === 'true';
+  const query = url.searchParams;
+  const headers = new Headers(init?.headers);
 
   if (method === 'GET' && path === '/health') return json(200, { status: 'ok' });
-
-  if (method === 'GET' && path === '/schema') {
-    return json(200, { version: state.version, node_id: state.nodeId, collections: state.collections });
-  }
+  if (method === 'GET' && path === '/ready') return json(200, { status: 'ready', node_id: state.nodeId, version: state.version });
 
   const body = readBody(init);
-  if (body === null && method !== 'GET') return json(400, { error: 'request body must be a JSON object' });
 
-  if (method === 'POST' && path === '/schema/collections') {
-    const name = String(body?.name ?? '');
-    if (!IDENT.test(name)) return json(422, { error: `invalid collection name "${name}"` });
-    if (state.collections.some((c) => c.name === name)) {
-      return json(409, { error: `collection "${name}" already exists` });
-    }
-    if (!Array.isArray(body?.fields) || body.fields.length === 0) {
-      return json(422, { error: 'at least one field is required' });
-    }
-    const fields = (body.fields as Record<string, unknown>[]).map(normaliseField);
-    const seen = new Set<string>();
-    for (const f of fields) {
-      const err = validateField(f) ?? (seen.has(f.name) ? `duplicate field "${f.name}"` : null);
-      if (err) return json(422, { error: err });
-      seen.add(f.name);
-    }
-    const plan = planCreate(name, fields);
-    if (dryRun) return json(200, { version: state.version, plan });
-    if (needsConfirm(plan) && body.confirm !== true) {
-      return json(409, { error: 'confirmation required', plan });
-    }
-    state.collections.push({ name, fields });
-    state.version += 1;
-    return json(201, { version: state.version, plan });
-  }
+  if (method === 'POST' && path === '/auth/login') return login(body);
+  if (method === 'POST' && path === '/auth/refresh') return refresh(body);
+  if (method === 'POST' && path === '/auth/logout') return logout(body);
 
-  const fieldsMatch = /^\/schema\/collections\/([^/]+)\/fields$/.exec(path);
-  if (method === 'POST' && fieldsMatch) {
-    const col = state.collections.find((c) => c.name === decodeURIComponent(fieldsMatch[1]));
-    if (!col) return json(404, { error: 'collection not found' });
-    const field = normaliseField(body ?? {});
-    const err = validateField(field) ?? (col.fields.some((f) => f.name === field.name) ? `field "${field.name}" already exists` : null);
-    if (err) return json(422, { error: err });
-    const plan = planAddField(col.name, field);
-    if (dryRun) return json(200, { version: state.version, plan });
-    if (needsConfirm(plan) && body?.confirm !== true) return json(409, { error: 'confirmation required', plan });
-    col.fields.push(field);
-    state.version += 1;
-    return json(200, { version: state.version, plan });
-  }
+  const p = authenticate(headers);
 
-  const colMatch = /^\/schema\/collections\/([^/]+)$/.exec(path);
-  if (method === 'DELETE' && colMatch) {
-    const name = decodeURIComponent(colMatch[1]);
-    const idx = state.collections.findIndex((c) => c.name === name);
-    if (idx < 0) return json(404, { error: 'collection not found' });
-    const plan = [step('drop_table', `DROP TABLE ${name}`, 'destructive')];
-    if (body?.confirm !== true) return json(409, { error: 'confirmation required', plan });
-    state.collections.splice(idx, 1);
-    state.version += 1;
-    return json(200, { version: state.version, plan });
-  }
-
-  return json(404, { error: `no route for ${method} ${path}` });
+  const res =
+    handleSchema(method, path, query, body, p) ??
+    handleItems(method, path, query, body, p) ??
+    handleUsers(method, path, query, body, p) ??
+    (path.startsWith('/roles') ? (requireAdmin(p), handleRoles(method, path, body)) : null) ??
+    handleTokens(method, path, query, body, p);
+  return res ?? fail(404, 'not_found', `no route for ${method} ${path}`);
 }
 
 /** fetch-compatible entry point. */
 export async function fakeBackendFetch(input: string, init?: RequestInit): Promise<Response> {
-  if (latencyMs > 0) await new Promise((r) => setTimeout(r, latencyMs));
-  return handle((init?.method ?? 'GET').toUpperCase(), new URL(input), init);
+  if (config.latencyMs > 0) await new Promise((r) => setTimeout(r, config.latencyMs));
+  try {
+    return handle((init?.method ?? 'GET').toUpperCase(), new URL(input), init);
+  } catch (e) {
+    if (e instanceof HttpError) return json(e.status, errorBody(e.code, e.message, e.details), e.headers);
+    if (e instanceof QueryError) return json(e.status, errorBody(e.code, e.message, e.details));
+    return json(500, errorBody('internal_error', 'internal error'));
+  }
 }

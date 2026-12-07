@@ -20,7 +20,7 @@ fn op_kinds(body: &Value) -> Vec<String> {
 async fn health_ready_schema_and_cors() {
     let db = TestDb::create().await;
     let node = db.node("n1").await;
-    let c = Client::new(&node);
+    let c = Client::admin(&node).await;
 
     assert_eq!(
         c.get("/health").await,
@@ -66,7 +66,7 @@ async fn create_collection_creates_real_table() {
     let db = TestDb::create().await;
     let pool = db.pool(2).await;
     let node = db.node("n1").await;
-    let c = Client::new(&node);
+    let c = Client::admin(&node).await;
 
     let (status, body) = c
         .post(
@@ -236,7 +236,7 @@ async fn add_and_rename_column() {
     let db = TestDb::create().await;
     let pool = db.pool(2).await;
     let node = db.node("n1").await;
-    let c = Client::new(&node);
+    let c = Client::admin(&node).await;
 
     c.post(
         "/schema/collections",
@@ -362,7 +362,7 @@ async fn rewrite_operations_need_confirmation() {
     let db = TestDb::create().await;
     let pool = db.pool(2).await;
     let node = db.node("n1").await;
-    let c = Client::new(&node);
+    let c = Client::admin(&node).await;
     c.post(
         "/schema/collections",
         json!({"name": "m", "fields": [{"name": "n", "type": "integer"}]}),
@@ -466,7 +466,7 @@ async fn destructive_without_confirm_is_refused() {
     let db = TestDb::create().await;
     let pool = db.pool(2).await;
     let node = db.node("n1").await;
-    let c = Client::new(&node);
+    let c = Client::admin(&node).await;
     c.post(
         "/schema/collections",
         json!({"name": "doc", "fields": [{"name": "a", "type": "string"}, {"name": "b", "type": "string"}]}),
@@ -571,7 +571,7 @@ async fn failed_migration_rolls_back_registry_and_ddl() {
     let db = TestDb::create().await;
     let pool = db.pool(2).await;
     let node = db.node("n1").await;
-    let c = Client::new(&node);
+    let c = Client::admin(&node).await;
 
     // Case A: the table already exists outside the registry, so CREATE TABLE
     // fails *after* the registry rows were written inside the transaction.
@@ -707,7 +707,7 @@ async fn adding_not_null_column_without_default_to_populated_table_rolls_back() 
     let db = TestDb::create().await;
     let pool = db.pool(2).await;
     let node = db.node("n1").await;
-    let c = Client::new(&node);
+    let c = Client::admin(&node).await;
     c.post(
         "/schema/collections",
         json!({"name": "p", "fields": [{"name": "a", "type": "text"}]}),
@@ -753,7 +753,7 @@ async fn dry_run_create_returns_plan_without_executing() {
     let db = TestDb::create().await;
     let pool = db.pool(2).await;
     let node = db.node("n1").await;
-    let c = Client::new(&node);
+    let c = Client::admin(&node).await;
 
     let (s, b) = c
         .post(

@@ -1,0 +1,255 @@
+//! Server configuration beyond `ochna_core::Config` (database, bind address,
+//! node id): authentication, CORS, body limit and the first-administrator
+//! bootstrap. Everything comes from the environment, see `docs/api-phase1.md`.
+
+use axum::http::HeaderValue;
+use ochna_auth::AuthConfig;
+use ochna_core::{Error, Result};
+use uuid::Uuid;
+
+/// Default maximum request body (2 MiB).
+pub const DEFAULT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Which browser origins may call the API.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CorsPolicy {
+    /// No CORS headers at all (same-origin deployments).
+    #[default]
+    None,
+    /// Any origin (development only).
+    Permissive,
+    /// Exactly these origins.
+    Origins(Vec<String>),
+}
+
+impl CorsPolicy {
+    /// Parse `OCHNA_CORS_ORIGINS`: a comma separated list of origins, or `*`.
+    /// An empty value means no CORS.
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(CorsPolicy::None);
+        }
+        if raw == "*" {
+            return Ok(CorsPolicy::Permissive);
+        }
+        let origins: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if origins.is_empty() {
+            return Ok(CorsPolicy::None);
+        }
+        for o in &origins {
+            if o == "*" {
+                return Err("'*' cannot be combined with other origins".into());
+            }
+            HeaderValue::from_str(o).map_err(|_| format!("invalid CORS origin '{o}'"))?;
+        }
+        Ok(CorsPolicy::Origins(origins))
+    }
+}
+
+/// Credentials of the administrator to create on first start.
+#[derive(Clone)]
+pub struct AdminBootstrap {
+    pub email: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for AdminBootstrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminBootstrap")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Everything the HTTP layer needs besides the database and node settings.
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub auth: AuthConfig,
+    pub cors: CorsPolicy,
+    pub body_limit: usize,
+    /// Created when the database has no users yet.
+    pub admin: Option<AdminBootstrap>,
+}
+
+impl ServerOptions {
+    /// Options with sane defaults around an explicit auth configuration.
+    pub fn new(auth: AuthConfig) -> Self {
+        ServerOptions {
+            auth,
+            cors: CorsPolicy::None,
+            body_limit: DEFAULT_BODY_LIMIT_BYTES,
+            admin: None,
+        }
+    }
+
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Read the options from an arbitrary key lookup (testable without
+    /// touching the process environment).
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let dev = matches!(
+            get("OCHNA_DEV_INSECURE").as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes")
+        );
+        let secret_given = get("OCHNA_JWT_SECRET").is_some_and(|s| !s.is_empty());
+
+        let auth = if !secret_given && dev {
+            tracing::warn!(
+                "OCHNA_DEV_INSECURE=1 and no OCHNA_JWT_SECRET: using a random signing key, \
+                 all sessions end when the server restarts. Never use this in production"
+            );
+            // Two v4 UUIDs: 64 hex characters from the OS CSPRNG.
+            let random = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            AuthConfig::from_lookup(|k| {
+                if k == "OCHNA_JWT_SECRET" {
+                    Some(random.clone())
+                } else {
+                    get(k)
+                }
+            })
+        } else {
+            AuthConfig::from_lookup(&get)
+        }
+        .map_err(|e| Error::Config(e.to_string()))?;
+
+        let cors = match get("OCHNA_CORS_ORIGINS").filter(|s| !s.trim().is_empty()) {
+            Some(raw) => CorsPolicy::parse(&raw)
+                .map_err(|e| Error::Config(format!("OCHNA_CORS_ORIGINS: {e}")))?,
+            None if dev => CorsPolicy::Permissive,
+            None => CorsPolicy::None,
+        };
+
+        let body_limit = match get("OCHNA_BODY_LIMIT_BYTES").filter(|s| !s.trim().is_empty()) {
+            Some(raw) => raw
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "OCHNA_BODY_LIMIT_BYTES must be a positive number, got '{raw}'"
+                    ))
+                })?,
+            None => DEFAULT_BODY_LIMIT_BYTES,
+        };
+
+        let admin = match (
+            get("OCHNA_ADMIN_EMAIL").filter(|s| !s.trim().is_empty()),
+            get("OCHNA_ADMIN_PASSWORD").filter(|s| !s.is_empty()),
+        ) {
+            (Some(email), Some(password)) => Some(AdminBootstrap { email, password }),
+            (None, None) => None,
+            _ => {
+                tracing::warn!(
+                    "only one of OCHNA_ADMIN_EMAIL / OCHNA_ADMIN_PASSWORD is set: no administrator will be created"
+                );
+                None
+            }
+        };
+
+        Ok(ServerOptions {
+            auth,
+            cors,
+            body_limit,
+            admin,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn secret_is_required_unless_dev_insecure() {
+        assert!(ServerOptions::from_lookup(lookup(&[])).is_err());
+        assert!(ServerOptions::from_lookup(lookup(&[("OCHNA_DEV_INSECURE", "0")])).is_err());
+        let dev = ServerOptions::from_lookup(lookup(&[("OCHNA_DEV_INSECURE", "1")])).unwrap();
+        // dev mode: permissive CORS unless configured otherwise
+        assert_eq!(dev.cors, CorsPolicy::Permissive);
+        // a too short secret is refused even in dev mode
+        assert!(
+            ServerOptions::from_lookup(lookup(&[
+                ("OCHNA_DEV_INSECURE", "1"),
+                ("OCHNA_JWT_SECRET", "short")
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn production_defaults() {
+        let o = ServerOptions::from_lookup(lookup(&[("OCHNA_JWT_SECRET", SECRET)])).unwrap();
+        assert_eq!(o.cors, CorsPolicy::None);
+        assert_eq!(o.body_limit, 2 * 1024 * 1024);
+        assert!(o.admin.is_none());
+    }
+
+    #[test]
+    fn overrides_and_admin_bootstrap() {
+        let o = ServerOptions::from_lookup(lookup(&[
+            ("OCHNA_JWT_SECRET", SECRET),
+            (
+                "OCHNA_CORS_ORIGINS",
+                "https://a.example, https://b.example/",
+            ),
+            ("OCHNA_BODY_LIMIT_BYTES", "1024"),
+            ("OCHNA_ADMIN_EMAIL", "root@example.com"),
+            ("OCHNA_ADMIN_PASSWORD", "a long enough password"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            o.cors,
+            CorsPolicy::Origins(vec!["https://a.example".into(), "https://b.example".into()])
+        );
+        assert_eq!(o.body_limit, 1024);
+        let admin = o.admin.unwrap();
+        assert_eq!(admin.email, "root@example.com");
+        assert!(!format!("{admin:?}").contains("long enough"));
+        assert!(
+            ServerOptions::from_lookup(lookup(&[
+                ("OCHNA_JWT_SECRET", SECRET),
+                ("OCHNA_BODY_LIMIT_BYTES", "0")
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn half_configured_admin_is_ignored() {
+        let o = ServerOptions::from_lookup(lookup(&[
+            ("OCHNA_JWT_SECRET", SECRET),
+            ("OCHNA_ADMIN_EMAIL", "root@example.com"),
+        ]))
+        .unwrap();
+        assert!(o.admin.is_none());
+    }
+
+    #[test]
+    fn cors_parse() {
+        assert_eq!(CorsPolicy::parse("").unwrap(), CorsPolicy::None);
+        assert_eq!(CorsPolicy::parse("*").unwrap(), CorsPolicy::Permissive);
+        assert!(CorsPolicy::parse("https://a.example,*").is_err());
+        assert!(CorsPolicy::parse("bad\nvalue").is_err());
+    }
+}

@@ -16,7 +16,7 @@ async fn schema_change_on_node_a_is_live_on_node_b_within_one_second() {
     let db = TestDb::create().await;
     let node_a = db.node("node-a").await;
     let node_b = db.node("node-b").await;
-    let (a, b) = (Client::new(&node_a), Client::new(&node_b));
+    let (a, b) = (Client::admin(&node_a).await, Client::admin(&node_b).await);
     // let both listeners attach before the first change
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(node_b.service.handle().version(), 0);
@@ -93,7 +93,7 @@ async fn concurrent_changes_from_two_nodes_are_serialised() {
     let pool = db.pool(2).await;
     let node_a = db.node("node-a").await;
     let node_b = db.node("node-b").await;
-    let (a, b) = (Client::new(&node_a), Client::new(&node_b));
+    let (a, b) = (Client::admin(&node_a).await, Client::admin(&node_b).await);
 
     let mut versions = Vec::new();
     for round in 0..3 {
@@ -184,7 +184,7 @@ async fn poll_fallback_converges_without_notification() {
 async fn late_joining_node_loads_current_schema() {
     let db = TestDb::create().await;
     let node_a = db.node("node-a").await;
-    let a = Client::new(&node_a);
+    let a = Client::admin(&node_a).await;
     a.post(
         "/schema/collections",
         json!({"name": "early", "fields": [{"name": "t", "type": "text"}]}),

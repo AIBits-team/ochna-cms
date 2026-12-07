@@ -26,6 +26,7 @@ Implemented in `crates/ochna-server/src/` (`routes/`, `enforce.rs`, `openapi.rs`
 | no `Authorization` header | anonymous: the **Public** role's permissions apply |
 | `Authorization: Bearer <JWT>` | the user the access token was issued for |
 | `Authorization: Bearer ochna_pat_...` | the user owning the API token, with their *current* role |
+| `Authorization: Bearer ochna_agt_...` | an agent acting for its owner, with the owner's *current* role intersected with the agent's cap role ([ADR-010](adr/010-agent-principals.md)); `GET /users/me` adds an `agent` object |
 
 A header that is present but not a valid bearer credential is **never** downgraded to anonymous: it is `401`
 (`token_invalid`, or `token_expired` for an expired JWT / API token). Clients refresh on `token_expired`.
@@ -220,6 +221,57 @@ The password hash is never returned.
 { "id": "uuid", "user_id": "uuid", "name": "ci", "prefix": "ab12cd34", "created_at": "...",
   "expires_at": null, "last_used_at": null, "revoked_at": null }
 ```
+
+## Activity log and revisions (ADR-009)
+
+Every item create, update and delete (REST, GraphQL and SOAP alike) and every applied schema change is recorded in the
+append-only activity log, in the same transaction as the change (a refused or rolled-back write leaves no entry).
+Each item write and schema change also stores a revision: the full item after the write (`null` after a delete) and
+the delta of changed fields, versioned per item from 1. Schema changes are revisions of the collection `$schema`,
+keyed by collection name.
+
+### `GET /activity` (admin only)
+
+Newest first, `{data: [activity], meta?}`. An activity: `id`, `at`, `actor` (`{kind, id, on_behalf_of}`; `kind` is
+`user`, `agent`, `token`, `anonymous` or `system`), `action` (`item.create`, `item.update`, `item.delete`,
+`schema.apply`), `collection`, `item`, `change_set_id`, `ip`, `summary` (`fields` changed, `bulk: n` for bulk writes,
+or the schema `change`, `class`, `operations`, `schema_version`), `revision_id`.
+
+Query: `collection`, `item`, `actor` (uuid), `actor_kind`, `action` (exact, or a prefix such as `item.*`),
+`change_set` (uuid), `since` / `until` (RFC 3339; `at >= since`, `at < until`), `limit` (default 100, max 1000),
+`offset`, `meta=total_count`. Unknown parameters are `400`.
+
+### `GET /items/{collection}/{id}/revisions`
+
+The item's revisions, newest first (`id`, `activity_id`, `collection`, `item`, `version`, `data`, `delta`, `at`,
+`action`, `actor`); paging as above. Administrators see every revision in full, also of deleted items. Anyone else
+needs read permission on the item as it is now (`404` when it does not exist or is not visible) and sees only the
+fields that permission lets them read.
+
+### `GET /revisions/{id}` (admin only)
+
+One revision in full; `404` when unknown.
+### Agents
+
+Agents ([ADR-010](adr/010-agent-principals.md)) act on behalf of an owner. Their effective permissions are the owner's role
+intersected with the optional cap role (actions both allow, fields intersected, filters and validations combined with `_and`).
+An agent is an administrator only when both roles are admin roles, and agent callers are always refused (`403`) on `/agents`,
+`/roles`, `/users` and `/tokens`. A paused agent's token gets `403`; a revoked token or an inactive owner `401 token_invalid`;
+an expired token `401 token_expired`. All checks run on every request.
+
+| | |
+|-|-|
+| `GET /agents` | `{data: [agent]}` |
+| `POST /agents` | `{name, description?, owner_user_id?, autonomy_level?, cap_role_id?, max_runs_per_day?, max_tokens_per_day?}` (`owner_user_id` default: the caller; `autonomy_level` `suggest`, `draft` (default), `edit` or `publish`) -> `201 {data: agent}` |
+| `GET /agents/{id}` | `{data: agent}` |
+| `PATCH /agents/{id}` | any of the create fields plus `status`; `null` clears `cap_role_id` and the budgets |
+| `DELETE /agents/{id}` | `204`; deletes the agent and its tokens |
+| `POST /agents/{id}/pause`, `POST /agents/{id}/resume` | `{data: agent}` |
+| `GET /agents/{id}/tokens` | `{data: [token]}`, newest first |
+| `POST /agents/{id}/tokens` | `{name, expires_at?}` (default expiry: now + `OCHNA_AGENT_TOKEN_TTL_SECS`, 24 hours) -> `201 {data: {...token, "token": "ochna_agt_..."}}`. **The secret is returned only here.** |
+| `DELETE /agents/{id}/tokens/{tid}` | `204`; revokes the token (idempotent), effective on the next request |
+
+Budgets are stored only; they are not enforced yet. A role used as a cap cannot be deleted (`409 role_in_use`).
 
 ## Schema endpoints (Phase 0 shapes)
 

@@ -588,7 +588,8 @@ async fn api_tokens_lifecycle() {
             role_id: Some(role.id),
             admin: false,
             app_access: false,
-            ip: None
+            ip: None,
+            ..Default::default()
         }
     );
     let who = svc

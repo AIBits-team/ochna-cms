@@ -96,7 +96,7 @@ async fn me(Authed(who): Authed, State(st): State<AppState>) -> Result<Json<Valu
         }
         None => (Value::Null, false, false),
     };
-    Ok(data(json!({
+    let mut body = json!({
         "id": user.id,
         "email": user.email,
         "first_name": user.first_name,
@@ -104,5 +104,17 @@ async fn me(Authed(who): Authed, State(st): State<AppState>) -> Result<Json<Valu
         "role": role,
         "admin": admin,
         "app_access": app_access,
-    })))
+    });
+    // An agent sees its owner as the user, plus who it is and its effective flags.
+    if let Some(agent_id) = who.agent_id {
+        body["admin"] = json!(who.admin);
+        body["app_access"] = json!(who.app_access);
+        body["agent"] = json!({
+            "id": agent_id,
+            "on_behalf_of": who.on_behalf_of,
+            "autonomy_level": who.autonomy,
+            "cap_role_id": who.agent_cap.as_ref().and_then(|c| c.cap_role_id),
+        });
+    }
+    Ok(data(body))
 }

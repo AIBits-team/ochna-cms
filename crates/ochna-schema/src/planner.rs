@@ -103,6 +103,15 @@ pub enum Operation {
     DropTable {
         table: String,
     },
+    /// Change the `description` / `agent_hint` of the collection (`field`
+    /// absent) or of one field. Registry metadata only: compiles to no SQL.
+    SetAnnotations {
+        table: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        description: Option<String>,
+        agent_hint: Option<String>,
+    },
     /// Change the settings of a flex collection (registry only, never DDL).
     SetFlexOptions {
         collection: String,
@@ -125,6 +134,7 @@ impl Operation {
             Operation::DropIndex { .. } => "drop_index",
             Operation::DropColumn { .. } => "drop_column",
             Operation::DropTable { .. } => "drop_table",
+            Operation::SetAnnotations { .. } => "set_annotations",
             Operation::SetFlexOptions { .. } => "set_flex_options",
         }
     }
@@ -181,6 +191,14 @@ impl Operation {
             ),
             Operation::DropColumn { table, column } => format!("drop column {table}.{column}"),
             Operation::DropTable { table } => format!("drop table {table}"),
+            Operation::SetAnnotations {
+                table,
+                field: Some(f),
+                ..
+            } => format!("update annotations of {table}.{f} (metadata only)"),
+            Operation::SetAnnotations { table, .. } => {
+                format!("update annotations of {table} (metadata only)")
+            }
             Operation::SetFlexOptions {
                 collection,
                 infer_attributes,
@@ -353,6 +371,17 @@ fn diff_typed(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Resul
                 ));
             }
             diff_fields(&mut plan, old, new)?;
+            if old.description != new.description || old.agent_hint != new.agent_hint {
+                plan.push(
+                    Operation::SetAnnotations {
+                        table: new.table_name(),
+                        field: None,
+                        description: new.description.clone(),
+                        agent_hint: new.agent_hint.clone(),
+                    },
+                    OpClass::Instant,
+                );
+            }
         }
     }
     Ok(plan)
@@ -479,6 +508,17 @@ fn diff_fields(plan: &mut Plan, old: &CollectionDef, new: &CollectionDef) -> Res
                     table: table.clone(),
                     column: col.clone(),
                     unique: true,
+                },
+                OpClass::Instant,
+            );
+        }
+        if of.description != nf.description || of.agent_hint != nf.agent_hint {
+            plan.push(
+                Operation::SetAnnotations {
+                    table: table.clone(),
+                    field: Some(col.clone()),
+                    description: nf.description.clone(),
+                    agent_hint: nf.agent_hint.clone(),
                 },
                 OpClass::Instant,
             );
@@ -792,6 +832,41 @@ mod tests {
         flex.mode = crate::model::CollectionMode::Flex;
         assert!(diff(Some(&typed), Some(&flex)).is_err());
         assert!(diff(Some(&flex), Some(&typed)).is_err());
+    }
+
+    #[test]
+    fn annotation_changes_are_instant_and_compile_to_no_sql() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String)]);
+        let mut new = old.clone();
+        new.description = Some("Blog posts".into());
+        new.fields[0].agent_hint = Some("Keep it under 60 characters".into());
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("set_annotations", OpClass::Instant),
+                ("set_annotations", OpClass::Instant)
+            ]
+        );
+        assert_eq!(plan.class(), OpClass::Instant);
+        assert!(!plan.requires_confirmation());
+        let compiled = plan.compile().unwrap();
+        assert!(compiled.iter().all(|c| c.sql.is_empty()), "{compiled:?}");
+        // annotations on a brand-new collection travel with create_table
+        let created = diff(None, Some(&new)).unwrap();
+        assert_eq!(classes(&created), vec![("create_table", OpClass::Instant)]);
+        // unchanged annotations produce nothing
+        assert!(diff(Some(&new), Some(&new)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn annotations_do_not_hide_real_changes() {
+        let old = coll(vec![FieldDef::new("n", FieldType::Integer)]);
+        let mut new = old.clone();
+        new.fields[0].description = Some("count".into());
+        new.fields[0].field_type = FieldType::Bigint;
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(plan.class(), OpClass::Rewrite);
     }
 
     #[test]

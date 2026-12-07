@@ -285,6 +285,24 @@ fn scalar_value(e: &Element, ty: ochna_schema::FieldType, field: &str) -> Result
     text_to_json(ty, field, &e.text)
 }
 
+/// One value of an `_in` / `_nin` list or one bound of `_between`. REST refuses
+/// `null` there (`invalid_value`); an `xsi:nil` element must not be read as the
+/// empty string.
+fn list_operand(
+    vt: ochna_schema::FieldType,
+    field: &str,
+    op: &str,
+    e: &Element,
+) -> Result<Value, Fault> {
+    if is_nil(e) {
+        return Err(Fault::invalid_value(
+            field,
+            format!("invalid value for field '{field}': {op} cannot contain null"),
+        ));
+    }
+    text_to_json(vt, field, &e.text)
+}
+
 fn unknown_field(c: &CollectionDef, field: &str) -> Fault {
     Fault::new(
         422,
@@ -440,7 +458,7 @@ fn conditions(
                 let list = opel
                     .children
                     .iter()
-                    .map(|v| text_to_json(vt, field, &v.text))
+                    .map(|v| list_operand(vt, field, name, v))
                     .collect::<Result<Vec<_>, _>>()?;
                 if list.len() > crate::types::MAX_IN_VALUES {
                     return Err(Fault::new(
@@ -460,8 +478,8 @@ fn conditions(
             }
             OperandShape::Range => {
                 check_children(opel, name, &["from", "to"], &[])?;
-                let from = text_to_json(vt, field, &required(opel, name, "from")?.text)?;
-                let to = text_to_json(vt, field, &required(opel, name, "to")?.text)?;
+                let from = list_operand(vt, field, name, required(opel, name, "from")?)?;
+                let to = list_operand(vt, field, name, required(opel, name, "to")?)?;
                 Op::Between(from, to)
             }
             OperandShape::Flag => {
@@ -638,6 +656,24 @@ mod tests {
         assert_eq!(
             f("<meta><_in><value>1</value></_in></meta>"),
             (400, "invalid_operator".into())
+        );
+        // a nil list value or bound is a null: refused as REST does, never read as ""
+        let nil = "<value xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" i:nil=\"true\"/>";
+        assert_eq!(
+            f(&format!("<title><_in>{nil}<value>a</value></_in></title>")),
+            (400, "invalid_value".into())
+        );
+        assert_eq!(
+            f(&format!(
+                "<title><_nin><value>a</value>{nil}</_nin></title>"
+            )),
+            (400, "invalid_value".into())
+        );
+        assert_eq!(
+            f(
+                "<views><_between><from xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" i:nil=\"true\"/><to>3</to></_between></views>"
+            ),
+            (400, "invalid_value".into())
         );
         let deep = format!("{}{}", "<_not>".repeat(20), "</_not>".repeat(20));
         assert_eq!(f(&deep), (400, "filter_too_deep".into()));

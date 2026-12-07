@@ -113,6 +113,14 @@ pub struct FieldDef {
     /// Constant default value. `None` / JSON `null` means "no default".
     #[serde(default)]
     pub default: Option<Value>,
+    /// What the field means, for people and agents (optional, plain text).
+    /// Metadata only: changing it never touches the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Guidance written for AI agents (how to fill or interpret the field).
+    /// Metadata only, shown to agents as data, never executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_hint: Option<String>,
 }
 
 impl FieldDef {
@@ -124,7 +132,25 @@ impl FieldDef {
             nullable: true,
             unique: false,
             default: None,
+            description: None,
+            agent_hint: None,
         }
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn with_agent_hint(mut self, hint: impl Into<String>) -> Self {
+        self.agent_hint = Some(hint.into());
+        self
+    }
+
+    /// Trim the annotations and turn empty ones into `None`.
+    pub fn normalize_annotations(&mut self) {
+        crate::annotation::normalize(&mut self.description);
+        crate::annotation::normalize(&mut self.agent_hint);
     }
 
     pub fn not_null(mut self) -> Self {
@@ -142,9 +168,12 @@ impl FieldDef {
         self
     }
 
-    /// Validate name and default value.
+    /// Validate name, default value and annotations.
     pub fn validate(&self) -> Result<()> {
         ident::validate_field_name(&self.name)?;
+        let what = format!("field '{}'", self.name);
+        crate::annotation::validate(&what, "description", self.description.as_deref())?;
+        crate::annotation::validate(&what, "agent_hint", self.agent_hint.as_deref())?;
         if let Some(d) = &self.default {
             validate_default(self.field_type, d)
                 .map_err(|e| Error::validation(format!("field '{}': {e}", self.name)))?;

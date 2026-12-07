@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
+use ochna_audit::AuditService;
 use ochna_auth::{Accountability, AuthService};
 use ochna_changeset::{ChangeSetService, Level};
 use ochna_graphql::{GraphqlOptions, GraphqlService};
+use ochna_mcp::McpOptions;
 use ochna_schema::SchemaService;
 use ochna_soap::SoapService;
 
@@ -19,11 +21,14 @@ pub type AutonomyResolver = Arc<dyn Fn(&Accountability) -> Option<Level> + Send 
 pub struct AppState {
     pub schema: SchemaService,
     pub auth: AuthService,
+    pub audit: AuditService,
     pub openapi: Arc<OpenApiCache>,
     pub graphql: Arc<GraphqlService>,
     pub soap: Arc<SoapService>,
     pub changesets: ChangeSetService,
     pub autonomy: AutonomyResolver,
+    /// MCP adapter options (`/mcp`).
+    pub mcp: Arc<McpOptions>,
     /// The flex database; `None` when `OCHNA_FLEX_DATABASE_URL` is not set.
     pub flex: Option<Arc<FlexRuntime>>,
 }
@@ -44,11 +49,13 @@ impl AppState {
         AppState {
             changesets,
             autonomy: Arc::new(|_| None),
+            audit: AuditService::new(schema.pool().clone()),
             schema,
             auth,
             openapi: Arc::new(OpenApiCache::default()),
             graphql,
             soap: Arc::new(SoapService::default()),
+            mcp: crate::mcp::default_options(),
             flex: None,
         }
     }
@@ -85,6 +92,12 @@ impl AppState {
     /// Use this autonomy resolver for change set authors.
     pub fn with_autonomy(mut self, resolver: AutonomyResolver) -> Self {
         self.autonomy = resolver;
+        self
+    }
+
+    /// Use these MCP options (enabled, anonymous access, limits).
+    pub fn with_mcp(mut self, options: McpOptions) -> Self {
+        self.mcp = Arc::new(options);
         self
     }
 

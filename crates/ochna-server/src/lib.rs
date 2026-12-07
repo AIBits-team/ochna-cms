@@ -5,6 +5,7 @@
 //! where permissions meet `ochna-query` (ADR-003), [`extract`] authenticates
 //! requests, [`openapi`] renders the live API description.
 
+pub mod audit;
 pub mod changesets;
 pub mod config;
 pub mod enforce;
@@ -12,6 +13,7 @@ pub mod error;
 pub mod extract;
 pub mod flex;
 pub mod graphql;
+pub mod mcp;
 pub mod openapi;
 pub mod routes;
 pub mod state;
@@ -92,6 +94,10 @@ impl Node {
         opts: ServerOptions,
     ) -> Result<Node> {
         ochna_db::run_migrations(&pool).await?;
+        ochna_audit::migrate(&pool).await.map_err(|e| match e {
+            ochna_audit::AuditError::Database(e) => Error::Database(e),
+            other => Error::Config(other.to_string()),
+        })?;
         let auth = AuthService::init(pool.clone(), opts.auth.clone())
             .await
             .map_err(auth_err)?;
@@ -143,7 +149,8 @@ impl Node {
         let state = AppState::new(service.clone(), auth.clone())
             .with_flex(flex)
             .with_graphql(opts.graphql.clone())
-            .with_soap(opts.soap.clone());
+            .with_soap(opts.soap.clone())
+            .with_mcp(opts.mcp.clone());
         let changesets = state.changesets.clone();
         let router = routes::router(state, &opts.cors, opts.body_limit);
         Ok(Node {

@@ -27,11 +27,19 @@ export interface Field {
   nullable: boolean;
   unique: boolean;
   default: unknown | null;
+  /** What the field means (optional, plain text). */
+  description?: string;
+  /** Guidance for AI agents (optional, plain text). */
+  agent_hint?: string;
 }
 
 export interface Collection {
   id?: string;
   name: string;
+  /** What the collection holds (optional, plain text). */
+  description?: string;
+  /** Guidance for AI agents (optional, plain text). */
+  agent_hint?: string;
   fields: Field[];
 }
 
@@ -52,6 +60,8 @@ export interface FieldInput {
   nullable?: boolean;
   unique?: boolean;
   default?: unknown | null;
+  description?: string | null;
+  agent_hint?: string | null;
 }
 
 /** Partial field change for PATCH /schema/collections/{c}/fields/{f}. */
@@ -59,6 +69,8 @@ export type FieldPatch = Partial<FieldInput>;
 
 export interface CreateCollectionInput {
   name: string;
+  description?: string;
+  agent_hint?: string;
   fields: FieldInput[];
   confirm?: boolean;
 }
@@ -213,4 +225,54 @@ export interface TokenInput {
   name: string;
   user_id?: string;
   expires_at?: string;
+}
+
+/* ------------------------------------------------------------------ agents (ADR-010) */
+
+export const AUTONOMY_LEVELS = ['suggest', 'draft', 'edit', 'publish'] as const;
+
+/** How much an agent may do on its own (ordered: suggest < draft < edit < publish). */
+export type AutonomyLevel = (typeof AUTONOMY_LEVELS)[number];
+
+export type AgentStatus = 'active' | 'paused';
+
+export interface Agent {
+  id: string;
+  name: string;
+  description: string;
+  owner_user_id: string;
+  status: AgentStatus;
+  autonomy_level: AutonomyLevel;
+  /** Role whose permissions cap the agent; null = the owner's role only. */
+  cap_role_id: string | null;
+  max_runs_per_day: number | null;
+  max_tokens_per_day: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentInput {
+  name?: string;
+  description?: string;
+  owner_user_id?: string;
+  autonomy_level?: AutonomyLevel;
+  cap_role_id?: string | null;
+  max_runs_per_day?: number | null;
+  max_tokens_per_day?: number | null;
+}
+
+export interface AgentToken {
+  id: string;
+  agent_id: string;
+  name: string;
+  prefix: string;
+  created_at: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+/** Response of POST /agents/{id}/tokens: the secret is never shown again. */
+export interface CreatedAgentToken extends AgentToken {
+  token: string;
 }

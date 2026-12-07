@@ -24,7 +24,7 @@ flowchart LR
         extract["extract.rs<br/>authenticate the request<br/>(JWT, API token, anonymous)"]
         enforce["enforce.rs<br/>single enforcement point<br/>permission to Scope"]
         query["ochna-query<br/>Operation IR, filter language,<br/>SQL compiler and executor"]
-        auth["ochna-auth<br/>users, roles, permissions,<br/>tokens, login throttle"]
+        auth["ochna-auth<br/>users, roles, permissions,<br/>tokens, agents, login throttle"]
         schema["ochna-schema<br/>SchemaService, planner,<br/>DDL, immutable SchemaSnapshot"]
     end
 
@@ -55,11 +55,13 @@ another in under a second) is exercised by `crates/ochna-server/tests/multi_node
 | ----- | -------------- |
 | `ochna-core` | Environment configuration (database, bind address, node id), the shared error type, the dynamic `Value` type. |
 | `ochna-db` | Connection pool and the embedded registry migrations. |
-| `ochna-schema` | Field types and collection definitions, the migration planner (classifies changes as instant, rewrite or destructive), the DDL compiler, the transactional apply service, the immutable `SchemaSnapshot` and cross-node sync (ADR-001, ADR-002). |
+| `ochna-schema` | Field types and collection definitions, the migration planner (classifies changes as instant, rewrite or destructive; annotation-only changes are instant without SQL), the DDL compiler, the transactional apply service, the immutable `SchemaSnapshot` and cross-node sync (ADR-001, ADR-002). |
 | `ochna-query` | The protocol-independent Operation IR (`Read`, `Create`, `Update`, `Delete`), the JSON filter language, and a compiler that validates against a snapshot, applies a permission `Scope` and emits parameterised SQL (ADR-003). It never decides permissions. |
-| `ochna-auth` | Users, roles, permissions (field allow-list, row filter, validation, presets), password hashing (Argon2), JWT access tokens, rotating refresh tokens, API tokens, login throttling, first-administrator bootstrap, and the in-memory policy engine that reloads on `NOTIFY`. |
+| `ochna-auth` | Users, roles, permissions (field allow-list, row filter, validation, presets), password hashing (Argon2), JWT access tokens, rotating refresh tokens, API tokens, login throttling, first-administrator bootstrap, agents (principals acting for an owner with a cap role, an autonomy level and short-lived `ochna_agt_` tokens, ADR-010), and the in-memory policy engine that reloads on `NOTIFY` (agents get the intersection of owner and cap role). |
+| `ochna-audit` | The append-only activity log (`ochna_activity`) and item/schema revisions (`ochna_revisions`) with their own migrations; recorded inside the write's transaction by the enforcement point and the schema apply hook, read through `/activity` and the revision routes ([ADR-009](adr/009-revisions-and-activity-log.md)). |
 | `ochna-soap` | The SOAP 1.1 / 1.2 adapter ([ADR-007](adr/007-soap-adapter.md), [soap.md](soap.md)): WSDL/XSD generation from the snapshot, hardened envelope parsing, request decoding into the same operations REST uses, faults, and the REST/SOAP parity helper. It never decides permissions; `ochna-server` mounts it at `/soap`. |
 | `ochna-changeset` | Change sets ([ADR-012](adr/012-change-sets.md), [change-sets.md](change-sets.md)): agent writes as stored operation lists that are planned by a rolled-back dry run, decided by a pure autonomy policy (destructive steps and permission changes always need a person), applied in one transaction with the author's permissions, and undone through inverses captured at apply time. Reaches the enforcement point through its `ItemGate` trait; owns its tables and migrations. |
+| `ochna-mcp` | The MCP adapter ([ADR-011](adr/011-mcp-server.md), [mcp.md](mcp.md)) built on `rmcp`: stateless Streamable HTTP, read-only tools (`describe_schema`, `describe_collection`, `search_items`, `get_item`, `count_items`) and `ochna://collections/{name}` resources, result size limits. It never decides permissions: reads go through a `Backend` trait that `ochna-server` implements on its enforcement point; mounted at `/mcp`. |
 | `ochna-server` | The `ochna-server` binary and library: the axum REST adapter, request authentication, the enforcement point that joins `ochna-auth` and `ochna-query`, error mapping, the live OpenAPI generator, the `/change-sets` routes. |
 
 Outside the workspace: `admin/` (the Svelte 5 + SvelteKit admin, a static site, ADR-005),

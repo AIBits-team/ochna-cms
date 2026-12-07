@@ -81,7 +81,7 @@ createClient<Collections>({
 | `deleteMany({keys} \| {filter}, opts?)` | `DELETE /items/{c}` `{keys\|filter}` | `void` |
 | `count(filter?, opts?)` | `GET /items/{c}?fields=id&limit=1&meta=total_count` | `number` |
 
-`list` query: `fields`, `filter`, `sort` (`'-created_at'` is descending), `limit` (1 to 1000, server default 100),
+`list` query: `fields`, `filter`, `sort` (`'-created_at'` is descending), `limit` (0 to 1000, server default 100),
 `offset`. Every method takes per-request options `{signal, timeout, headers}`.
 
 Bulk operations need exactly one of `keys` or `filter`; anything else throws before a request is made, and an
@@ -107,6 +107,15 @@ articles.list({
 Operators: `_eq _neq _lt _lte _gt _gte _in _nin _null _nnull _contains _icontains _starts_with
 _istarts_with _ends_with _between _empty`. Which ones a field accepts depends on its type (ordering operators on
 strings and numbers, string operators on strings); the shorthand `{title: 'x'}` means `_eq`.
+
+The compile-time check cannot tell the string-like field types apart (`string`, `text`, `uuid`, `timestamp`
+and `decimal` are all `string` in TypeScript), but the server can: the substring operators (`_contains
+_icontains _starts_with _istarts_with _ends_with`) and `_empty` are only valid on `string` and `text` fields, and
+ordering operators (`_lt _lte _gt _gte _between`) are not valid on `uuid`, `boolean` or `json`. Anything else is
+`400 invalid_operator`. An empty `_in` list matches nothing, an empty `_nin` list everything, `_and: []` everything
+and `_or: []` nothing. In `updateMany`/`deleteMany`, a `filter` that matches every row by construction (`{}`,
+`{_and: []}`, `{_or: [{}]}`, which is also what `{title: undefined}` becomes) is rejected by the server with
+`400 invalid_operation`.
 
 The `f` helper builds the same objects, and checks them against the type expected where they are used:
 
@@ -232,7 +241,7 @@ createClient<Mine>({ url });
 The client expects:
 
 - `POST /auth/login {email, password}`, `POST /auth/refresh {refresh_token}` -> `{data: {access_token, refresh_token, expires_in}}`;
-  `POST /auth/logout {refresh_token}`; `GET /users/me` -> `{data: {id, email, first_name, last_name, role}}`.
+  `POST /auth/logout {refresh_token}`; `GET /users/me` -> `{data: {id, email, first_name, last_name, role: {id, name} | null, admin, app_access}}`.
 - `GET|POST /items/{collection}`, `GET|PATCH|DELETE /items/{collection}/{id}`, bulk `PATCH`/`DELETE /items/{collection}`
   with `{keys|filter, data?}`; responses `{data, meta?: {total_count}}`.
 - List query parameters `fields` (comma separated), `filter` (JSON), `sort` (comma separated, leading `-` descending),
@@ -248,6 +257,14 @@ pnpm install
 pnpm typecheck && pnpm lint && pnpm test && pnpm build
 node dist/cli.js codegen --from-file test/fixtures/schema.json --out /tmp/out.ts
 ```
+
+`pnpm test:e2e` runs the integration suite (`test/integration`) against a real `ochna-server`: it starts PostgreSQL
+(`crates/scripts/test-pg.sh`, port `PGPORT`, default 5433), builds and starts two server nodes on a fresh database
+(one with 1 s access tokens to exercise `token_expired`), and runs every SDK method, filter operator, error code,
+`ochna codegen` (compiled with `tsc`) and `/openapi.json` against them. Point `pnpm test:integration` at a server you
+started yourself with `OCHNA_E2E_URL` (plus `OCHNA_E2E_SHORT_URL`, `OCHNA_E2E_ADMIN_EMAIL`, `OCHNA_E2E_ADMIN_PASSWORD`,
+see `test/integration/env.ts`); without `OCHNA_E2E_URL` the suite is skipped. After a schema or generator change refresh
+`test/integration/e2e.generated.ts` with `OCHNA_E2E_UPDATE_GENERATED=1`.
 
 `pnpm test` also type-checks `test/*.test-d.ts`, which prove with `@ts-expect-error` that wrong field names and
 value types do not compile. After changing the generator, regenerate the committed fixture used by those tests:

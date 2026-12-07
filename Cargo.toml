@@ -11,6 +11,8 @@ members = [
     "crates/ochna-soap",
     "crates/ochna-flex",
     "crates/ochna-mcp",
+    "crates/ochna-audit",
+    "conformance",
 ]
 
 [workspace.package]
@@ -30,6 +32,7 @@ ochna-auth = { path = "crates/ochna-auth" }
 ochna-graphql = { path = "crates/ochna-graphql" }
 ochna-soap = { path = "crates/ochna-soap" }
 ochna-mcp = { path = "crates/ochna-mcp" }
+ochna-audit = { path = "crates/ochna-audit" }
 
 # external
 arc-swap = "1"

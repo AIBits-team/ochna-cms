@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use crate::{config::CorsPolicy, enforce::Enforcer, error::ApiError, state::AppState};
 
+pub mod activity;
 pub mod admin;
+pub mod agents;
 pub mod auth;
 pub mod items;
 pub mod schema;
@@ -61,6 +63,8 @@ pub fn router(state: AppState, cors: &CorsPolicy, body_limit: usize) -> Router {
         .merge(auth::routes())
         .merge(items::routes())
         .merge(admin::routes())
+        .merge(activity::routes())
+        .merge(agents::routes())
         .merge(crate::graphql::routes())
         .merge(soap::routes())
         .merge(crate::mcp::routes(&state))

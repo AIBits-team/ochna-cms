@@ -88,8 +88,8 @@ commits focused; reference issues in the footer (`Refs #123`). TODO: confirm sco
   left by other tests.
 - Permission-related changes need tests in the permission matrix (roadmap Phase 1 gate).
 - Anything that adds or changes protocol behaviour (REST, GraphQL, SOAP) should be
-  covered by the cross-protocol conformance suite in `conformance/` once it exists
-  (roadmap Phase 2 gate).
+  covered by a scenario of the cross-protocol conformance suite in `conformance/`
+  (`just conformance`, roadmap Phase 2 gate).
 - Schema-changing code needs tests for the transactional DDL and for snapshot
   invalidation across two nodes.
 - The admin needs `check`, `lint` and `test` passing, and `build` succeeding.

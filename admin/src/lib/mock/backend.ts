@@ -14,7 +14,10 @@
  *    access token expire so the refresh path can be tried
  */
 import {
+  AUTONOMY_LEVELS,
   PERMISSION_ACTIONS,
+  type Agent,
+  type AgentToken,
   type ApiToken,
   type Collection,
   type Field,
@@ -69,6 +72,10 @@ interface StoredToken extends ApiToken {
   secret: string;
 }
 
+interface StoredAgentToken extends AgentToken {
+  secret: string;
+}
+
 interface MockState {
   version: number;
   nodeId: string;
@@ -78,6 +85,8 @@ interface MockState {
   permissions: Record<string, Permission[]>;
   users: MockAccount[];
   tokens: StoredToken[];
+  agents: Agent[];
+  agentTokens: StoredAgentToken[];
   sessions: Map<string, Session>;
   access: Map<string, AccessToken>;
   /** refresh token -> session; `used` ones trigger reuse detection. */
@@ -131,6 +140,8 @@ function freshState(opts: MockOptions = {}): MockState {
     permissions: seed.permissions,
     users: seed.users,
     tokens: [],
+    agents: [],
+    agentTokens: [],
     sessions: new Map(),
     access: new Map(),
     refresh: new Map(),
@@ -224,6 +235,22 @@ function authenticate(headers: Headers): Principal {
     if (!user || user.status !== 'active') return fail(401, 'token_invalid', 'invalid token');
     t.last_used_at = nowIso();
     return principalFor(user);
+  }
+
+  if (token.startsWith('ochna_agt_')) {
+    // Simplified: the mock acts as the owner (owner's role, no permission
+    // intersection) and is admin only when owner and cap role are both admin.
+    const t = state.agentTokens.find((x) => x.secret === token);
+    if (!t || t.revoked_at) return fail(401, 'token_invalid', 'invalid token');
+    if (t.expires_at && Date.parse(t.expires_at) <= Date.now()) return fail(401, 'token_expired', 'token expired');
+    const agent = state.agents.find((x) => x.id === t.agent_id);
+    const owner = agent && state.users.find((u) => u.id === agent.owner_user_id);
+    if (!agent || !owner || owner.status !== 'active') return fail(401, 'token_invalid', 'invalid token');
+    if (agent.status !== 'active') return fail(403, 'forbidden', 'the agent is paused');
+    t.last_used_at = nowIso();
+    const p = principalFor(owner);
+    const cap = state.roles.find((r) => r.id === agent.cap_role_id);
+    return p.kind === 'user' ? { ...p, admin: p.admin && cap?.admin_access === true } : p;
   }
 
   const a = state.access.get(token);
@@ -1134,6 +1161,9 @@ function handleUsers(method: string, path: string, query: URLSearchParams, body:
   if (method === 'DELETE') {
     state.users = state.users.filter((u) => u !== user);
     state.tokens = state.tokens.filter((t) => t.user_id !== user.id);
+    const gone = new Set(state.agents.filter((a) => a.owner_user_id === user.id).map((a) => a.id));
+    state.agents = state.agents.filter((a) => !gone.has(a.id));
+    state.agentTokens = state.agentTokens.filter((t) => !gone.has(t.agent_id));
     revokeSessionsOf(user.id);
     return noContent();
   }
@@ -1193,6 +1223,154 @@ function handleTokens(method: string, path: string, query: URLSearchParams, body
   return null;
 }
 
+/* ----------------------------------------------------------------------- agents */
+
+const AGENT_TOKEN_TTL_MS = 24 * 3_600_000;
+
+function publicAgentToken(t: StoredAgentToken): AgentToken {
+  const { secret, ...rest } = t;
+  void secret;
+  return rest;
+}
+
+function nullableInt(b: Record<string, unknown>, key: string): number | null | undefined {
+  const v = b[key];
+  if (v === undefined || v === null) return v as null | undefined;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) fail(422, 'invalid_input', `${key} must be a non-negative integer`);
+  return v as number;
+}
+
+/** Validates and applies agent fields shared by create and update. */
+function applyAgentFields(agent: Agent, b: Record<string, unknown>): void {
+  if (b.name !== undefined) {
+    const name = strField(b, 'name')!.trim();
+    if (!name || name.length > 100) fail(422, 'invalid_input', 'agent name must be 1 to 100 characters');
+    agent.name = name;
+  }
+  if (b.description !== undefined) agent.description = strField(b, 'description')!.trim();
+  if (b.owner_user_id !== undefined) {
+    const owner = strField(b, 'owner_user_id')!;
+    if (!state.users.some((u) => u.id === owner)) fail(404, 'not_found', 'user not found');
+    agent.owner_user_id = owner;
+  }
+  if (b.autonomy_level !== undefined) {
+    const level = strField(b, 'autonomy_level')!;
+    if (!(AUTONOMY_LEVELS as readonly string[]).includes(level)) fail(422, 'validation_error', `unknown autonomy level '${level}'`);
+    agent.autonomy_level = level as Agent['autonomy_level'];
+  }
+  if (b.status !== undefined) {
+    if (b.status !== 'active' && b.status !== 'paused') fail(422, 'validation_error', 'status must be active or paused');
+    agent.status = b.status as Agent['status'];
+  }
+  if ('cap_role_id' in b) {
+    const cap = b.cap_role_id === null ? null : strField(b, 'cap_role_id')!;
+    if (cap && !state.roles.some((r) => r.id === cap)) fail(404, 'not_found', 'role not found');
+    agent.cap_role_id = cap;
+  }
+  const runs = nullableInt(b, 'max_runs_per_day');
+  if (runs !== undefined) agent.max_runs_per_day = runs;
+  const toks = nullableInt(b, 'max_tokens_per_day');
+  if (toks !== undefined) agent.max_tokens_per_day = toks;
+}
+
+const AGENT_KEYS = ['name', 'description', 'owner_user_id', 'autonomy_level', 'cap_role_id', 'max_runs_per_day', 'max_tokens_per_day'];
+
+function handleAgents(method: string, path: string, body: unknown, p: Principal): Response | null {
+  const m = /^\/agents(?:\/([^/]+)(?:\/(pause|resume|tokens)(?:\/([^/]+))?)?)?$/.exec(path);
+  if (!m) return null;
+  const admin = requireAdmin(p);
+  const id = m[1] ? decodeURIComponent(m[1]) : null;
+  const sub = m[2] ?? null;
+  const tokenId = m[3] ? decodeURIComponent(m[3]) : null;
+  if (!id) {
+    if (method === 'GET') return data(200, [...state.agents].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())));
+    if (method === 'POST') {
+      const b = bodyObject(body);
+      checkKnownKeys(b, AGENT_KEYS);
+      strField(b, 'name', true);
+      const stamp = nowIso();
+      const agent: Agent = {
+        id: uuid(),
+        name: '',
+        description: '',
+        owner_user_id: admin.user.id,
+        status: 'active',
+        autonomy_level: 'draft',
+        cap_role_id: null,
+        max_runs_per_day: null,
+        max_tokens_per_day: null,
+        created_at: stamp,
+        updated_at: stamp
+      };
+      applyAgentFields(agent, b);
+      state.agents.push(agent);
+      return data(201, agent);
+    }
+    return null;
+  }
+  const agent = state.agents.find((a) => a.id === id) ?? fail(404, 'not_found', 'agent not found');
+  if (sub === null) {
+    if (method === 'GET') return data(200, agent);
+    if (method === 'PATCH') {
+      const b = bodyObject(body);
+      checkKnownKeys(b, [...AGENT_KEYS, 'status']);
+      if (Object.keys(b).length === 0) fail(400, 'invalid_operation', 'nothing to update');
+      applyAgentFields(agent, b);
+      agent.updated_at = nowIso();
+      return data(200, agent);
+    }
+    if (method === 'DELETE') {
+      state.agents = state.agents.filter((a) => a !== agent);
+      state.agentTokens = state.agentTokens.filter((t) => t.agent_id !== agent.id);
+      return noContent();
+    }
+    return null;
+  }
+  if ((sub === 'pause' || sub === 'resume') && method === 'POST' && !tokenId) {
+    agent.status = sub === 'pause' ? 'paused' : 'active';
+    agent.updated_at = nowIso();
+    return data(200, agent);
+  }
+  if (sub !== 'tokens') return null;
+  if (!tokenId) {
+    if (method === 'GET') {
+      const list = state.agentTokens.filter((t) => t.agent_id === agent.id).sort((a, b) => b.created_at.localeCompare(a.created_at));
+      return data(200, list.map(publicAgentToken));
+    }
+    if (method === 'POST') {
+      const b = bodyObject(body);
+      checkKnownKeys(b, ['name', 'expires_at']);
+      const name = strField(b, 'name', true)!.trim();
+      if (!name) fail(422, 'invalid_input', 'token name must be 1 to 100 characters');
+      const expires = strField(b, 'expires_at');
+      if (expires !== undefined && (Number.isNaN(Date.parse(expires)) || Date.parse(expires) <= Date.now())) {
+        fail(422, 'invalid_input', 'expiry must be in the future');
+      }
+      const random = randomToken(40);
+      const token: StoredAgentToken = {
+        id: uuid(),
+        agent_id: agent.id,
+        name,
+        prefix: random.slice(0, 8),
+        created_at: nowIso(),
+        expires_at: new Date(expires ? Date.parse(expires) : Date.now() + AGENT_TOKEN_TTL_MS).toISOString(),
+        last_used_at: null,
+        revoked_at: null,
+        secret: `ochna_agt_${random}`
+      };
+      state.agentTokens.push(token);
+      return data(201, { ...publicAgentToken(token), token: token.secret });
+    }
+    return null;
+  }
+  const token = state.agentTokens.find((t) => t.id === tokenId && t.agent_id === agent.id) ?? fail(404, 'not_found', 'agent token not found');
+  if (method === 'DELETE') {
+    token.revoked_at ??= nowIso();
+    return noContent();
+  }
+  return null;
+}
+
 /* ----------------------------------------------------------------------- router */
 
 function readBody(init?: RequestInit): unknown {
@@ -1225,7 +1403,8 @@ function handle(method: string, url: URL, init?: RequestInit): Response {
     handleItems(method, path, query, body, p) ??
     handleUsers(method, path, query, body, p) ??
     (path.startsWith('/roles') ? (requireAdmin(p), handleRoles(method, path, body)) : null) ??
-    handleTokens(method, path, query, body, p);
+    handleTokens(method, path, query, body, p) ??
+    handleAgents(method, path, body, p);
   return res ?? fail(404, 'not_found', `no route for ${method} ${path}`);
 }
 

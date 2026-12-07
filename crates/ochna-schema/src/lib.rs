@@ -19,6 +19,6 @@ pub use model::{
 };
 pub use planner::{CompiledOp, OpClass, Operation, Plan, PlannedOp};
 pub use service::{
-    ApplyOptions, Change, ChangeReport, CollectionPatch, FieldPatch, FlexHook, HookFuture,
-    SchemaService,
+    ApplyHook, ApplyOptions, Change, ChangeReport, CollectionPatch, FieldPatch, FlexHook,
+    HookFuture, NoHook, SchemaService,
 };

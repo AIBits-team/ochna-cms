@@ -60,7 +60,8 @@
     { href: '/collections/new', label: 'New collection' },
     { href: '/roles', label: 'Roles & permissions' },
     { href: '/users', label: 'Users' },
-    { href: '/tokens', label: 'API tokens' }
+    { href: '/tokens', label: 'API tokens' },
+    { href: '/agents', label: 'Agents' }
   ];
 </script>
 

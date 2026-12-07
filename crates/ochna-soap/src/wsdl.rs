@@ -16,7 +16,7 @@
 //! | `cPatch` | a partial item for update (absent = unchanged, `xsi:nil` = set NULL) |
 //! | `cField` | enumeration of field names (`fields`, `sort`) |
 //! | `cSort` | one sort key |
-//! | `cFilter` | the filter language: one element per field with typed operators, plus `_and`, `_or`, `_not` |
+//! | `cFilter` | the filter language: one element per field with typed operators, plus `_and`, `_or`, `_not`; like the JSON object it mirrors, each key at most once (`xs:all`) |
 
 use ochna_query::{MAX_BATCH, ir::MAX_SORT_KEYS};
 use ochna_schema::{CollectionDef, SchemaSnapshot};
@@ -353,14 +353,15 @@ fn write_shared(w: &mut Writer) {
             w,
             "Conditions on one field; several operators in one element must all hold.",
         );
-        w.open("xs:choice", &[("maxOccurs", "unbounded")]);
+        w.open("xs:all", &[]);
         for op in s.operators() {
-            match operand_shape(op) {
-                OperandShape::Value { nillable } => element(w, op, v, None, None, nillable),
-                OperandShape::List => element(w, op, &format!("tns:{p}List"), None, None, false),
-                OperandShape::Range => element(w, op, &format!("tns:{p}Range"), None, None, false),
-                OperandShape::Flag => element(w, op, "xs:boolean", None, None, false),
-            }
+            let (ty, nillable) = match operand_shape(op) {
+                OperandShape::Value { nillable } => (v.to_string(), nillable),
+                OperandShape::List => (format!("tns:{p}List"), false),
+                OperandShape::Range => (format!("tns:{p}Range"), false),
+                OperandShape::Flag => ("xs:boolean".to_string(), false),
+            };
+            element(w, op, &ty, Some("0"), None, nillable);
         }
         w.close();
         w.close();
@@ -450,25 +451,36 @@ fn write_collection_types(w: &mut Writer, c: &CollectionDef) {
     w.open("xs:complexType", &[("name", &format!("{n}Filter"))]);
     doc(
         w,
-        "The Ochna filter language: every child must hold (AND). _and and _or take a list of filters, _not one filter. An empty filter matches everything.",
+        "The Ochna filter language, as the JSON object it mirrors: every child must hold (AND), each at most once. _and and _or take a list of filters, _not one filter. An empty filter matches everything.",
     );
-    w.open(
-        "xs:choice",
-        &[("minOccurs", "0"), ("maxOccurs", "unbounded")],
-    );
+    w.open("xs:all", &[]);
     for f in &fields {
         element(
             w,
             f.name,
             &format!("tns:{}Condition", Scalar::of(f.ty).prefix()),
-            None,
+            Some("0"),
             None,
             false,
         );
     }
-    element(w, "_and", &format!("tns:{n}FilterList"), None, None, false);
-    element(w, "_or", &format!("tns:{n}FilterList"), None, None, false);
-    element(w, "_not", &format!("tns:{n}Filter"), None, None, false);
+    element(
+        w,
+        "_and",
+        &format!("tns:{n}FilterList"),
+        Some("0"),
+        None,
+        false,
+    );
+    element(
+        w,
+        "_or",
+        &format!("tns:{n}FilterList"),
+        Some("0"),
+        None,
+        false,
+    );
+    element(w, "_not", &format!("tns:{n}Filter"), Some("0"), None, false);
     w.close();
     w.close();
 }
@@ -756,11 +768,7 @@ mod tests {
     fn filter_has_a_typed_element_per_field_and_the_logical_operators() {
         let xsd = parse(&generate_xsd(&snapshot()));
         let filter = find(&xsd, "complexType", "articleFilter").unwrap();
-        let choice = filter
-            .children
-            .iter()
-            .find(|c| c.local == "choice")
-            .unwrap();
+        let choice = filter.children.iter().find(|c| c.local == "all").unwrap();
         let names: Vec<(&str, &str)> = choice
             .children
             .iter()
@@ -775,9 +783,9 @@ mod tests {
         assert!(names.contains(&("_not", "tns:articleFilter")));
         // a collection without fields still filters on the system columns
         let tag = find(&xsd, "complexType", "tagFilter").unwrap();
+        let all = tag.children.iter().find(|c| c.local == "all").unwrap();
         assert!(
-            tag.children[1]
-                .children
+            all.children
                 .iter()
                 .any(|e| e.attr(None, "name") == Some("id"))
         );

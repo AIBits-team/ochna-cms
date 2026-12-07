@@ -482,3 +482,218 @@ fn conditions(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use ochna_schema::{FieldDef, FieldType};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{config::Limits, xml};
+
+    fn snapshot() -> SchemaSnapshot {
+        SchemaSnapshot::new(
+            1,
+            [CollectionDef::new(
+                "post",
+                vec![
+                    FieldDef::new("title", FieldType::String),
+                    FieldDef::new("views", FieldType::Integer),
+                    FieldDef::new("meta", FieldType::Json),
+                ],
+            )],
+        )
+    }
+
+    fn go(verb: Verb, xml_body: &str) -> Result<Call, Fault> {
+        let op = xml::parse(xml_body.as_bytes(), &Limits::default()).unwrap();
+        decode(&snapshot(), verb, "post", &op)
+    }
+
+    fn codes(verb: Verb, body: &str) -> (u16, String) {
+        let f = go(verb, body).unwrap_err();
+        (f.status, f.code)
+    }
+
+    const NS: &str = "xmlns=\"urn:ochna:soap:v1\"";
+
+    #[test]
+    fn a_list_request_decodes_every_part() {
+        let c = go(
+            Verb::List,
+            &format!(
+                "<list_post {NS}><fields><field>title</field></fields>\
+                 <filter><views><_gt>1</_gt><_lt>9</_lt></views><title><_eq xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" i:nil=\"true\"/></title></filter>\
+                 <sort><field>views</field><desc>1</desc></sort><limit>5</limit><offset>2</offset><totalCount>true</totalCount></list_post>"
+            ),
+        )
+        .unwrap();
+        let Call::List { collection, args } = c else {
+            panic!()
+        };
+        assert_eq!(collection, "post");
+        assert_eq!(args.fields, Some(vec!["title".to_string()]));
+        assert_eq!(args.sort, vec![SortSpec::desc("views")]);
+        assert_eq!(
+            (args.limit, args.offset, args.total_count),
+            (Some(5), 2, true)
+        );
+        assert_eq!(
+            args.filter.unwrap().to_json(),
+            json!({"_and": [{"views": {"_gt": 1}}, {"views": {"_lt": 9}}, {"title": {"_null": true}}]})
+        );
+    }
+
+    #[test]
+    fn structure_errors_use_the_rest_codes() {
+        assert_eq!(
+            codes(Verb::List, "<list_post xmlns=\"urn:other\"/>"),
+            (400, "invalid_request".into())
+        );
+        assert_eq!(
+            codes(Verb::List, &format!("<list_post {NS}>text</list_post>")),
+            (400, "invalid_request".into())
+        );
+        assert_eq!(
+            codes(
+                Verb::List,
+                &format!("<list_post {NS}><limit>x</limit></list_post>")
+            ),
+            (400, "invalid_request".into())
+        );
+        assert_eq!(
+            codes(
+                Verb::List,
+                &format!("<list_post {NS}><limit>1</limit><limit>2</limit></list_post>")
+            ),
+            (400, "invalid_request".into())
+        );
+        assert_eq!(
+            codes(
+                Verb::Get,
+                &format!("<get_post {NS}><id>zzz</id></get_post>")
+            ),
+            (400, "invalid_value".into())
+        );
+        assert_eq!(
+            codes(Verb::BulkDelete, &format!("<bulkDelete_post {NS}/>")),
+            (400, "invalid_operation".into())
+        );
+        assert_eq!(
+            codes(
+                Verb::BulkDelete,
+                &format!("<bulkDelete_post {NS}><keys/><filter/></bulkDelete_post>")
+            ),
+            (400, "invalid_operation".into())
+        );
+        assert_eq!(
+            codes(
+                Verb::Update,
+                &format!("<update_post {NS}><id>{}</id></update_post>", Uuid::nil())
+            ),
+            (400, "invalid_request".into())
+        );
+        // unknown collection
+        let op = xml::parse(format!("<list_x {NS}/>").as_bytes(), &Limits::default()).unwrap();
+        let f = decode(&snapshot(), Verb::List, "x", &op).unwrap_err();
+        assert_eq!((f.status, f.code.as_str()), (404, "unknown_collection"));
+    }
+
+    #[test]
+    fn filter_errors_match_the_query_layer() {
+        let f = |inner: &str| {
+            codes(
+                Verb::List,
+                &format!("<list_post {NS}><filter>{inner}</filter></list_post>"),
+            )
+        };
+        assert_eq!(
+            f("<nope><_eq>1</_eq></nope>"),
+            (422, "unknown_field".into())
+        );
+        assert_eq!(
+            f("<views><_icontains>1</_icontains></views>"),
+            (400, "invalid_operator".into())
+        );
+        assert_eq!(
+            f("<views><_bogus>1</_bogus></views>"),
+            (400, "invalid_operator".into())
+        );
+        assert_eq!(f("<_wat/>"), (400, "invalid_operator".into()));
+        assert_eq!(f("<views/>"), (400, "invalid_filter".into()));
+        assert_eq!(
+            f("<views><_gt>x</_gt></views>"),
+            (400, "invalid_value".into())
+        );
+        assert_eq!(
+            f(
+                "<views><_gt xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" i:nil=\"true\"/></views>"
+            ),
+            (400, "invalid_value".into())
+        );
+        assert_eq!(
+            f("<views><_between><from>1</from></_between></views>"),
+            (400, "invalid_request".into())
+        );
+        assert_eq!(
+            f("<meta><_in><value>1</value></_in></meta>"),
+            (400, "invalid_operator".into())
+        );
+        let deep = format!("{}{}", "<_not>".repeat(20), "</_not>".repeat(20));
+        assert_eq!(f(&deep), (400, "filter_too_deep".into()));
+        let many = "<value>1</value>".repeat(1001);
+        assert_eq!(
+            f(&format!("<views><_in>{many}</_in></views>")),
+            (400, "limit_exceeded".into())
+        );
+    }
+
+    #[test]
+    fn records_are_typed_by_the_schema() {
+        let c = go(
+            Verb::Create,
+            &format!(
+                "<create_post {NS}><item><title> padded </title><views> 5 </views><meta>{{\"a\":[1]}}</meta></item><item/></create_post>"
+            ),
+        )
+        .unwrap();
+        let Call::Create { items, .. } = c else {
+            panic!()
+        };
+        assert_eq!(items[0]["title"], json!(" padded "), "text is not trimmed");
+        assert_eq!(items[0]["views"], json!(5));
+        assert_eq!(items[0]["meta"], json!({"a": [1]}));
+        assert!(items[1].is_empty());
+        // system columns reach the enforcement point, which refuses them like REST
+        let c = go(
+            Verb::Update,
+            &format!(
+                "<update_post {NS}><id>{0}</id><data><id>{0}</id></data></update_post>",
+                Uuid::nil()
+            ),
+        )
+        .unwrap();
+        assert!(matches!(c, Call::Update { patch, .. } if patch.contains_key("id")));
+        assert_eq!(
+            codes(
+                Verb::Create,
+                &format!("<create_post {NS}><item><zzz>1</zzz></item></create_post>")
+            ),
+            (422, "unknown_field".into())
+        );
+        assert_eq!(
+            codes(
+                Verb::Create,
+                &format!("<create_post {NS}><item><views>x</views></item></create_post>")
+            ),
+            (400, "invalid_value".into())
+        );
+        assert_eq!(
+            codes(
+                Verb::Create,
+                &format!("<create_post {NS}><item><title><b/></title></item></create_post>")
+            ),
+            (400, "invalid_request".into())
+        );
+    }
+}

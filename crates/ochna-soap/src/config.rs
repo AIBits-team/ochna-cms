@@ -6,6 +6,9 @@
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Default maximum element nesting of a request.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
+/// Largest accepted `OCHNA_SOAP_MAX_DEPTH`: parsed documents are trees that are
+/// walked and dropped recursively, so the nesting stays modest.
+pub const MAX_ALLOWED_DEPTH: usize = 256;
 /// Default maximum number of elements in a request.
 pub const DEFAULT_MAX_ELEMENTS: usize = 50_000;
 
@@ -38,7 +41,7 @@ impl Default for Limits {
 /// Configuration of the SOAP adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoapConfig {
-    /// `false` unmounts nothing but makes `/soap` answer `404 not_found`.
+    /// `false` makes `/soap` answer `404 not_found` (the routes stay mounted).
     pub enabled: bool,
     /// Absolute URL clients should post to, written into the WSDL's
     /// `soap:address`. `None`: derived from the `Host` header of the request
@@ -97,6 +100,12 @@ impl SoapConfig {
         positive("OCHNA_SOAP_MAX_BODY_BYTES", &mut cfg.limits.max_body_bytes)?;
         positive("OCHNA_SOAP_MAX_DEPTH", &mut cfg.limits.max_depth)?;
         positive("OCHNA_SOAP_MAX_ELEMENTS", &mut cfg.limits.max_elements)?;
+        if cfg.limits.max_depth > MAX_ALLOWED_DEPTH {
+            return Err(format!(
+                "OCHNA_SOAP_MAX_DEPTH must be at most {MAX_ALLOWED_DEPTH}, got '{}'",
+                cfg.limits.max_depth
+            ));
+        }
         Ok(cfg)
     }
 }
@@ -145,6 +154,7 @@ mod tests {
             ("OCHNA_SOAP_ENDPOINT_URL", "ftp://x"),
             ("OCHNA_SOAP_MAX_BODY_BYTES", "0"),
             ("OCHNA_SOAP_MAX_DEPTH", "abc"),
+            ("OCHNA_SOAP_MAX_DEPTH", "100000"),
             ("OCHNA_SOAP_MAX_ELEMENTS", "-1"),
         ] {
             let e = SoapConfig::from_lookup(lookup(&[(k, v)])).unwrap_err();

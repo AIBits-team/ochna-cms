@@ -1,6 +1,6 @@
 # ADR-008: Flex service: EAV storage engine, JSONB projection, socket connectivity
 
-- **Status:** Proposed
+- **Status:** Proposed. Slice 1 (engine) and slice 2 (collection modes, REST/GraphQL/SOAP/OpenAPI, see "Slice 2" below) are implemented.
 - **Date:** 2026-12-07
 - **Deciders:** TODO
 
@@ -319,19 +319,46 @@ What the numbers say, honestly:
   and Flex data; no cross-store transaction.
 - The default `infer_attributes = true` is convenient and can grow a collection's attribute set
   without review (every distinct key a client sends becomes an attribute, up to the same name rules as
-  typed fields); the admin should be able to switch it off per collection. There is no cap yet on
-  attributes per collection (typed collections have 256): add one before exposing Flex over HTTP.
-- The Phase 2 roadmap item "Flex service" is **foundation done, not integrated**: nothing in
-  `ochna-server` uses it yet.
+  typed fields). Slice 2 therefore defaults it **off** for collections created over HTTP, makes it a per-collection
+  setting and adds the cap `max_attributes` (default 256, as for typed fields; see "Slice 2").
+- The Phase 2 roadmap item "Flex service" is **integrated in the server** (slice 2) for collections; hybrid collections,
+  promotion and the gRPC service are not built.
+
+## Slice 2: flex collections in the server (implemented)
+
+Details and user-facing behaviour are in [docs/flex.md](../flex.md); the decisions, in short:
+
+- **`mode` (`typed` | `flex`) is part of `CollectionDef` and the registry** (`ochna_collections.mode`, with `infer_attributes` and
+  `max_attributes`; the migration defaults existing rows to typed). It is fixed at creation: the planner refuses a mode change.
+  The planner marks every operation of a flex collection `flex` (registry only, no SQL, reported as such in dry runs) and keeps the
+  typed classification (`instant` / `rewrite` / `destructive`, so type changes and drops still need `confirm`).
+- **The main registry stays the source of truth for declared fields.** Each declared field is mirrored as an attribute
+  (`define` / `alter` / `retire`) by a hook (`ochna_schema::FlexHook`, implemented by `ochna-server::flex`) that runs **inside the registry
+  transaction**, after the registry rows and before the commit: a flex refusal rolls the registry change back. The flex side
+  commits first, so a failed registry commit leaves it ahead; startup reconciliation creates what is missing (non-destructively).
+  Cross-node propagation is the unchanged schema `NOTIFY`/snapshot mechanism plus the flex registry's own notification.
+- **A backend per collection in the enforcement point.** `Enforcer` resolves the storage backend of the collection from the snapshot
+  (`Typed(main pool)` or `Flex(FlexStore)`); permission resolution, `Scope` construction, the post-write checks (`execute_in` on
+  a transaction of the backend's own pool) and the error mapping are shared. The adapters needed no change. The check that a flex
+  write is rolled back when it leaves the scope is the same code path as for typed.
+- **Configuration.** `OCHNA_FLEX_DATABASE_URL` opens the flex pool at startup; unset means flex is off (no pool, creating a
+  flex collection is `422 flex_not_configured`, existing flex collections answer `503 flex_unavailable` on that node).
+- **Parity** with typed collections is tested end to end (REST permission matrix, GraphQL, SOAP, OpenAPI). It found one
+  difference, fixed in the engine: an unknown field written by a role with a `writable_fields` list was `field_not_allowed` in flex and
+  `unknown_field` in typed; flex now answers `unknown_field` unless inference is on.
+- **Attribute cap and inference.** `max_attributes` counts live declared and inferred attributes and is enforced where an attribute
+  is defined (`limit_exceeded`); `infer_attributes` defaults to off over HTTP.
+- **Not in slice 2:** relations, hybrid collections, promotion to typed, unique fields on flex, inferred attributes in the registry
+  (and so in GraphQL/SOAP/OpenAPI), admin UI and SDK support for the mode.
 
 ## Deferred (and what the design already provides for it)
 
-- **Collection modes `typed` / `flex` / `hybrid` in the schema registry.** `CollectionDef` has no mode
+- **Collection modes `typed` / `flex` / `hybrid` in the schema registry.** *Slice 2 did `typed` and `flex`; `hybrid` remains.* The original design: `CollectionDef` has no mode
   today. Design: add `mode` to `ochna_collections`; for `flex` the planner emits no `c_<name>` DDL and the
   collection's fields are mirrored as attributes (`define_attribute` / `alter_attribute` / `retire_attribute`,
   idempotent), the main registry staying the source of truth; for `hybrid` the typed table holds the core
   fields and `flex_entities` rows with the **same id** hold the extras.
-- **REST `/items` on flex collections.** `Enforcer` calls `ochna_query::execute`/`execute_in` against
+- **REST `/items` on flex collections.** *Done in slice 2 (see above).* The original design: `Enforcer` called `ochna_query::execute`/`execute_in` against
   `SchemaService::pool()`; it needs a small backend choice per collection (typed pool vs `FlexStore`), with
   `execute_in` on a transaction of the flex pool for flex collections. `check_written` (the post-write
   row-filter and validation counts) already works through `execute_in`, so the checks carry over. Not done in
@@ -346,7 +373,7 @@ What the numbers say, honestly:
   index per attribute would need DDL; an approach through the `(attr_id, value)` index with a constraint
   trigger is possible); multi-valued attributes; relations; trigram/full-text indexes; partitioning the value
   tables by `attr_id` (or collection) for very large installations; TLS (licence decision); an optimistic
-  concurrency API on `flex_entities.version`; attribute cap per collection; per-attribute `NULLS LAST` option.
+  concurrency API on `flex_entities.version`; per-attribute `NULLS LAST` option. (The attribute cap per collection was done in slice 2.)
 
 ## Alternatives considered
 

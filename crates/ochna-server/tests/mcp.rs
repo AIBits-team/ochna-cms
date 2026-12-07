@@ -981,3 +981,80 @@ async fn annotations_round_trip_and_are_instant() {
     drop(node2);
     env.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn annotations_on_flex_collections_are_instant_and_separate_from_settings() {
+    let env = Env::with_flex().await;
+    let a = &env.admin;
+    let (s, b) = a
+        .post(
+            "/schema/collections",
+            json!({
+                "name": "note",
+                "mode": "flex",
+                "description": "Free-form notes",
+                "fields": [{"name": "title", "type": "string", "agent_hint": "One line"}]
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["collection"]["mode"], "flex");
+    assert_eq!(b["collection"]["description"], "Free-form notes");
+
+    // annotations only: instant, the flex settings stay as they were
+    let (s, b) = a
+        .patch(
+            "/schema/collections/note",
+            json!({"agent_hint": "Notes are private drafts"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["class"], "instant");
+    assert_eq!(b["collection"]["agent_hint"], "Notes are private drafts");
+    assert_eq!(b["collection"]["max_attributes"], 256);
+
+    // settings and annotations in one patch
+    let (s, b) = a
+        .patch(
+            "/schema/collections/note",
+            json!({"max_attributes": 10, "description": "Notes"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["collection"]["max_attributes"], 10);
+    assert_eq!(b["collection"]["description"], "Notes");
+
+    // field annotation on a flex attribute
+    let (s, b) = a
+        .patch(
+            "/schema/collections/note/fields/title",
+            json!({"description": "Headline"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["class"], "instant");
+
+    // a typed collection still refuses the flex settings, but takes annotations
+    let (s, _) = a
+        .post("/schema/collections", json!({"name": "post", "fields": []}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = a
+        .patch("/schema/collections/post", json!({"max_attributes": 5}))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = a.patch("/schema/collections/post", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "empty patch");
+
+    let d = ok(a, "describe_collection", json!({"collection": "note"})).await;
+    assert_eq!(d["description"], "Notes");
+    let title = d["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "title")
+        .unwrap();
+    assert_eq!(title["description"], "Headline");
+    assert_eq!(title["agent_hint"], "One line");
+    env.cleanup().await;
+}

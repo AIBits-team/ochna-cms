@@ -356,15 +356,32 @@ impl<'a> Cx<'a> {
         let where_sql = self.where_clause(None, op.filter.as_ref(), &mut sql)?;
         let where_binds = sql.binds.clone();
 
-        let (joins, order) = self.order_by(&op.sort)?;
-        let limit = sql.bind(Bind::I64(i64::from(op.limit)));
-        let offset = sql.bind(Bind::I64(offset));
-        let text = format!(
-            "SELECT e.id, {} AS created_at, {} AS updated_at, e.doc FROM flex_entities e{joins} \
-             WHERE {where_sql} ORDER BY {order} LIMIT {limit} OFFSET {offset}",
-            ts_text("e.created_at"),
-            ts_text("e.updated_at"),
-        );
+        let single_attr_sort = match op.sort.as_slice() {
+            [s] => match self.field(&s.field)? {
+                Fld::Attr(a) => Some((a, s.desc)),
+                Fld::Sys(..) => None,
+            },
+            _ => None,
+        };
+        let text = if let Some((a, desc)) = single_attr_sort {
+            self.check_readable(&Fld::Attr(a))?;
+            // k rows are enough from each branch: the page is the window
+            // [offset, offset + limit) of their concatenation.
+            let k = sql.bind(Bind::I64(offset.saturating_add(i64::from(op.limit))));
+            let limit = sql.bind(Bind::I64(i64::from(op.limit)));
+            let offset = sql.bind(Bind::I64(offset));
+            sorted_by_attribute(a, desc, &where_sql, &k, &limit, &offset)
+        } else {
+            let (joins, order) = self.order_by(&op.sort)?;
+            let limit = sql.bind(Bind::I64(i64::from(op.limit)));
+            let offset = sql.bind(Bind::I64(offset));
+            format!(
+                "SELECT e.id, {} AS created_at, {} AS updated_at, e.doc FROM flex_entities e{joins} \
+                 WHERE {where_sql} ORDER BY {order} LIMIT {limit} OFFSET {offset}",
+                ts_text("e.created_at"),
+                ts_text("e.updated_at"),
+            )
+        };
         let count = op.total_count.then(|| {
             (
                 format!("SELECT count(*) FROM flex_entities e WHERE {where_sql}"),
@@ -443,6 +460,80 @@ impl<'a> Cx<'a> {
             sql.binds,
         ))
     }
+}
+
+/// The page of a read sorted by exactly one attribute, planned so that
+/// PostgreSQL can walk the value table's `(attr_id, value, entity_id)` index in
+/// order and stop after `k` rows instead of sorting the whole collection.
+///
+/// A `LEFT JOIN ... ORDER BY s.value` cannot do that (the sort key comes from
+/// the nullable side), so the two groups are queried separately and merged:
+/// entities that have a value (index-ordered, ties by id through an incremental
+/// sort) and entities that have none. PostgreSQL's NULL ordering decides which
+/// group comes first: NULLs are largest, so last for `ASC` and first for `DESC`.
+/// The group that comes second is only evaluated when the first one cannot fill
+/// the window by itself, and a required attribute has no second group at all.
+///
+/// The one case that stays linear in the collection size is `DESC` on an
+/// optional attribute: the entities without a value come first, and finding out
+/// that there are none means checking every entity.
+fn sorted_by_attribute(
+    a: &AttributeDef,
+    desc: bool,
+    where_sql: &str,
+    k: &str,
+    limit: &str,
+    offset: &str,
+) -> String {
+    let dir = if desc { "DESC" } else { "ASC" };
+    let tbl = table(a.value_type);
+    let pg = a.value_type.pg_type();
+    let attr = a.id;
+    let cols = format!(
+        "e.id AS id, {} AS created_at, {} AS updated_at, e.doc AS doc",
+        ts_text("e.created_at"),
+        ts_text("e.updated_at")
+    );
+    let with_value = format!(
+        "FROM flex_entities e JOIN {tbl} v ON v.entity_id = e.id AND v.attr_id = {attr} WHERE {where_sql}"
+    );
+    if a.required {
+        return format!(
+            "SELECT {cols} {with_value} ORDER BY v.value {dir}, e.id ASC LIMIT {limit} OFFSET {offset}"
+        );
+    }
+    let without_value = format!(
+        "FROM flex_entities e WHERE {where_sql} AND NOT EXISTS \
+         (SELECT 1 FROM {tbl} v WHERE v.entity_id = e.id AND v.attr_id = {attr})"
+    );
+    let gate = |first: &str| format!("(SELECT count(*) FROM (SELECT 1 {first} LIMIT {k}) g) < {k}");
+    let v_branch = |extra: &str| {
+        format!(
+            "SELECT {} AS grp, {cols}, v.value AS sv {with_value}{extra} ORDER BY v.value {dir}, e.id ASC LIMIT {k}",
+            if desc { 1 } else { 0 }
+        )
+    };
+    let n_branch = |extra: &str| {
+        format!(
+            "SELECT {} AS grp, {cols}, NULL::{pg} AS sv {without_value}{extra} ORDER BY e.id ASC LIMIT {k}",
+            if desc { 0 } else { 1 }
+        )
+    };
+    let (first, second) = if desc {
+        (
+            n_branch(""),
+            v_branch(&format!(" AND {}", gate(&without_value))),
+        )
+    } else {
+        (
+            v_branch(""),
+            n_branch(&format!(" AND {}", gate(&with_value))),
+        )
+    };
+    format!(
+        "SELECT id, created_at, updated_at, doc FROM (({first}) UNION ALL ({second})) u \
+         ORDER BY grp, sv {dir}, id ASC LIMIT {limit} OFFSET {offset}"
+    )
 }
 
 fn check_binds(binds: &[Bind]) -> Result<()> {

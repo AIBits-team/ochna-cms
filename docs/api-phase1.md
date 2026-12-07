@@ -81,6 +81,10 @@ see/update/delete; for create/update also the rows the caller may *produce*), `v
 Rows outside the caller's `filter` behave as if they did not exist: read/get/update/delete never reveal them
 (`404` for single-item routes, nothing matched for bulk routes).
 
+`bigint` and `integer` values in item data must be JSON numbers (a numeric string is `400 invalid_value`; `decimal` is the
+type that travels as a string). JavaScript clients cannot represent a bigint beyond 2^53 with `JSON.parse`; the admin
+writes such values with `JSON.rawJSON`.
+
 Item data may **not** contain `id`, `created_at` or `updated_at`: `400 invalid_value` with `details: {"field": "id"}`.
 
 ### Read permissions on write responses

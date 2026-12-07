@@ -140,6 +140,9 @@ impl Fixture {
 /// all four protocols failing the same wrong way cannot pass.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expect {
+    /// Anything at all: only the agreement of the protocols is checked. For
+    /// matrices where writing every expectation down would hide the point.
+    Any,
     /// Success, whatever the data.
     Ok,
     /// Success with `null` (a `get` of a missing or invisible row).

@@ -193,6 +193,7 @@ fn describe(r: &Raw) -> String {
 fn check_expect(step: &Step, r: &Raw) -> Result<(), String> {
     let bad = |want: &str| Err(format!("expected {want}, REST gave {}", describe(r)));
     match (&step.expect, r) {
+        (Expect::Any, _) => Ok(()),
         (Expect::Ok, Raw::Ok { .. }) => Ok(()),
         (Expect::Ok, _) => bad("success"),
         (

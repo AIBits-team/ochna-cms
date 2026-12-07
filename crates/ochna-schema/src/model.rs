@@ -322,6 +322,51 @@ mod tests {
     }
 
     #[test]
+    fn flex_definitions_are_validated_and_serialised_with_their_settings() {
+        let mut f = CollectionDef::new_flex(
+            "note",
+            vec![FieldDef::new("title", FieldType::String)],
+            FlexSettings::default(),
+        );
+        f.validate().unwrap();
+        assert!(f.is_flex() && !f.flex.infer_attributes);
+        assert_eq!(f.flex.max_attributes, DEFAULT_FLEX_MAX_ATTRIBUTES);
+        f.assign_ids();
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v["mode"], "flex");
+        assert_eq!(v["infer_attributes"], false);
+        assert_eq!(v["max_attributes"], 256);
+        // typed collections say their mode and nothing about flex
+        let t = serde_json::to_value(CollectionDef::new("post", vec![])).unwrap();
+        assert_eq!(t["mode"], "typed");
+        assert!(t.get("infer_attributes").is_none() && t.get("max_attributes").is_none());
+
+        // the cap: bounds, and the declared fields must fit
+        for bad in [0, FLEX_MAX_ATTRIBUTES_LIMIT + 1] {
+            f.flex.max_attributes = bad;
+            assert!(f.validate().is_err(), "{bad}");
+        }
+        f.flex.max_attributes = 1;
+        f.fields.push(FieldDef::new("body", FieldType::Text));
+        assert!(f.validate().is_err(), "two fields over a cap of one");
+        f.flex.max_attributes = 2;
+        f.validate().unwrap();
+        // typed collections keep the typed limit regardless of the flex settings
+        assert_eq!(CollectionDef::new("p", vec![]).max_fields(), MAX_FIELDS);
+        // unique needs an index: not on flex
+        f.fields[0].unique = true;
+        assert!(f.validate().is_err());
+    }
+
+    #[test]
+    fn modes_parse_and_print() {
+        assert_eq!(CollectionMode::parse("flex").unwrap(), CollectionMode::Flex);
+        assert_eq!(CollectionMode::parse("typed").unwrap().to_string(), "typed");
+        assert!(CollectionMode::parse("hybrid").is_err());
+        assert_eq!(CollectionMode::default(), CollectionMode::Typed);
+    }
+
+    #[test]
     fn swap_only_moves_forward() {
         let h = SchemaHandle::new(SchemaSnapshot::new(5, []));
         assert!(!h.swap_if_newer(SchemaSnapshot::new(4, [])));

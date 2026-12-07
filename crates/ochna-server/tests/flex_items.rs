@@ -876,3 +876,42 @@ async fn startup_creates_what_an_interrupted_mirror_left_out() {
     drop(node);
     env.cleanup().await;
 }
+
+// ------------------------------------------------------------------ migration
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collections_of_a_registry_from_before_modes_are_typed() {
+    // A registry as the previous release left it: no mode columns, migration 2 not applied.
+    let db = TestDb::create().await;
+    let node = db.node("n1").await;
+    let admin = Client::admin(&node).await;
+    let (s, b) = admin
+        .post(
+            "/schema/collections",
+            json!({"name": "old", "fields": [{"name": "title", "type": "string"}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, _) = admin.post("/items/old", json!({"title": "kept"})).await;
+    assert_eq!(s, StatusCode::CREATED);
+    drop(node);
+    let pool = db.pool(2).await;
+    for sql in [
+        "ALTER TABLE ochna_collections DROP COLUMN mode, DROP COLUMN infer_attributes, DROP COLUMN max_attributes",
+        "DELETE FROM _sqlx_migrations WHERE version = 2",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    // starting a node applies the migration; existing collections are typed and keep working
+    let node = db.node("n1").await;
+    let admin = Client::admin(&node).await;
+    let (_, b) = admin.get("/schema").await;
+    assert_eq!(b["collections"][0]["name"], "old");
+    assert_eq!(b["collections"][0]["mode"], "typed");
+    let (s, b) = admin.get("/items/old").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["data"][0]["title"], "kept");
+    drop(node);
+    pool.close().await;
+    db.cleanup().await;
+}

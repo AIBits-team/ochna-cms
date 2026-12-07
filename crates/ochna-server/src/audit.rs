@@ -1,9 +1,11 @@
 //! Recording item writes in the activity log ([`ochna_audit`], ADR-009).
 //!
-//! Called by the enforcement point ([`crate::enforce`]) inside the write's own
-//! transaction, after the post-write checks passed, so every protocol (REST,
-//! GraphQL, SOAP) is covered by one code path and a rolled-back write leaves
-//! no log. Schema changes are recorded through [`SchemaAudit`], an
+//! Called by the enforcement point ([`crate::enforce`]) after the post-write
+//! checks passed, so every protocol (REST, GraphQL, SOAP) is covered by one
+//! code path. For typed collections the log is written inside the write's own
+//! transaction, so a rolled-back write leaves no log; for flex collections
+//! (another database) it is written in a main-database transaction that
+//! commits right after the flex write. Schema changes are recorded through [`SchemaAudit`], an
 //! [`ApplyHook`] that runs inside the schema change's transaction.
 //!
 //! Bulk writes record **one activity and one revision per item** (so item

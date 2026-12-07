@@ -494,3 +494,55 @@ async fn openapi_lists_the_audit_routes() {
     }
     env.cleanup().await;
 }
+
+#[tokio::test]
+async fn flex_writes_are_recorded_in_the_main_database() {
+    let env = Env::with_flex().await;
+    let (s, b) = env
+        .admin
+        .post(
+            "/schema/collections",
+            json!({"name": "notes", "mode": "flex", "infer_attributes": true, "fields": [
+                {"name": "title", "type": "string", "nullable": false}
+            ]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let (s, b) = env
+        .admin
+        .post("/items/notes", json!({"title": "a", "colour": "red"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["data"]["id"].as_str().unwrap().to_string();
+    let (s, b) = env
+        .admin
+        .patch(&format!("/items/notes/{id}"), json!({"colour": "blue"}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // a refused write (required field missing) leaves no log
+    let (s, _) = env.admin.post("/items/notes", json!({"colour": "x"})).await;
+    assert!(s.is_client_error());
+    let (s, _) = env.admin.delete(&format!("/items/notes/{id}")).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let log = activity(&env, "collection=notes").await;
+    let actions: Vec<&str> = log.iter().map(|a| a["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["item.delete", "item.update", "item.create"]);
+    assert_eq!(log[1]["summary"]["fields"], json!(["colour"]));
+
+    let (s, b) = revisions(&env.admin, "notes", &id).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let revs = b["data"].as_array().unwrap();
+    assert_eq!(revs.len(), 3);
+    assert_eq!(revs[1]["data"]["colour"], "blue");
+    assert_eq!(revs[1]["delta"], json!({"colour": "blue"}));
+
+    // the flex database holds no audit tables
+    let flex = env.flex_pool().await;
+    let n: Option<String> = sqlx::query_scalar("SELECT to_regclass('ochna_activity')::text")
+        .fetch_one(&flex)
+        .await
+        .unwrap();
+    assert_eq!(n, None);
+}

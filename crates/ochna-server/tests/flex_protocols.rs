@@ -440,7 +440,7 @@ async fn soap_serves_flex_collections_and_agrees_with_rest() {
     for coll in ["ptyped", "pflex"] {
         let mut ids = Vec::new();
         let mut log = Vec::new();
-        let calls = vec![
+        let calls = [
             Call::Create {
                 collection: coll.into(),
                 items: vec![rec(json!({"title": "mine", "status": "draft"}))],

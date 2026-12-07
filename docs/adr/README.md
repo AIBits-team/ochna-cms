@@ -12,6 +12,7 @@ supersedes an earlier one rather than rewriting it.
 | [004](004-single-binary-service-roles.md) | One binary with service roles | Proposed |
 | [005](005-svelte-spa-admin.md) | Svelte 5 + SvelteKit static SPA admin embedded in the binary | Proposed |
 | [007](007-soap-adapter.md) | SOAP adapter: generated document/literal WSDL, Bearer authentication | Proposed |
+| [008](008-flex-eav-service.md) | Flex service: EAV storage engine, JSONB projection, socket connectivity | Proposed |
 
 Start a new ADR by copying [template.md](template.md) to the next free number. See
 [CONTRIBUTING.md](../../CONTRIBUTING.md#adr-and-rfc-process) for the process.

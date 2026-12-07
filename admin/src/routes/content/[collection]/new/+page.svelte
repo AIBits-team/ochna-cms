@@ -2,6 +2,7 @@
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import ItemForm from '#lib/components/ItemForm.svelte';
+  import { flash } from '#lib/stores/flash.ts';
   import { live } from '#lib/stores/live.svelte.ts';
 
   const name = $derived(page.params.collection ?? '');
@@ -20,7 +21,10 @@
 {#if collection}
   <ItemForm
     {collection}
-    onsaved={(item) => goto(`/content/${name}/${item.id}`)}
+    onsaved={(item) => {
+      flash.markCreated(item.id);
+      void goto(`/content/${name}/${item.id}`);
+    }}
     oncancel={() => goto(`/content/${name}`)}
   />
 {:else if live.schema}

@@ -695,6 +695,14 @@ async fn bulk_update_and_delete() {
     for (label, body) in [
         ("empty filter", json!({"filter": {}, "data": {"views": 1}})),
         (
+            "or with an empty branch matches every row",
+            json!({"filter": {"_or": [{}]}, "data": {"views": 1}}),
+        ),
+        (
+            "or with a real and an empty branch",
+            json!({"filter": {"_or": [{"views": 1}, {}]}, "data": {"views": 1}}),
+        ),
+        (
             "keys and filter",
             json!({"keys": [ids[0]], "filter": {"views": 1}, "data": {"views": 1}}),
         ),
@@ -743,6 +751,14 @@ async fn bulk_update_and_delete() {
     assert_eq!(
         (s, code(&b)),
         (StatusCode::BAD_REQUEST, "invalid_operation")
+    );
+    let (s, b) = c
+        .delete_with("/items/article", json!({"filter": {"_or": [{}]}}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "invalid_operation"),
+        "an `_or` with an empty branch must not delete everything"
     );
     assert_eq!(env.article_count().await, 5);
     let (s, _) = c

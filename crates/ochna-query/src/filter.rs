@@ -426,10 +426,14 @@ impl Filter {
         }
     }
 
-    /// True if the filter trivially matches every row (`{}`, `{"_and": []}`).
+    /// True if the filter trivially matches every row (`{}`, `{"_and": []}`,
+    /// and an `_or` with such a branch, for example `{"_or": [{}]}`, which is
+    /// what `{"_or": [{"title": undefined}]}` becomes once a JSON encoder drops
+    /// the undefined value).
     pub fn is_empty(&self) -> bool {
         match self {
             Filter::And(v) => v.iter().all(Filter::is_empty),
+            Filter::Or(v) => v.iter().any(Filter::is_empty),
             _ => false,
         }
     }
@@ -692,5 +696,20 @@ mod tests {
         assert!(parse(json!({"_and": [{}]})).unwrap().is_empty());
         assert!(!parse(json!({"_or": []})).unwrap().is_empty());
         assert!(!parse(json!({"a": 1})).unwrap().is_empty());
+        // an `_or` with a match-all branch matches everything (it is what a JSON encoder makes
+        // of `{_or: [{title: undefined}]}`), so it must not pass for a real condition
+        assert!(parse(json!({"_or": [{}]})).unwrap().is_empty());
+        assert!(parse(json!({"_or": [{"a": 1}, {}]})).unwrap().is_empty());
+        assert!(parse(json!({"_and": [{"_or": [{}]}]})).unwrap().is_empty());
+        assert!(
+            !parse(json!({"_or": [{"a": 1}, {"b": 2}]}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !parse(json!({"_and": [{"a": 1}, {"_or": [{}]}]}))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

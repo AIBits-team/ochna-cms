@@ -93,6 +93,16 @@ export function isBlank(f: FormField, raw: RawValue | undefined): boolean {
   return raw === undefined || (typeof raw === 'string' && raw.trim() === '');
 }
 
+/**
+ * The server accepts bigint only as a JSON number (a string is `invalid_value`), but a JS number cannot hold
+ * more than 53 bits. `JSON.rawJSON` (Chrome 114+, Firefox 135+, Safari 18.4+, Node 21+) emits the digits as
+ * they are; without it the string is sent and the server's error is shown on the field.
+ */
+export function bigIntLiteral(digits: string): unknown {
+  const raw = (JSON as unknown as { rawJSON?: (text: string) => unknown }).rawJSON;
+  return typeof raw === 'function' ? raw(digits) : digits;
+}
+
 type Converted = { ok: true; value: unknown } | { ok: false; error: string };
 
 /** Convert one non-blank raw value; reports what is wrong with it. */
@@ -112,7 +122,7 @@ export function convertValue(f: FormField, raw: RawValue): Converted {
       const n = BigInt(t);
       const [lo, hi] = f.type === 'integer' ? I32 : I64;
       if (n < lo || n > hi) return { ok: false, error: `Must be between ${lo} and ${hi}` };
-      return { ok: true, value: Number.isSafeInteger(Number(n)) ? Number(n) : n.toString() };
+      return { ok: true, value: Number.isSafeInteger(Number(n)) ? Number(n) : bigIntLiteral(n.toString()) };
     }
     case 'decimal': {
       const t = text.trim();
@@ -201,7 +211,11 @@ export function toPayload(
 function normalizeForCompare(f: FormField, v: unknown): unknown {
   if (v === null || v === undefined) return null;
   if (f.type === 'decimal') return Number(v);
-  if (f.type === 'bigint' || f.type === 'integer') return Number(v);
+  if (f.type === 'bigint' || f.type === 'integer') {
+    // `v` may be a JSON.rawJSON object (see bigIntLiteral): compare the digits, not rounded numbers.
+    const digits = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    return /^[+-]?\d+$/.test(digits) ? BigInt(digits).toString() : Number(v);
+  }
   if (f.type === 'timestamp' && typeof v === 'string') {
     const t = Date.parse(v);
     return Number.isNaN(t) ? v : t;

@@ -25,7 +25,22 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out (SHA-256 repository)
+        # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
+        # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -35,13 +50,27 @@ jobs:
     name: clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out (SHA-256 repository)
+        # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
+        # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # TODO: if the server embeds admin/build at compile time, build the admin first
-      # (or provide a placeholder directory) so compilation does not fail.
+      # The server does not embed the admin (it is a separate static site), so no admin build is needed here.
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   rust-test:
@@ -65,10 +94,25 @@ jobs:
       # NATS needs the `-js` flag, which service containers cannot pass; start it in a
       # step with `docker run -d -p 4222:4222 nats:2-alpine -js` instead.
     env:
-      # TODO: confirm the variable name the test harness reads.
-      DATABASE_URL: postgres://ochna:ochna@localhost:5432/ochna
+      # The integration tests read TEST_DATABASE_URL (they create throw-away schemas/databases in it).
+      TEST_DATABASE_URL: postgres://ochna:ochna@localhost:5432/ochna
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out (SHA-256 repository)
+        # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
+        # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
@@ -82,11 +126,25 @@ jobs:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out (SHA-256 repository)
+        # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
+        # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          # TODO: add `licenses` once the allow-list in deny.toml is decided.
-          command: check advisories bans sources
+          command: check advisories bans sources licenses
 
   admin:
     name: admin (pnpm)
@@ -95,21 +153,33 @@ jobs:
       run:
         working-directory: admin
     steps:
-      - uses: actions/checkout@v4
-      # admin/package.json has no "packageManager" field yet, so the pnpm major is set here
-      # (lockfileVersion 9.0 is produced by pnpm 9 and 10).
-      # TODO: add "packageManager" to admin/package.json and drop `version` below.
+      - name: Check out (SHA-256 repository)
+        # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
+        # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+      # The pnpm version comes from "packageManager" in admin/package.json.
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          package_json_file: admin/package.json
       - uses: actions/setup-node@v4
         with:
-          # TODO: align with the Node version declared by admin (engines / .nvmrc).
+          # Node 22 is what admin/README.md and infra docs require.
           node-version: 22
           cache: pnpm
           cache-dependency-path: admin/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      # TODO: confirm these script names exist in admin/package.json.
       - run: pnpm run check
       - run: pnpm run lint
       - run: pnpm run test
@@ -120,3 +190,35 @@ jobs:
           path: admin/build
           if-no-files-found: error
           retention-days: 7
+
+  docker:
+    name: docker image (build only)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out (SHA-256 repository)
+        # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
+        # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: infra/Dockerfile
+      - uses: docker/setup-buildx-action@v3
+      # Build only (nothing is pushed). The cache keeps repeated runs reasonable.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile
+          push: false
+          tags: ochna-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

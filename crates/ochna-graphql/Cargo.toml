@@ -1,0 +1,21 @@
+[package]
+name = "ochna-graphql"
+description = "GraphQL protocol adapter of Ochna: a dynamic schema generated from the live SchemaSnapshot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+ochna-schema.workspace = true
+ochna-query.workspace = true
+ochna-auth.workspace = true
+async-graphql.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

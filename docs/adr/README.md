@@ -11,6 +11,7 @@ supersedes an earlier one rather than rewriting it.
 | [003](003-operation-ir-and-protocol-adapters.md) | Canonical Operation IR, protocol adapters, single enforcement point | Proposed |
 | [004](004-single-binary-service-roles.md) | One binary with service roles | Proposed |
 | [005](005-svelte-spa-admin.md) | Svelte 5 + SvelteKit static SPA admin embedded in the binary | Proposed |
+| [006](006-graphql-adapter.md) | GraphQL adapter on a dynamic schema | Proposed |
 | [007](007-soap-adapter.md) | SOAP adapter: generated document/literal WSDL, Bearer authentication | Proposed |
 | [008](008-flex-eav-service.md) | Flex service: EAV storage engine, JSONB projection, socket connectivity | Proposed |
 

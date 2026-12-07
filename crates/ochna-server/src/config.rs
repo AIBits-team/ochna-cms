@@ -75,6 +75,8 @@ pub struct ServerOptions {
     pub body_limit: usize,
     /// Created when the database has no users yet.
     pub admin: Option<AdminBootstrap>,
+    /// The GraphQL adapter (`OCHNA_GRAPHQL_*`).
+    pub graphql: ochna_graphql::GraphqlOptions,
     /// The SOAP adapter (`OCHNA_SOAP_*`).
     pub soap: ochna_soap::SoapConfig,
 }
@@ -87,6 +89,7 @@ impl ServerOptions {
             cors: CorsPolicy::None,
             body_limit: DEFAULT_BODY_LIMIT_BYTES,
             admin: None,
+            graphql: ochna_graphql::GraphqlOptions::default(),
             soap: ochna_soap::SoapConfig::default(),
         }
     }
@@ -158,6 +161,7 @@ impl ServerOptions {
             }
         };
 
+        let graphql = ochna_graphql::GraphqlOptions::from_lookup(&get).map_err(Error::Config)?;
         let soap = ochna_soap::SoapConfig::from_lookup(&get).map_err(Error::Config)?;
 
         Ok(ServerOptions {
@@ -165,6 +169,7 @@ impl ServerOptions {
             cors,
             body_limit,
             admin,
+            graphql,
             soap,
         })
     }

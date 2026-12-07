@@ -147,12 +147,14 @@ export function listQueryToParams(q: ListQuery): URLSearchParams {
 export function buildListOptions(
   q: ListQuery,
   collection: Collection | undefined,
-  columns: readonly string[] | null
+  columns: readonly string[] | null,
+  /** Text fields the role may not read: the server refuses to filter on them, so search skips them. */
+  unreadable: readonly string[] = []
 ): ListOptions {
   const fields = columns ? ['id', ...columns.filter((c) => c !== 'id')] : ['*'];
   return {
     fields,
-    filter: combineFilters(searchFilter(q.q, searchableFields(collection)), q.filter),
+    filter: combineFilters(searchFilter(q.q, searchableFields(collection).filter((f) => !unreadable.includes(f))), q.filter),
     sort: effectiveSort(q.sort),
     limit: q.size,
     offset: offsetFor(q.page, q.size),

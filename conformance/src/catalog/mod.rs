@@ -1,5 +1,6 @@
 //! The scenarios. Each module is one area; [`all`] is the whole suite.
 
+mod edges;
 mod errors;
 mod fixtures;
 mod lists;
@@ -13,9 +14,17 @@ use crate::scenario::Scenario;
 pub fn all() -> Vec<Scenario> {
     let mut v = Vec::new();
     v.extend(lists::scenarios());
+    v.extend(edges::scenarios());
     v.extend(writes::scenarios());
     v.extend(errors::scenarios());
     v.extend(perms::scenarios());
     v.extend(schema::scenarios());
+    // Report order: a group's scenarios stay together whichever module wrote them.
+    const ORDER: [&str; 6] = ["list", "get", "write", "err", "perm", "schema"];
+    v.sort_by_key(|s| ORDER.iter().position(|g| *g == s.group()).unwrap_or(ORDER.len()));
+    let mut ids: Vec<&str> = v.iter().map(|s| s.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), v.len(), "scenario ids must be unique");
     v
 }

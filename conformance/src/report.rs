@@ -103,23 +103,35 @@ pub fn render(scenarios: &[Scenario], results: &[ScenarioResult]) -> String {
     let _ = writeln!(o, "| --- | --- | --- | --- | --- |");
     let mut n = 0;
     for s in scenarios {
+        // One row per (protocols, alternative, reason) of a scenario, listing its steps.
+        let mut rows: Vec<(String, String, &str, Vec<&str>)> = Vec::new();
         for step in &s.steps {
             for d in &step.diverge {
-                n += 1;
                 let alt = match &d.alt {
                     Alt::Err(c, st) => format!("error `{c}` ({st})"),
                     Alt::NotExpressible => "cannot be expressed in the protocol".to_string(),
                 };
-                let _ = writeln!(
-                    o,
-                    "| `{}` | {} | {} | {} | {} |",
-                    s.id,
-                    md(step.label),
-                    proto_list(&d.on),
-                    alt,
-                    md(d.reason)
-                );
+                let on = proto_list(&d.on);
+                match rows
+                    .iter_mut()
+                    .find(|(o2, a2, r2, _)| *o2 == on && *a2 == alt && *r2 == d.reason)
+                {
+                    Some(row) => row.3.push(step.label),
+                    None => rows.push((on, alt, d.reason, vec![step.label])),
+                }
             }
+        }
+        for (on, alt, reason, steps) in rows {
+            n += 1;
+            let _ = writeln!(
+                o,
+                "| `{}` | {} | {} | {} | {} |",
+                s.id,
+                md(&steps.join("; ")),
+                on,
+                alt,
+                md(reason)
+            );
         }
     }
     if n == 0 {
@@ -129,7 +141,7 @@ pub fn render(scenarios: &[Scenario], results: &[ScenarioResult]) -> String {
     let _ = writeln!(o, "\n## Normalisation\n");
     let _ = writeln!(
         o,
-        "Protocol idioms that are not differences are removed before comparing (`crates` documents each in its docs):\n"
+        "Protocol idioms that are not differences are removed before comparing:\n"
     );
     for (k, v) in NORMALISATIONS {
         let _ = writeln!(o, "- **{k}**: {v}");

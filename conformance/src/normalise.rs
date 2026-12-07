@@ -38,6 +38,14 @@ pub const NORMALISATIONS: &[(&str, &str)] = &[
         "compared as the same instant in UTC (`Z` or an offset)",
     ),
     (
+        "json fields",
+        "SOAP carries a `json` value as JSON text (docs/soap.md, known limits); the SOAP helper parses it and the value is compared as JSON. The `write.types.json_shapes` scenario pins every JSON shape, `null` included",
+    ),
+    (
+        "decimal",
+        "a decimal is a string in REST and GraphQL and XML text in SOAP; a JSON number is rendered as its string",
+    ),
+    (
         "row order",
         "a list without `sort` and the rows of a bulk write compare as sets; a sorted list compares in order",
     ),

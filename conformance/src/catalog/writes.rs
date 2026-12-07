@@ -159,6 +159,22 @@ pub fn scenarios() -> Vec<Scenario> {
                 ),
             ))
             .step(Step::op("read back", "admin", list("thing", ALL).sort(&["label"]).count().op()).expect(Expect::Total(4))),
+        Scenario::new("write.types.json_shapes", "every JSON shape in a json field (SOAP carries it as text)", things())
+            .step(Step::op("object", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": {"a": [1, 2.5, "x", true, null], "n": {"deep": {}}}}))))
+            .step(Step::op("array", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": [1, "two", [3]]}))))
+            .step(Step::op("string", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": "plain text"}))))
+            .step(Step::op("string that looks like json", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": "{\"a\":1}"}))))
+            .step(Step::op("number", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": 42}))))
+            .step(Step::op("boolean", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": false}))))
+            .step(Step::op("null", "admin", update("thing", "$row:t3", &["id", "meta"], json!({"meta": null}))))
+            .step(Step::op("read all", "admin", list("thing", &["id", "meta"]).count().op()).expect(Expect::Total(3))),
+        Scenario::new("write.types.string_edges", "strings XML and JSON treat differently: markup, whitespace, empty, unicode", things())
+            .step(Step::op("markup", "admin", update("thing", "$row:t1", &["id", "label", "note"], json!({"label": "<b>&amp; \"q\" 'a'</b>", "note": "x]]>y"}))))
+            .step(Step::op("empty string is not null", "admin", update("thing", "$row:t2", &["id", "label", "note"], json!({"note": ""}))))
+            .step(Step::op("leading and trailing whitespace", "admin", update("thing", "$row:t3", &["id", "label", "note"], json!({"label": "  padded  ", "note": "\n line1\n\tline2 \n"}))))
+            .step(Step::op("unicode", "admin", create("thing", &["id", "label", "note"], json!({"label": "日本語 émoji 🎉", "note": "ünï"}))))
+            .step(Step::op("filter on the empty string", "admin", list("thing", &["id", "label"]).filter(json!({"note": {"_eq": ""}})).op()).expect(Expect::Rows(1)))
+            .step(Step::op("read all", "admin", list("thing", ALL).sort(&["code"]).op())),
         Scenario::new("write.types.invalid_values", "values that do not fit the type", things())
             .step(Step::op("integer out of range", "admin", create("thing", ALL, json!({"label": "x", "qty": 2147483648_i64}))).fails("invalid_value", 400))
             .step(Step::op("not a uuid", "admin", create("thing", ALL, json!({"label": "x", "ref": "not-a-uuid"}))).fails("invalid_value", 400))

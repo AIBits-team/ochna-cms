@@ -10,6 +10,7 @@ use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::{
+    accountability::AutonomyLevel,
     error::{AuthError, Result},
     secret::SecretString,
 };
@@ -264,6 +265,168 @@ pub struct CreatedApiToken {
     pub token: SecretString,
 }
 
+/// Whether an agent may act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatus {
+    #[default]
+    Active,
+    /// Its tokens are refused (403) until resumed.
+    Paused,
+}
+
+impl AgentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentStatus::Active => "active",
+            AgentStatus::Paused => "paused",
+        }
+    }
+}
+
+impl fmt::Display for AgentStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AgentStatus {
+    type Err = AuthError;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "active" => Ok(AgentStatus::Active),
+            "paused" => Ok(AgentStatus::Paused),
+            other => Err(AuthError::invalid(format!(
+                "unknown agent status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// An agent: a principal acting on behalf of its owner (ADR-010).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub owner_user_id: Uuid,
+    pub status: AgentStatus,
+    pub autonomy_level: AutonomyLevel,
+    /// Role whose permissions cap the agent; `None` = owner's role only.
+    pub cap_role_id: Option<Uuid>,
+    /// Stored only (not enforced yet).
+    pub max_runs_per_day: Option<i32>,
+    /// Stored only (not enforced yet).
+    pub max_tokens_per_day: Option<i64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Agent {
+    pub(crate) fn from_row(row: &PgRow) -> Result<Agent> {
+        let status: String = row.try_get("status")?;
+        let autonomy: String = row.try_get("autonomy_level")?;
+        Ok(Agent {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            description: row.try_get("description")?,
+            owner_user_id: row.try_get("owner_user_id")?,
+            status: status.parse()?,
+            autonomy_level: autonomy.parse()?,
+            cap_role_id: row.try_get("cap_role_id")?,
+            max_runs_per_day: row.try_get("max_runs_per_day")?,
+            max_tokens_per_day: row.try_get("max_tokens_per_day")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+}
+
+pub(crate) const AGENT_COLUMNS: &str = "id, name, description, owner_user_id, status, \
+     autonomy_level, cap_role_id, max_runs_per_day, max_tokens_per_day, created_at, updated_at";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewAgent {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub owner_user_id: Uuid,
+    /// Defaults to [`AutonomyLevel::Draft`].
+    #[serde(default)]
+    pub autonomy_level: AutonomyLevel,
+    #[serde(default)]
+    pub cap_role_id: Option<Uuid>,
+    #[serde(default)]
+    pub max_runs_per_day: Option<i32>,
+    #[serde(default)]
+    pub max_tokens_per_day: Option<i64>,
+}
+
+/// Partial update; for nullable fields `Some(None)` clears the value.
+#[derive(Debug, Clone, Default)]
+pub struct AgentUpdate {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub owner_user_id: Option<Uuid>,
+    pub status: Option<AgentStatus>,
+    pub autonomy_level: Option<AutonomyLevel>,
+    pub cap_role_id: Option<Option<Uuid>>,
+    pub max_runs_per_day: Option<Option<i32>>,
+    pub max_tokens_per_day: Option<Option<i64>>,
+}
+
+impl AgentUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.description.is_none()
+            && self.owner_user_id.is_none()
+            && self.status.is_none()
+            && self.autonomy_level.is_none()
+            && self.cap_role_id.is_none()
+            && self.max_runs_per_day.is_none()
+            && self.max_tokens_per_day.is_none()
+    }
+}
+
+/// An agent token as listed (never the secret or its hash).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTokenInfo {
+    pub id: Uuid,
+    pub agent_id: Uuid,
+    pub name: String,
+    /// First 8 characters of the random part, for display.
+    pub prefix: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl AgentTokenInfo {
+    pub(crate) fn from_row(row: &PgRow) -> Result<AgentTokenInfo> {
+        Ok(AgentTokenInfo {
+            id: row.try_get("id")?,
+            agent_id: row.try_get("agent_id")?,
+            name: row.try_get("name")?,
+            prefix: row.try_get("prefix")?,
+            created_at: row.try_get("created_at")?,
+            expires_at: row.try_get("expires_at")?,
+            last_used_at: row.try_get("last_used_at")?,
+            revoked_at: row.try_get("revoked_at")?,
+        })
+    }
+}
+
+pub(crate) const AGENT_TOKEN_COLUMNS: &str =
+    "id, agent_id, name, prefix, created_at, expires_at, last_used_at, revoked_at";
+
+/// Returned once at creation: the only time the plaintext agent token exists.
+#[derive(Debug, Clone)]
+pub struct CreatedAgentToken {
+    pub info: AgentTokenInfo,
+    pub token: SecretString,
+}
+
 /// Result of a successful login or refresh.
 #[derive(Debug, Clone)]
 pub struct TokenPair {
@@ -337,5 +500,9 @@ mod tests {
             assert_eq!(s.as_str().parse::<UserStatus>().unwrap(), s);
         }
         assert!("deleted".parse::<UserStatus>().is_err());
+        for s in [AgentStatus::Active, AgentStatus::Paused] {
+            assert_eq!(s.as_str().parse::<AgentStatus>().unwrap(), s);
+        }
+        assert!("stopped".parse::<AgentStatus>().is_err());
     }
 }

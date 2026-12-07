@@ -9,6 +9,7 @@
 //! | `OCHNA_LOGIN_BASE_DELAY_SECS`   | `5`     | first lockout; doubles per failure       |
 //! | `OCHNA_LOGIN_MAX_DELAY_SECS`    | `900`   | cap of the lockout                       |
 //! | `OCHNA_JWT_REVALIDATE`          | `false` | check the user in the DB on every JWT    |
+//! | `OCHNA_AGENT_TOKEN_TTL_SECS`    | `86400` | default lifetime of an agent token (24 h) |
 
 use std::time::Duration;
 
@@ -34,6 +35,8 @@ pub struct AuthConfig {
     /// for JWTs, so suspension and role changes take effect immediately instead
     /// of when the access token expires. Costs one query per request.
     pub revalidate_jwt: bool,
+    /// Lifetime of an agent token created without an explicit expiry.
+    pub agent_token_ttl: Duration,
     pub password: PasswordParams,
     pub throttle: ThrottleConfig,
 }
@@ -47,6 +50,7 @@ impl AuthConfig {
             refresh_ttl: Duration::from_secs(30 * 24 * 3600),
             jwt_leeway: Duration::ZERO,
             revalidate_jwt: false,
+            agent_token_ttl: Duration::from_secs(24 * 3600),
             password: PasswordParams::default(),
             throttle: ThrottleConfig::default(),
         }
@@ -84,6 +88,9 @@ impl AuthConfig {
         if let Some(v) = get("OCHNA_JWT_REVALIDATE") {
             cfg.revalidate_jwt = matches!(v.trim(), "1" | "true" | "TRUE" | "yes");
         }
+        if let Some(v) = get("OCHNA_AGENT_TOKEN_TTL_SECS") {
+            cfg.agent_token_ttl = Duration::from_secs(num("OCHNA_AGENT_TOKEN_TTL_SECS", &v)?);
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -94,7 +101,8 @@ impl AuthConfig {
                 "JWT secret must be at least {MIN_JWT_SECRET_BYTES} bytes"
             )));
         }
-        if self.access_ttl.is_zero() || self.refresh_ttl.is_zero() {
+        if self.access_ttl.is_zero() || self.refresh_ttl.is_zero() || self.agent_token_ttl.is_zero()
+        {
             return Err(AuthError::Config("token lifetimes must be > 0".into()));
         }
         if self.issuer.is_empty() {
@@ -138,13 +146,16 @@ mod tests {
         let c = AuthConfig::from_lookup(lookup(&[("OCHNA_JWT_SECRET", SECRET)])).unwrap();
         assert_eq!(c.access_ttl, Duration::from_secs(900));
         assert_eq!(c.throttle.free_failures, 5);
+        assert_eq!(c.agent_token_ttl, Duration::from_secs(86400));
         let c = AuthConfig::from_lookup(lookup(&[
             ("OCHNA_JWT_SECRET", SECRET),
             ("OCHNA_ACCESS_TOKEN_TTL_SECS", "60"),
             ("OCHNA_LOGIN_MAX_FAILURES", "3"),
             ("OCHNA_JWT_REVALIDATE", "true"),
+            ("OCHNA_AGENT_TOKEN_TTL_SECS", "3600"),
         ]))
         .unwrap();
+        assert_eq!(c.agent_token_ttl, Duration::from_secs(3600));
         assert_eq!(c.access_ttl, Duration::from_secs(60));
         assert_eq!(c.throttle.free_failures, 3);
         assert!(c.revalidate_jwt);
@@ -152,6 +163,17 @@ mod tests {
             AuthConfig::from_lookup(lookup(&[
                 ("OCHNA_JWT_SECRET", SECRET),
                 ("OCHNA_ACCESS_TOKEN_TTL_SECS", "abc")
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn agent_token_ttl_must_be_positive() {
+        assert!(
+            AuthConfig::from_lookup(lookup(&[
+                ("OCHNA_JWT_SECRET", SECRET),
+                ("OCHNA_AGENT_TOKEN_TTL_SECS", "0")
             ]))
             .is_err()
         );

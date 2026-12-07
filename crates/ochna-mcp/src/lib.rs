@@ -1,8 +1,8 @@
 //! The MCP (Model Context Protocol) adapter of Ochna (ADR-003, ADR-011).
 //!
 //! External AI agents (Claude Code, Claude Desktop, Cursor, ...) connect to
-//! `/mcp` over Streamable HTTP and get **read-only** tools and resources over
-//! the content model. Like the GraphQL and SOAP adapters this crate is thin:
+//! `/mcp` over Streamable HTTP and get read-only tools and resources over
+//! the content model, plus `propose_changes` to submit change sets. Like the GraphQL and SOAP adapters this crate is thin:
 //! it translates MCP calls into reads through the [`Backend`] trait, which
 //! `ochna-server` implements on top of its `Enforcer` (the single enforcement
 //! point), and renders the results as JSON. It performs no authorisation.
@@ -12,8 +12,9 @@
 //! * [`Backend`]: the seam to the enforcement point.
 //! * [`McpOptions`]: anonymous access, `Host` allow-list, result size limits.
 //!
-//! Writes are deliberately absent: agents will propose changes through change
-//! sets (`propose_changes`, added once `ochna-changeset` exists), never write.
+//! There are no direct writes: agents propose changes through change sets
+//! (`propose_changes`, `get_change_set`, `list_change_sets`; ADR-012), which
+//! the backend plans, decides and applies only when the decision allows.
 
 pub mod backend;
 pub mod describe;

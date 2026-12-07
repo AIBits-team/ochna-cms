@@ -2,8 +2,10 @@
 //! schemas, and the parsing of their arguments.
 //!
 //! Descriptions are written for a language model: what the tool is for, what
-//! it returns, and the limits. Every tool is read-only; writes will go through
-//! change sets (`propose_changes`, a later addition), never directly.
+//! it returns, and the limits. The read tools are read-only. The one way to
+//! change anything is `propose_changes`, which submits a change set
+//! (ADR-012): it is planned, decided by the caller's autonomy level and only
+//! applied when that decision allows it; otherwise a person approves.
 
 use std::sync::Arc;
 
@@ -23,6 +25,18 @@ pub const DESCRIBE_COLLECTION: &str = "describe_collection";
 pub const SEARCH_ITEMS: &str = "search_items";
 pub const GET_ITEM: &str = "get_item";
 pub const COUNT_ITEMS: &str = "count_items";
+pub const PROPOSE_CHANGES: &str = "propose_changes";
+pub const GET_CHANGE_SET: &str = "get_change_set";
+pub const LIST_CHANGE_SETS: &str = "list_change_sets";
+
+/// How change sets work, for the tool descriptions.
+pub const CHANGE_SET_HELP: &str = "Every change goes through a change set: Ochna stores your operations, runs them as \
+a dry run (planner class instant / rewrite / destructive, affected rows, your permission per operation, failures) \
+and decides: auto_apply (applied now, only within your autonomy level), needs_approval (a person must approve it \
+in the Ochna admin before anything changes) or refused (fix the reported problem and propose again). Destructive \
+steps (dropping a field or collection, deleting items) and permission changes ALWAYS need a person's approval, \
+whatever your level; so do rewrite schema steps and, if you are not an administrator, schema changes. Do not \
+claim a change is done unless the result says applied: true. Every applied change set can be undone by a person.";
 
 /// Short reference of the filter language, shared by the tool descriptions.
 pub const FILTER_HELP: &str = "The filter is a JSON object in Ochna's filter language (the same as the REST `filter` \
@@ -38,6 +52,15 @@ fn schema(v: Value) -> Arc<JsonObject> {
         Value::Object(m) => Arc::new(m),
         _ => unreachable!("tool schemas are JSON objects"),
     }
+}
+
+/// A tool that may change data, but only through a change set's decision.
+fn proposes(title: &str) -> ToolAnnotations {
+    ToolAnnotations::with_title(title)
+        .read_only(false)
+        .destructive(false)
+        .idempotent(false)
+        .open_world(false)
 }
 
 fn read_only(title: &str) -> ToolAnnotations {
@@ -170,6 +193,92 @@ pub fn list() -> Vec<Tool> {
             })),
         )
         .annotate(read_only("Count items")),
+        Tool::new(
+            PROPOSE_CHANGES,
+            format!(
+                "Propose changes to the content or the schema of this Ochna CMS as one change set. {CHANGE_SET_HELP} \
+                 Operations (JSON objects with a kind): \
+                 {{\"kind\": \"schema\", \"action\": \"create_collection\", \"name\": \"product\", \"fields\": [{{\"name\": \"title\", \"type\": \"string\", \"nullable\": false}}], \"description\": \"...\", \"agent_hint\": \"...\"}}; \
+                 {{\"kind\": \"schema\", \"action\": \"add_field\", \"collection\": \"product\", \"field\": {{\"name\": \"price\", \"type\": \"decimal\"}}}}; \
+                 {{\"kind\": \"schema\", \"action\": \"update_field\", \"collection\": \"product\", \"field\": \"title\", \"patch\": {{\"description\": \"...\", \"nullable\": true}}}}; \
+                 {{\"kind\": \"schema\", \"action\": \"update_collection\", \"collection\": \"product\", \"patch\": {{\"description\": \"...\", \"agent_hint\": \"...\"}}}}; \
+                 {{\"kind\": \"schema\", \"action\": \"drop_field\", \"collection\": \"product\", \"field\": \"price\"}}; \
+                 {{\"kind\": \"schema\", \"action\": \"drop_collection\", \"collection\": \"product\"}}; \
+                 {{\"kind\": \"item_create\", \"collection\": \"product\", \"data\": {{\"title\": \"Mug\"}}, \"draft\": true}}; \
+                 {{\"kind\": \"item_update\", \"collection\": \"product\", \"key\": \"<item id>\", \"data\": {{\"title\": \"Big mug\"}}}}; \
+                 {{\"kind\": \"item_delete\", \"collection\": \"product\", \"key\": \"<item id>\"}}. \
+                 Field types: string, text, integer, bigint, boolean, decimal, timestamp, uuid, json. \
+                 Operations run in order in one transaction, so later ones may use what earlier ones create. \
+                 Returns the change set id, status, risk, decision, whether it was applied, and a plan preview \
+                 per operation. When the decision is needs_approval, tell the user a person must approve change \
+                 set <id> in Ochna, and check back with get_change_set."
+            ),
+            schema(json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "Short title a person reviewing the change will read, e.g. \"Add a products collection\"."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "maxLength": 4000,
+                        "description": "Why the change is needed (who asked, what for). Shown to the approver."
+                    },
+                    "ops": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 200,
+                        "items": { "type": "object", "additionalProperties": true },
+                        "description": "The operations, in order (see the tool description for their shapes)."
+                    }
+                },
+                "required": ["title", "ops"],
+                "additionalProperties": false
+            })),
+        )
+        .annotate(proposes("Propose changes")),
+        Tool::new(
+            GET_CHANGE_SET,
+            "Get one of your change sets by id: status (proposed = waiting for a person, applied, rejected, \
+             failed, undone), risk, the last decision with its reasons, and the plan per operation. Use it to \
+             check whether a person approved a change you proposed.",
+            schema(json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "format": "uuid", "description": "The change set id from propose_changes." }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            })),
+        )
+        .annotate(read_only("Get change set")),
+        Tool::new(
+            LIST_CHANGE_SETS,
+            "List the change sets you proposed, newest first, optionally only those with one status \
+             (proposed, applied, rejected, failed, undone). Returns id, title, status, risk, decision outcome \
+             and timestamps for each.",
+            schema(json!({
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["proposed", "applied", "rejected", "failed", "undone"],
+                        "description": "Only change sets with this status."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 20,
+                        "description": "At most this many."
+                    }
+                },
+                "additionalProperties": false
+            })),
+        )
+        .annotate(read_only("List change sets")),
     ]
 }
 
@@ -215,6 +324,30 @@ pub struct GetArgs {
     pub id: String,
     #[serde(default)]
     pub fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeArgs {
+    pub title: String,
+    #[serde(default)]
+    pub reason: String,
+    pub ops: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeSetArgs {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListChangeSetsArgs {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -294,12 +427,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_tool_is_read_only_with_an_object_schema() {
+    fn every_tool_but_propose_is_read_only_with_an_object_schema() {
         let tools = list();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 8);
         for t in &tools {
             let a = t.annotations.as_ref().unwrap();
-            assert_eq!(a.read_only_hint, Some(true), "{}", t.name);
+            assert_eq!(
+                a.read_only_hint,
+                Some(t.name != PROPOSE_CHANGES),
+                "{}",
+                t.name
+            );
             assert_eq!(a.destructive_hint, Some(false), "{}", t.name);
             assert_eq!(t.input_schema["type"], "object");
             assert!(t.description.as_ref().unwrap().len() > 40);

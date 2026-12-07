@@ -282,9 +282,16 @@ impl Enforcer {
         let full = if action == Action::Delete {
             HashMap::new()
         } else {
-            full_rows(&cx.backend, &mut tx, &cx.snapshot, &cx.vars, collection, &ids)
-                .await
-                .map_err(|e| map_query(who, e))?
+            full_rows(
+                &cx.backend,
+                &mut tx,
+                &cx.snapshot,
+                &cx.vars,
+                collection,
+                &ids,
+            )
+            .await
+            .map_err(|e| map_query(who, e))?
         };
         let w = ItemWrite {
             who,
@@ -541,6 +548,40 @@ pub fn not_found_item() -> ApiError {
     ApiError::http(StatusCode::NOT_FOUND, "not_found", "item not found")
 }
 
+/// Every column of the rows `ids`, keyed by id, read without any scope on the
+/// write's own connection (for the revision snapshot).
+async fn full_rows(
+    backend: &Backend,
+    conn: &mut PgConnection,
+    snapshot: &SchemaSnapshot,
+    vars: &VarContext,
+    collection: &str,
+    ids: &[Uuid],
+) -> Result<HashMap<String, Record>, QueryError> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(ochna_query::MAX_BATCH) {
+        let mut op = ReadOp::new(collection);
+        op.filter = Some(Filter::from_json(&json!({ "id": { "_in": chunk } }))?);
+        op.limit = chunk.len() as u32;
+        let rows = backend
+            .run_in(
+                conn,
+                snapshot,
+                Operation::Read(op),
+                Scope::unrestricted(),
+                vars.clone(),
+            )
+            .await?
+            .rows;
+        for row in rows {
+            if let Some(id) = row.get("id").and_then(Value::as_str) {
+                out.insert(id.to_string(), row);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,38 +666,4 @@ mod tests {
             ApiError::Query(QueryError::UnresolvedVariable(_))
         ));
     }
-}
-
-/// Every column of the rows `ids`, keyed by id, read without any scope on the
-/// write's own connection (for the revision snapshot).
-async fn full_rows(
-    backend: &Backend,
-    conn: &mut PgConnection,
-    snapshot: &SchemaSnapshot,
-    vars: &VarContext,
-    collection: &str,
-    ids: &[Uuid],
-) -> Result<HashMap<String, Record>, QueryError> {
-    let mut out = HashMap::with_capacity(ids.len());
-    for chunk in ids.chunks(ochna_query::MAX_BATCH) {
-        let mut op = ReadOp::new(collection);
-        op.filter = Some(Filter::from_json(&json!({ "id": { "_in": chunk } }))?);
-        op.limit = chunk.len() as u32;
-        let rows = backend
-            .run_in(
-                conn,
-                snapshot,
-                Operation::Read(op),
-                Scope::unrestricted(),
-                vars.clone(),
-            )
-            .await?
-            .rows;
-        for row in rows {
-            if let Some(id) = row.get("id").and_then(Value::as_str) {
-                out.insert(id.to_string(), row);
-            }
-        }
-    }
-    Ok(out)
 }

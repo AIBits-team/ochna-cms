@@ -54,6 +54,8 @@ pnpm test          # vitest (unit and jsdom component tests)
 pnpm build         # static site into build/
 pnpm build:mock    # same, with the mock backend baked in
 pnpm smoke         # build the mock site into build-mock/ and drive it in headless Chrome
+pnpm smoke:real    # build against $OCHNA_URL and drive headless Chrome against a RUNNING real server (e2e/real.mjs)
+pnpm smoke:real:boot  # boot PostgreSQL + ochna-server, then run smoke:real (e2e/run-real.sh)
 pnpm preview       # serve build/ locally
 ```
 
@@ -116,6 +118,41 @@ edit/delete, bulk delete, permission matrix save, users, tokens, refresh after
 expiry, the mobile menu, dark scheme and sign out. It fails on any console error.
 Screenshots go to `/tmp/ochna-admin-shots`.
 
+### Real-server e2e
+
+The mock is only as good as its author's reading of `docs/api-phase1.md`. `e2e/real.mjs` drives the same headless
+Chrome through the admin against a real `ochna-server` and PostgreSQL, with no mock involved: sign in and the 429
+countdown, the collection builder (every field type, duplicate name), items (create with server error mapping,
+edit sending only changed fields, delete, bulk delete, page size, sort, filter builder and JSON filters for many
+operators, search), roles and permissions (field allow-list, row filter, validation, preset, `public` role,
+`role_exists`, `role_in_use`), users (weak password, invited, suspended cannot sign in, role change, delete), API tokens
+(the secret is used with `curl`, expiry, revoke), a second browser session for a restricted user (what it can and
+cannot read, write and delete, `field_not_allowed`, `validation_failed`, a created row outside the read filter), a role
+without app access, silent refresh after the access token expired, a reload restoring the session, refresh-token reuse
+revoking the session, and sign out revoking the refresh token. It fails on any console error.
+
+```sh
+cd admin
+pnpm smoke:real:boot        # one command: postgres (crates/scripts/test-pg.sh) + server + build + browser
+```
+
+`e2e/run-real.sh` starts a throw-away PostgreSQL 16 (port 5441, `/tmp/ochna-pg-realE2E`, no docker), creates a fresh
+database, builds and starts `ochna-server` with an administrator, CORS for the admin origin, a **6 second** access token
+lifetime (so the refresh path is exercised for real) and a short login throttle, runs `pnpm smoke:real`, then stops the
+server and PostgreSQL (`REAL_KEEP=1` keeps PostgreSQL). Useful variables: `REAL_PG_PORT`, `REAL_PG_DIR`, `REAL_PG_SOCK`,
+`REAL_SERVER_PORT`, `REAL_ADMIN_PORT`, `OCHNA_SERVER_BIN` (skip `cargo build`), `CARGO_TARGET_DIR`.
+
+To run against a server you started yourself (it must allow the CORS origin `http://127.0.0.1:$REAL_ADMIN_PORT`, default
+5180, and should use `OCHNA_ACCESS_TOKEN_TTL_SECS` of 30 or less):
+
+```sh
+OCHNA_URL=http://127.0.0.1:8080 OCHNA_ADMIN_EMAIL=... OCHNA_ADMIN_PASSWORD=... \
+REAL_ACCESS_TTL_SECS=6 REAL_LOGIN_MAX_FAILURES=3 pnpm smoke:real
+```
+
+It creates its own `articles` collection, roles and users, so use an empty database. Screenshots go to
+`/tmp/ochna-admin-real-shots` (`REAL_SHOTS`).
+
 ## Authentication
 
 - The access token (JWT) is kept **in memory only**.
@@ -159,8 +196,15 @@ menu button on narrow screens. Colours follow `prefers-color-scheme`.
 ## Deviations from `docs/api-phase1.md`
 
 - "Not empty" is a UI-only operator sent as `{"_empty": false}`.
-- Bulk delete uses `DELETE /items/{collection}` with `{"keys": [...]}`.
 - When a role may not read some columns, the list page retries with `fields=*` after a
-  `field_not_allowed` response and hides the unreadable columns.
+  `field_not_allowed` response and hides the unreadable columns. Text search is an `_icontains` over
+  every string/text field; fields the server refuses (`field_not_allowed`, `details.field`) are dropped
+  from the search and the request is repeated.
+- There is no "my permissions" endpoint, so a restricted user's forms offer every field; a write to a field
+  outside the allow-list comes back as `403 field_not_allowed` and is shown on that field.
+- A row created outside the creator's read filter cannot be read back (`404` on the edit page): the page then says
+  it was created instead of "not found".
+- A bigint beyond 2^53 is sent as a JSON number through `JSON.rawJSON` (the server rejects strings for item data;
+  filter operands may be strings). Reading is still limited by `JSON.parse`: such a value is shown rounded.
 - The mock mirrors the documented errors, but it is not the real engine; filter
   semantics for edge cases (collation, timestamp precision) can differ from Postgres.

@@ -199,69 +199,119 @@ fn write_target(w: &mut Writer, c: &CollectionDef, target: Option<&Target>) {
     }
 }
 
-/// The children of a `filter` / `_not` / `_and` entry for `f`. A conjunction
-/// is written inline (siblings are ANDed).
+/// Conditions on one field, in the order first seen.
+struct FieldGroup<'a> {
+    field: &'a str,
+    ops: Vec<&'a Op>,
+}
+
+/// The children of a `filter` / `_not` / `_and` entry for `f`. The schema
+/// mirrors a JSON object (each key at most once), so a conjunction is
+/// flattened and its conditions are grouped per field; a second `_or`, a
+/// second `_not` or a repeated operator on a field goes into an `_and` list,
+/// which means the same.
 fn write_filter_content(w: &mut Writer, c: &CollectionDef, f: &Filter) {
-    match f {
-        Filter::And(parts) => {
-            for p in parts {
-                write_filter_content(w, c, p);
-            }
-        }
-        Filter::Or(parts) => {
-            w.open("_or", &[]);
-            for p in parts {
-                w.open("filter", &[]);
-                write_filter_content(w, c, p);
-                w.close();
-            }
-            w.close();
-        }
-        Filter::Not(inner) => {
-            w.open("_not", &[]);
-            write_filter_content(w, c, inner);
-            w.close();
-        }
-        Filter::Cond(cond) => {
-            let ty = field_info(c, &cond.field)
-                .map(|i| i.ty)
-                .unwrap_or(FieldType::Text);
-            let vt = Scalar::of(ty).field_type();
-            w.open(&cond.field, &[]);
-            let op = cond.op.name();
-            match &cond.op {
-                Op::Eq(v)
-                | Op::Neq(v)
-                | Op::Lt(v)
-                | Op::Lte(v)
-                | Op::Gt(v)
-                | Op::Gte(v)
-                | Op::Contains(v)
-                | Op::IContains(v)
-                | Op::StartsWith(v)
-                | Op::IStartsWith(v)
-                | Op::EndsWith(v) => scalar(w, op, vt, v),
-                Op::In(list) | Op::Nin(list) => {
-                    w.open(op, &[]);
-                    for v in list {
-                        scalar(w, "value", vt, v);
+    let mut parts: Vec<&Filter> = Vec::new();
+    flatten(f, &mut parts);
+    let mut groups: Vec<FieldGroup<'_>> = Vec::new();
+    let mut or: Option<&Filter> = None;
+    let mut not: Option<&Filter> = None;
+    let mut extra: Vec<&Filter> = Vec::new();
+    for p in parts {
+        match p {
+            Filter::Cond(cond) => {
+                let at = groups.iter().position(|g| g.field == cond.field);
+                match at {
+                    Some(i) if groups[i].ops.iter().any(|o| o.name() == cond.op.name()) => {
+                        extra.push(p)
                     }
-                    w.close();
-                }
-                Op::Between(a, b) => {
-                    w.open(op, &[]);
-                    scalar(w, "from", vt, a);
-                    scalar(w, "to", vt, b);
-                    w.close();
-                }
-                Op::IsNull | Op::NotNull => {
-                    w.leaf(op, &[], "true");
-                }
-                Op::Empty(b) => {
-                    w.leaf(op, &[], if *b { "true" } else { "false" });
+                    Some(i) => groups[i].ops.push(&cond.op),
+                    None => groups.push(FieldGroup {
+                        field: &cond.field,
+                        ops: vec![&cond.op],
+                    }),
                 }
             }
+            Filter::Or(_) if or.is_none() => or = Some(p),
+            Filter::Not(_) if not.is_none() => not = Some(p),
+            other => extra.push(other),
+        }
+    }
+    for g in groups {
+        let ty = field_info(c, g.field)
+            .map(|i| i.ty)
+            .unwrap_or(FieldType::Text);
+        w.open(g.field, &[]);
+        for op in g.ops {
+            write_op(w, Scalar::of(ty).field_type(), op);
+        }
+        w.close();
+    }
+    if let Some(Filter::Or(list)) = or {
+        w.open("_or", &[]);
+        for p in list {
+            w.open("filter", &[]);
+            write_filter_content(w, c, p);
             w.close();
+        }
+        w.close();
+    }
+    if let Some(Filter::Not(inner)) = not {
+        w.open("_not", &[]);
+        write_filter_content(w, c, inner);
+        w.close();
+    }
+    if !extra.is_empty() {
+        w.open("_and", &[]);
+        for p in extra {
+            w.open("filter", &[]);
+            write_filter_content(w, c, p);
+            w.close();
+        }
+        w.close();
+    }
+}
+
+/// `And` nodes are transparent: their children are siblings.
+fn flatten<'a>(f: &'a Filter, out: &mut Vec<&'a Filter>) {
+    match f {
+        Filter::And(parts) => parts.iter().for_each(|p| flatten(p, out)),
+        other => out.push(other),
+    }
+}
+
+fn write_op(w: &mut Writer, vt: FieldType, op: &Op) {
+    let name = op.name();
+    match op {
+        Op::Eq(v)
+        | Op::Neq(v)
+        | Op::Lt(v)
+        | Op::Lte(v)
+        | Op::Gt(v)
+        | Op::Gte(v)
+        | Op::Contains(v)
+        | Op::IContains(v)
+        | Op::StartsWith(v)
+        | Op::IStartsWith(v)
+        | Op::EndsWith(v) => scalar(w, name, vt, v),
+        Op::In(list) | Op::Nin(list) => {
+            w.open(name, &[]);
+            for v in list {
+                scalar(w, "value", vt, v);
+            }
+            w.close();
+        }
+        Op::Between(a, b) => {
+            w.open(name, &[]);
+            scalar(w, "from", vt, a);
+            scalar(w, "to", vt, b);
+            w.close();
+        }
+        Op::IsNull | Op::NotNull => {
+            w.leaf(name, &[], "true");
+        }
+        Op::Empty(b) => {
+            w.leaf(name, &[], if *b { "true" } else { "false" });
         }
     }
 }
@@ -306,12 +356,40 @@ mod tests {
             let xml = request_envelope(&snap, &call, v);
             let env = parse_envelope(xml.as_bytes(), &Limits::default()).unwrap();
             let (verb, coll) = parse_operation(&env.operation.local).unwrap();
-            assert_eq!(
-                decode(&snap, verb, coll, &env.operation).unwrap(),
-                call,
-                "{xml}"
-            );
+            let decoded = decode(&snap, verb, coll, &env.operation).unwrap();
+            assert_eq!(canon(&decoded), canon(&call), "{xml}");
         }
+    }
+
+    /// The call with every filter in a canonical form: conjunctions are
+    /// flattened and their parts sorted (the encoder groups conditions by
+    /// field, which keeps the meaning but not the order).
+    fn canon(call: &Call) -> Call {
+        fn f(x: &Filter) -> Filter {
+            let mut parts = Vec::new();
+            flatten(x, &mut parts);
+            let mut parts: Vec<Filter> = parts
+                .into_iter()
+                .map(|p| match p {
+                    Filter::Or(l) => Filter::Or(l.iter().map(f).collect()),
+                    Filter::Not(i) => Filter::Not(Box::new(f(i))),
+                    other => other.clone(),
+                })
+                .collect();
+            parts.sort_by_key(|p| p.to_json().to_string());
+            Filter::And(parts)
+        }
+        let mut c = call.clone();
+        match &mut c {
+            Call::List { args, .. } => args.filter = args.filter.as_ref().map(f),
+            Call::BulkUpdate { target, .. } | Call::BulkDelete { target, .. } => {
+                if let Some(Target::Filter(x)) = target {
+                    *x = f(x);
+                }
+            }
+            _ => {}
+        }
+        c
     }
 
     fn filter(v: Value) -> Filter {

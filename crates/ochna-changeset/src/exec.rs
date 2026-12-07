@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::{
     error::{ChangeSetError, GateError},
     gate::{ItemGate, ItemWrite},
-    op::{ChangeOp, FieldPatchJson, SchemaOp},
+    op::{ChangeOp, CollectionPatchJson, FieldPatchJson, SchemaOp},
     plan::{OpPlan, PermissionVerdict, StepPreview},
 };
 
@@ -426,6 +426,15 @@ impl Executor<'_> {
                     collection: name.clone(),
                 })])
             }
+            (SchemaOp::UpdateCollection { collection, patch }, Some(c)) => {
+                Some(vec![ChangeOp::Schema(SchemaOp::UpdateCollection {
+                    collection: collection.clone(),
+                    patch: CollectionPatchJson {
+                        description: patch.description.as_ref().map(|_| c.description.clone()),
+                        agent_hint: patch.agent_hint.as_ref().map(|_| c.agent_hint.clone()),
+                    },
+                })])
+            }
             (SchemaOp::AddField { collection, field }, _) => {
                 Some(vec![ChangeOp::Schema(SchemaOp::DropField {
                     collection: collection.clone(),
@@ -655,6 +664,8 @@ async fn inverse_of_drop_collection(
     let mut inv = vec![ChangeOp::Schema(SchemaOp::CreateCollection {
         name: c.name.clone(),
         fields: c.fields.iter().map(without_id).collect(),
+        description: c.description.clone(),
+        agent_hint: c.agent_hint.clone(),
     })];
     inv.extend(rows.into_iter().map(|data| ChangeOp::ItemRestore {
         collection: c.name.clone(),
@@ -742,6 +753,8 @@ fn inverse_of_update_field(collection: &str, old: &FieldDef, patch: &FieldPatchJ
             .map(|_| old.unique),
         // A type change may drop the default; put it back explicitly.
         default: (patch.default.is_some() || type_changed).then(|| old.default.clone()),
+        description: patch.description.as_ref().map(|_| old.description.clone()),
+        agent_hint: patch.agent_hint.as_ref().map(|_| old.agent_hint.clone()),
     };
     ChangeOp::Schema(SchemaOp::UpdateField {
         collection: collection.to_string(),

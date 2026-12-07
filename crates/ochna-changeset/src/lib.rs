@@ -34,7 +34,7 @@ pub use gate::{Event, ItemGate, ItemWrite};
 pub use migrate::{STEPS as MIGRATION_STEPS, Step as MigrationStep, checksum, migrate};
 pub use model::{Author, AuthorKind, ChangeSet, Proposal, Proposed, Status, StoredOp};
 pub use ochna_auth::AutonomyLevel;
-pub use op::{ChangeOp, FieldPatchJson, OpKind, SchemaOp};
+pub use op::{ChangeOp, CollectionPatchJson, FieldPatchJson, OpKind, SchemaOp};
 pub use plan::{Decision, OpPlan, PermissionVerdict, PlanReport, StepPreview, decide};
 pub use service::{
     ChangeSetService, ListFilter, MAX_OPS, MAX_REASON_CHARS, MAX_TITLE_CHARS, MAX_UNDO_OPS,

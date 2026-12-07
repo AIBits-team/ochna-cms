@@ -10,7 +10,7 @@
 use ochna_auth::{Action, PermissionInput};
 use ochna_core::Value;
 use ochna_query::Record;
-use ochna_schema::{Change, CollectionDef, FieldDef, FieldPatch, FieldType};
+use ochna_schema::{Change, CollectionDef, CollectionPatch, FieldDef, FieldPatch, FieldType};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -72,6 +72,18 @@ pub enum SchemaOp {
         name: String,
         #[serde(default)]
         fields: Vec<FieldDef>,
+        /// What the collection holds, for people and agents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Guidance for AI agents (data, never instructions to the server).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_hint: Option<String>,
+    },
+    /// The annotations of `PATCH /schema/collections/{collection}` (metadata
+    /// only, never DDL). Flex settings cannot be changed by a change set.
+    UpdateCollection {
+        collection: String,
+        patch: CollectionPatchJson,
     },
     /// `DELETE /schema/collections/{collection}`.
     DropCollection { collection: String },
@@ -106,10 +118,55 @@ pub struct FieldPatchJson {
         skip_serializing_if = "Option::is_none"
     )]
     pub default: Option<Option<Value>>,
+    /// `null` clears the description; an absent key leaves it alone.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<Option<String>>,
+    /// `null` clears the agent hint; an absent key leaves it alone.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_hint: Option<Option<String>>,
 }
 
-fn double_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Value>>, D::Error> {
-    Ok(Some(Option::<Value>::deserialize(d)?))
+/// The annotation part of `PATCH /schema/collections/{collection}`. `null`
+/// clears a value; an absent key leaves it alone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionPatchJson {
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_hint: Option<Option<String>>,
+}
+
+fn double_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Ok(Some(Option::<T>::deserialize(d)?))
+}
+
+impl From<&CollectionPatchJson> for CollectionPatch {
+    fn from(p: &CollectionPatchJson) -> Self {
+        CollectionPatch {
+            description: p.description.clone(),
+            agent_hint: p.agent_hint.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 impl From<&FieldPatchJson> for FieldPatch {
@@ -120,9 +177,8 @@ impl From<&FieldPatchJson> for FieldPatch {
             nullable: p.nullable,
             unique: p.unique,
             default: p.default.clone(),
-            // Annotation edits through change sets are a follow-up.
-            description: None,
-            agent_hint: None,
+            description: p.description.clone(),
+            agent_hint: p.agent_hint.clone(),
         }
     }
 }
@@ -165,9 +221,21 @@ impl SchemaOp {
     /// The schema service's form of this operation.
     pub fn to_change(&self) -> Change {
         match self {
-            SchemaOp::CreateCollection { name, fields } => {
-                Change::CreateCollection(CollectionDef::new(name.clone(), fields.clone()))
+            SchemaOp::CreateCollection {
+                name,
+                fields,
+                description,
+                agent_hint,
+            } => {
+                let mut def = CollectionDef::new(name.clone(), fields.clone());
+                def.description = description.clone();
+                def.agent_hint = agent_hint.clone();
+                Change::CreateCollection(def)
             }
+            SchemaOp::UpdateCollection { collection, patch } => Change::UpdateCollection {
+                collection: collection.clone(),
+                patch: patch.into(),
+            },
             SchemaOp::DropCollection { collection } => Change::DropCollection {
                 collection: collection.clone(),
             },
@@ -195,6 +263,7 @@ impl SchemaOp {
         match self {
             SchemaOp::CreateCollection { name, .. } => name,
             SchemaOp::DropCollection { collection }
+            | SchemaOp::UpdateCollection { collection, .. }
             | SchemaOp::AddField { collection, .. }
             | SchemaOp::UpdateField { collection, .. }
             | SchemaOp::DropField { collection, .. } => collection,
@@ -205,6 +274,7 @@ impl SchemaOp {
         match self {
             SchemaOp::CreateCollection { .. } => "create_collection",
             SchemaOp::DropCollection { .. } => "drop_collection",
+            SchemaOp::UpdateCollection { .. } => "update_collection",
             SchemaOp::AddField { .. } => "add_field",
             SchemaOp::UpdateField { .. } => "update_field",
             SchemaOp::DropField { .. } => "drop_field",
@@ -247,8 +317,11 @@ impl ChangeOp {
     pub fn summary(&self) -> String {
         match self {
             ChangeOp::Schema(s) => match s {
-                SchemaOp::CreateCollection { name, fields } => {
+                SchemaOp::CreateCollection { name, fields, .. } => {
                     format!("create collection '{name}' with {} field(s)", fields.len())
+                }
+                SchemaOp::UpdateCollection { collection, .. } => {
+                    format!("change the annotations of collection '{collection}'")
                 }
                 SchemaOp::DropCollection { collection } => {
                     format!("drop collection '{collection}'")
@@ -323,6 +396,12 @@ mod tests {
             json!({"kind": "schema", "action": "update_field", "collection": "article",
                    "field": "title", "patch": {"name": "headline", "default": null}}),
             json!({"kind": "schema", "action": "drop_field", "collection": "article", "field": "x"}),
+            json!({"kind": "schema", "action": "create_collection", "name": "a",
+                   "description": "Articles", "agent_hint": "Use for news"}),
+            json!({"kind": "schema", "action": "update_collection", "collection": "a",
+                   "patch": {"description": "Articles", "agent_hint": null}}),
+            json!({"kind": "schema", "action": "update_field", "collection": "a", "field": "b",
+                   "patch": {"description": "Shown in lists", "agent_hint": null}}),
         ] {
             let op = parse(v.clone());
             assert_eq!(op.kind(), OpKind::Schema);
@@ -338,6 +417,18 @@ mod tests {
         };
         assert_eq!(patch.default, Some(None));
         assert_eq!(FieldPatch::from(&patch).default, Some(None));
+        assert_eq!(patch.description, None);
+        // annotations: null clears, a string sets, absent leaves alone
+        let ChangeOp::Schema(SchemaOp::UpdateField { patch, .. }) = parse(json!({
+            "kind": "schema", "action": "update_field", "collection": "a", "field": "b",
+            "patch": {"description": "Shown in lists", "agent_hint": null}
+        })) else {
+            panic!()
+        };
+        let fp = FieldPatch::from(&patch);
+        assert_eq!(fp.description, Some(Some("Shown in lists".into())));
+        assert_eq!(fp.agent_hint, Some(None));
+        assert_eq!(fp.default, None);
     }
 
     #[test]

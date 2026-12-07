@@ -1044,3 +1044,1177 @@ async fn lists_filters_sorting_and_paging_agree_with_rest() {
     }
     env.cleanup().await;
 }
+
+// ------------------------------------------------------- permission parity
+
+#[derive(Clone, Copy, Debug)]
+enum Proto {
+    Rest,
+    Soap(SoapVersion),
+}
+
+/// One caller driving a scenario over one protocol; every step is logged in
+/// a form that does not depend on the protocol or on who the caller is.
+struct Actor<'a> {
+    env: &'a Env,
+    client: Client,
+    proto: Proto,
+    me: String,
+    other: String,
+    log: Vec<(String, Value)>,
+}
+
+impl<'a> Actor<'a> {
+    fn new(env: &'a Env, client: Client, proto: Proto, me: &str, other: &str) -> Self {
+        Actor {
+            env,
+            client,
+            proto,
+            me: me.into(),
+            other: other.into(),
+            log: Vec::new(),
+        }
+    }
+
+    /// Execute and log. Returns the raw outcome (with real ids).
+    async fn step(&mut self, label: &str, call: Call) -> Outcome {
+        let wire = Wire(self.client.clone());
+        let out = match self.proto {
+            Proto::Rest => {
+                parity::rest_outcome(&call, &wire.send(parity::rest_request(&call)).await)
+            }
+            Proto::Soap(v) => {
+                let snap = snapshot(self.env);
+                parity::soap_outcome(
+                    &snap,
+                    &call,
+                    &wire.send(parity::soap_request(&snap, &call, v)).await,
+                )
+            }
+        };
+        let logged = self.normalise(&out);
+        self.log.push((label.to_string(), logged));
+        out
+    }
+
+    fn normalise(&self, out: &Outcome) -> Value {
+        fn walk(v: &mut Value, me: &str, other: &str) {
+            match v {
+                Value::String(s) if s == me => *s = "$ME".into(),
+                Value::String(s) if s == other => *s = "$OTHER".into(),
+                Value::Array(a) => a.iter_mut().for_each(|x| walk(x, me, other)),
+                Value::Object(o) => o.values_mut().for_each(|x| walk(x, me, other)),
+                _ => {}
+            }
+        }
+        let mut v = match out {
+            Outcome::Rows { rows, total_count } => {
+                json!({"rows": bare(rows), "total_count": total_count})
+            }
+            Outcome::Deleted => json!("deleted"),
+            Outcome::Failed { status, code } => json!({"status": status, "code": code}),
+        };
+        walk(&mut v, &self.me, &self.other);
+        v
+    }
+
+    async fn expect_failure(&mut self, label: &str, call: Call, status: u16, code: &str) {
+        let out = self.step(label, call).await;
+        assert_eq!(out, failed(status, code), "{label} ({:?})", self.proto);
+    }
+}
+
+fn article_create(items: Value) -> Call {
+    Call::Create {
+        collection: "article".into(),
+        items: items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| rec(v.clone()))
+            .collect(),
+    }
+}
+
+fn article_list(f: Option<Value>) -> Call {
+    list(
+        "article",
+        ListArgs {
+            filter: f.map(filter),
+            sort: vec![SortSpec::asc("title")],
+            total_count: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn ids_of(o: &Outcome) -> Vec<Uuid> {
+    rows(o)
+        .iter()
+        .map(|r| uuid(r["id"].as_str().unwrap()))
+        .collect()
+}
+
+/// The "author" scenario of `permissions.rs`, played over one protocol.
+async fn author_scenario(a: &mut Actor<'_>, foil_draft: Uuid, foil_review: Uuid) {
+    let me = a.me.clone();
+    let other = a.other.clone();
+    let out = a
+        .step(
+            "create",
+            article_create(json!([{"title": "mine", "status": "draft"}])),
+        )
+        .await;
+    assert_eq!(
+        rows(&out)[0]["owner"],
+        json!(me),
+        "the preset sets the owner ({:?})",
+        a.proto
+    );
+    let mine = ids_of(&out)[0];
+
+    a.expect_failure(
+        "forged owner",
+        article_create(json!([{"title": "forged", "status": "draft", "owner": other}])),
+        403,
+        "field_not_allowed",
+    )
+    .await;
+    a.expect_failure(
+        "unwritable field",
+        article_create(json!([{"title": "t", "views": 9}])),
+        403,
+        "field_not_allowed",
+    )
+    .await;
+    a.expect_failure(
+        "validation: published",
+        article_create(json!([{"title": "x", "status": "published"}])),
+        400,
+        "validation_failed",
+    )
+    .await;
+    a.expect_failure(
+        "validation: no status",
+        article_create(json!([{"title": "x"}])),
+        400,
+        "validation_failed",
+    )
+    .await;
+    a.expect_failure(
+        "batch with one bad row",
+        article_create(json!([
+            {"title": "ok1", "status": "draft"}, {"title": "ok2", "status": "review"},
+            {"title": "bad", "status": "published"}
+        ])),
+        400,
+        "validation_failed",
+    )
+    .await;
+    let out = a
+        .step(
+            "good batch",
+            article_create(json!([
+                {"title": "ok1", "status": "draft"}, {"title": "ok2", "status": "review"}
+            ])),
+        )
+        .await;
+    let (ok1, ok2) = (ids_of(&out)[0], ids_of(&out)[1]);
+
+    // visibility: only her rows, whatever the client filter says
+    let out = a.step("list", article_list(None)).await;
+    assert_eq!(rows(&out).len(), 3, "mine, ok1, ok2 only");
+    a.step(
+        "get foreign row",
+        Call::Get {
+            collection: "article".into(),
+            id: foil_draft,
+            fields: None,
+        },
+    )
+    .await;
+    assert_eq!(
+        a.step(
+            "get foreign row again",
+            Call::Get {
+                collection: "article".into(),
+                id: foil_draft,
+                fields: None
+            }
+        )
+        .await,
+        failed(404, "not_found")
+    );
+    let out = a
+        .step(
+            "filter on other owner",
+            article_list(Some(json!({"owner": other}))),
+        )
+        .await;
+    assert!(rows(&out).is_empty());
+    let out = a
+        .step(
+            "or filter cannot widen",
+            article_list(Some(json!({"_or": [{"owner": other}, {"title": "mine"}]}))),
+        )
+        .await;
+    assert_eq!(rows(&out).len(), 1);
+
+    // update
+    a.step(
+        "update own",
+        Call::Update {
+            collection: "article".into(),
+            id: mine,
+            patch: rec(json!({"title": "mine v2"})),
+        },
+    )
+    .await;
+    a.expect_failure(
+        "update foreign",
+        Call::Update {
+            collection: "article".into(),
+            id: foil_draft,
+            patch: rec(json!({"title": "stolen"})),
+        },
+        404,
+        "not_found",
+    )
+    .await;
+    a.expect_failure(
+        "update owner",
+        Call::Update {
+            collection: "article".into(),
+            id: mine,
+            patch: rec(json!({"owner": me})),
+        },
+        403,
+        "field_not_allowed",
+    )
+    .await;
+    a.expect_failure(
+        "update views",
+        Call::Update {
+            collection: "article".into(),
+            id: mine,
+            patch: rec(json!({"views": 1})),
+        },
+        403,
+        "field_not_allowed",
+    )
+    .await;
+    a.expect_failure(
+        "update to published",
+        Call::Update {
+            collection: "article".into(),
+            id: mine,
+            patch: rec(json!({"status": "published"})),
+        },
+        400,
+        "validation_failed",
+    )
+    .await;
+    a.expect_failure(
+        "update system column",
+        Call::Update {
+            collection: "article".into(),
+            id: mine,
+            patch: rec(json!({"id": mine.to_string()})),
+        },
+        400,
+        "invalid_value",
+    )
+    .await;
+    a.expect_failure(
+        "update unknown field",
+        Call::Update {
+            collection: "article".into(),
+            id: mine,
+            patch: rec(json!({"nope": "x"})),
+        },
+        422,
+        "unknown_field",
+    )
+    .await;
+
+    // bulk update
+    let out = a
+        .step(
+            "bulk by keys skips foreign rows",
+            Call::BulkUpdate {
+                collection: "article".into(),
+                target: Some(Target::Ids(vec![mine, foil_draft])),
+                patch: rec(json!({"body": "edited"})),
+            },
+        )
+        .await;
+    assert_eq!(rows(&out).len(), 1);
+    a.expect_failure(
+        "bulk empty filter",
+        Call::BulkUpdate {
+            collection: "article".into(),
+            target: Some(Target::Filter(filter(json!({})))),
+            patch: rec(json!({"body": "all"})),
+        },
+        400,
+        "invalid_operation",
+    )
+    .await;
+    a.expect_failure(
+        "bulk match-all filter",
+        Call::BulkUpdate {
+            collection: "article".into(),
+            target: Some(Target::Filter(filter(json!({"_and": []})))),
+            patch: rec(json!({"body": "all"})),
+        },
+        400,
+        "invalid_operation",
+    )
+    .await;
+    let out = a
+        .step(
+            "bulk by filter is scoped",
+            Call::BulkUpdate {
+                collection: "article".into(),
+                target: Some(Target::Filter(filter(json!({"status": "draft"})))),
+                patch: rec(json!({"body": "drafts"})),
+            },
+        )
+        .await;
+    assert_eq!(rows(&out).len(), 2, "mine and ok1");
+    a.expect_failure(
+        "bulk validation is all or nothing",
+        Call::BulkUpdate {
+            collection: "article".into(),
+            target: Some(Target::Filter(filter(json!({"status": "draft"})))),
+            patch: rec(json!({"status": "published"})),
+        },
+        400,
+        "validation_failed",
+    )
+    .await;
+    a.step(
+        "nothing was published",
+        article_list(Some(json!({"status": "published"}))),
+    )
+    .await;
+    a.step(
+        "empty key list",
+        Call::BulkUpdate {
+            collection: "article".into(),
+            target: None,
+            patch: rec(json!({"body": "x"})),
+        },
+    )
+    .await;
+
+    // delete: only own drafts
+    a.expect_failure(
+        "delete foreign",
+        Call::Delete {
+            collection: "article".into(),
+            id: foil_draft,
+        },
+        404,
+        "not_found",
+    )
+    .await;
+    a.expect_failure(
+        "delete a review item",
+        Call::Delete {
+            collection: "article".into(),
+            id: ok2,
+        },
+        404,
+        "not_found",
+    )
+    .await;
+    a.expect_failure(
+        "bulk delete empty filter",
+        Call::BulkDelete {
+            collection: "article".into(),
+            target: Some(Target::Filter(filter(json!({})))),
+        },
+        400,
+        "invalid_operation",
+    )
+    .await;
+    assert_eq!(
+        a.step(
+            "bulk delete by keys",
+            Call::BulkDelete {
+                collection: "article".into(),
+                target: Some(Target::Ids(vec![mine, ok2, foil_draft, foil_review])),
+            }
+        )
+        .await,
+        Outcome::Deleted
+    );
+    let out = a.step("list after delete", article_list(None)).await;
+    assert_eq!(
+        rows(&out).len(),
+        2,
+        "only mine was deletable: ok1 was not named, ok2 is in review"
+    );
+    a.step(
+        "bulk delete by filter",
+        Call::BulkDelete {
+            collection: "article".into(),
+            target: Some(Target::Filter(filter(json!({"views": {"_gte": 0}})))),
+        },
+    )
+    .await;
+    let out = a.step("list at the end", article_list(None)).await;
+    assert_eq!(
+        rows(&out).len(),
+        1,
+        "ok2 (review) survives: outside the delete scope"
+    );
+    let _ = ok1;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn author_permissions_give_the_same_outcomes_over_rest_and_soap() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let role = env.role("author").await;
+    env.permissions(
+        &role,
+        json!([
+            {"collection": "article", "action": "read", "filter": {"owner": "$CURRENT_USER"}},
+            {"collection": "article", "action": "create", "fields": ["title", "body", "status"],
+             "presets": {"owner": "$CURRENT_USER"}, "filter": {"owner": "$CURRENT_USER"},
+             "validation": {"status": {"_in": ["draft", "review"]}}},
+            {"collection": "article", "action": "update", "fields": ["title", "body", "status"],
+             "filter": {"owner": "$CURRENT_USER"},
+             "validation": {"status": {"_in": ["draft", "review"]}}},
+            {"collection": "article", "action": "delete",
+             "filter": {"owner": "$CURRENT_USER", "status": "draft"}},
+        ]),
+    )
+    .await;
+    let (foil, _) = env.user("foil", Some(&role)).await;
+    let foil_draft = uuid(
+        &env.article(json!({"title": "foil draft", "status": "draft", "owner": foil}))
+            .await,
+    );
+    let foil_review = uuid(
+        &env.article(json!({"title": "foil review", "status": "review", "owner": foil}))
+            .await,
+    );
+
+    let mut transcripts = Vec::new();
+    for proto in [
+        Proto::Rest,
+        Proto::Soap(SoapVersion::V11),
+        Proto::Soap(SoapVersion::V12),
+    ] {
+        let (me, client) = env.user("author", Some(&role)).await;
+        let mut actor = Actor::new(&env, client, proto, &me, &foil);
+        author_scenario(&mut actor, foil_draft, foil_review).await;
+        transcripts.push((proto, actor.log));
+    }
+    let (_, rest) = &transcripts[0];
+    assert!(rest.len() > 30, "the scenario ran: {} steps", rest.len());
+    for (proto, log) in &transcripts[1..] {
+        for ((l1, o1), (l2, o2)) in rest.iter().zip(log) {
+            assert_eq!(l1, l2);
+            assert_eq!(o1, o2, "step '{l1}': REST and {proto:?} differ");
+        }
+        assert_eq!(rest.len(), log.len());
+    }
+    // the foil's rows were never touched
+    assert_eq!(
+        env.article_count().await,
+        2 + 3,
+        "foil's two plus one surviving review item per actor"
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn field_restrictions_scope_checks_and_public_access_agree_with_rest() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let published = env
+        .article(json!({"title": "pub", "status": "published", "secret": "s1", "views": 3}))
+        .await;
+    let draft = env
+        .article(json!({"title": "draft", "status": "draft", "secret": "s2"}))
+        .await;
+    let (published, draft) = (uuid(&published), uuid(&draft));
+
+    // reader: some fields of some rows
+    let viewer = env.role("viewer").await;
+    env.permissions(
+        &viewer,
+        json!([{"collection": "article", "action": "read",
+        "fields": ["title", "views"], "filter": {"status": "published"}}]),
+    )
+    .await;
+    let (_, v) = env.user("viewer", Some(&viewer)).await;
+    let out = agree(&env, &v, &article_list(None)).await;
+    assert_eq!(bare(rows(&out)), [json!({"title": "pub", "views": 3})]);
+    assert!(
+        matches!(
+            out,
+            Outcome::Rows {
+                total_count: Some(1),
+                ..
+            }
+        ),
+        "the count follows the permission"
+    );
+    assert_eq!(
+        agree(
+            &env,
+            &v,
+            &Call::Get {
+                collection: "article".into(),
+                id: draft,
+                fields: None
+            }
+        )
+        .await,
+        failed(404, "not_found")
+    );
+    agree(
+        &env,
+        &v,
+        &Call::Get {
+            collection: "article".into(),
+            id: published,
+            fields: None,
+        },
+    )
+    .await;
+    for call in [
+        list(
+            "article",
+            ListArgs {
+                fields: Some(vec!["secret".into()]),
+                ..Default::default()
+            },
+        ),
+        article_list(Some(json!({"secret": "s1"}))),
+        list(
+            "article",
+            ListArgs {
+                sort: vec![SortSpec::asc("secret")],
+                ..Default::default()
+            },
+        ),
+        Call::Get {
+            collection: "article".into(),
+            id: published,
+            fields: Some(vec!["title".into(), "status".into()]),
+        },
+    ] {
+        assert_eq!(
+            agree(&env, &v, &call).await,
+            failed(403, "field_not_allowed"),
+            "{call:?}"
+        );
+    }
+    // a viewer may not write at all
+    for call in [
+        article_create(json!([{"title": "x"}])),
+        Call::Update {
+            collection: "article".into(),
+            id: published,
+            patch: rec(json!({"title": "x"})),
+        },
+        Call::Delete {
+            collection: "article".into(),
+            id: published,
+        },
+        Call::BulkDelete {
+            collection: "article".into(),
+            target: None,
+        },
+        Call::BulkUpdate {
+            collection: "article".into(),
+            target: None,
+            patch: rec(json!({"title": "x"})),
+        },
+    ] {
+        assert_eq!(
+            agree(&env, &v, &call).await,
+            failed(403, "forbidden"),
+            "{call:?}"
+        );
+    }
+
+    // anonymous and users without permissions; the Public role applies to both
+    let anon = env.anon.clone();
+    for call in [
+        article_list(None),
+        Call::Get {
+            collection: "article".into(),
+            id: published,
+            fields: None,
+        },
+        article_create(json!([{"title": "x"}])),
+        Call::Delete {
+            collection: "article".into(),
+            id: published,
+        },
+        Call::BulkDelete {
+            collection: "article".into(),
+            target: None,
+        },
+        list("nothing", ListArgs::default()),
+    ] {
+        assert_eq!(
+            agree(&env, &anon, &call).await,
+            failed(401, "unauthenticated"),
+            "{call:?}"
+        );
+    }
+    let empty = env.role("empty").await;
+    let (_, with_role) = env.user("empty", Some(&empty)).await;
+    let (_, roleless) = env.user("roleless", None).await;
+    assert_eq!(
+        agree(&env, &with_role, &article_list(None)).await,
+        failed(403, "forbidden")
+    );
+    assert_eq!(
+        agree(&env, &roleless, &article_list(None)).await,
+        failed(403, "forbidden")
+    );
+    // an unknown collection is indistinguishable from a forbidden one for callers without permission
+    assert_eq!(
+        agree(&env, &with_role, &list("nothing", ListArgs::default())).await,
+        failed(403, "forbidden")
+    );
+    assert_eq!(
+        agree(
+            &env,
+            &env.admin.clone(),
+            &list("nothing", ListArgs::default())
+        )
+        .await,
+        failed(404, "unknown_collection")
+    );
+    env.permissions("public", json!([{"collection": "article", "action": "read", "fields": ["title"], "filter": {"status": "published"}}])).await;
+    for who in [&anon, &roleless] {
+        let out = agree(&env, who, &article_list(None)).await;
+        assert_eq!(bare(rows(&out)), [json!({"title": "pub"})]);
+    }
+    assert_eq!(
+        agree(&env, &anon, &article_create(json!([{"title": "x"}]))).await,
+        failed(401, "unauthenticated")
+    );
+    env.permissions(
+        "public",
+        json!([{"collection": "article", "action": "read", "filter": {"owner": "$CURRENT_ROLE"}}]),
+    )
+    .await;
+    assert_eq!(
+        agree(&env, &roleless, &article_list(None)).await,
+        failed(403, "unresolved_variable")
+    );
+    assert_eq!(
+        agree(&env, &anon, &article_list(None)).await,
+        failed(401, "unauthenticated")
+    );
+
+    // post-write scope check: a row the caller could not read back may not be produced
+    let scoped = env.role("scoped").await;
+    env.permissions(&scoped, json!([
+        {"collection": "article", "action": "read", "fields": ["title", "owner"], "filter": {"owner": "$CURRENT_USER"}},
+        {"collection": "article", "action": "create", "fields": ["title", "owner"], "filter": {"owner": "$CURRENT_USER"}},
+        {"collection": "article", "action": "update", "fields": ["title", "owner"], "filter": {"owner": "$CURRENT_USER"}},
+    ])).await;
+    let (me, s) = env.user("scoped", Some(&scoped)).await;
+    let before = env.article_count().await;
+    let elsewhere = Uuid::new_v4().to_string();
+    assert_eq!(
+        agree(
+            &env,
+            &s,
+            &article_create(json!([{"title": "away", "owner": elsewhere}]))
+        )
+        .await,
+        failed(403, "forbidden")
+    );
+    assert_eq!(env.article_count().await, before, "rolled back");
+    // writing within the scope, over both protocols
+    for v in BOTH {
+        let Reply::Rows { rows: made, .. } = soap(
+            &env,
+            &s,
+            &article_create(json!([{"title": format!("home {v:?}"), "owner": me}])),
+            v,
+        )
+        .await
+        .unwrap() else {
+            panic!()
+        };
+        let id = uuid(made[0]["id"].as_str().unwrap());
+        // moving it out of scope is refused and rolled back
+        let moved = Call::Update {
+            collection: "article".into(),
+            id,
+            patch: rec(json!({"owner": elsewhere})),
+        };
+        assert_eq!(agree(&env, &s, &moved).await, failed(403, "forbidden"));
+        let moved_bulk = Call::BulkUpdate {
+            collection: "article".into(),
+            target: Some(Target::Ids(vec![id])),
+            patch: rec(json!({"owner": elsewhere})),
+        };
+        assert_eq!(agree(&env, &s, &moved_bulk).await, failed(403, "forbidden"));
+        let still = agree(
+            &env,
+            &s,
+            &Call::Get {
+                collection: "article".into(),
+                id,
+                fields: None,
+            },
+        )
+        .await;
+        assert_eq!(rows(&still)[0]["owner"], json!(me));
+        // no read permission on the other columns: they stay out of the response
+        assert!(!rows(&still)[0].contains_key("status"));
+    }
+    // a role that may create but not read gets only the system columns back
+    let blind = env.role("blind").await;
+    env.permissions(
+        &blind,
+        json!([{"collection": "article", "action": "create"}]),
+    )
+    .await;
+    let (_, b) = env.user("blind", Some(&blind)).await;
+    for v in BOTH {
+        let Reply::Rows { rows: made, .. } =
+            soap(&env, &b, &article_create(json!([{"title": "blind"}])), v)
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        let mut keys: Vec<&String> = made[0].keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["created_at", "id", "updated_at"]);
+    }
+    let (s, body) = b.post("/items/article", json!({"title": "blind"})).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(body["data"].as_object().unwrap().len(), 3);
+    env.cleanup().await;
+}
+
+// ------------------------------------------------------------------ faults
+
+#[tokio::test(flavor = "multi_thread")]
+async fn faults_carry_the_rest_codes_in_both_dialects() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let admin = env.admin.clone();
+
+    for v in BOTH {
+        let wrap = |op: &str| envelope(v, "", op);
+        // an invalid value names the field
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(r#"<create_article xmlns="{TNS}"><item><title>t</title><views>many</views></item></create_article>"#)),
+        )
+        .await;
+        let f = r.fault();
+        assert_eq!(
+            (f.status, f.code.as_str(), f.field()),
+            (400, "invalid_value", Some("views")),
+            "{}",
+            r.text
+        );
+        assert_eq!(r.status, StatusCode::from_u16(f.http_status(v)).unwrap());
+        assert_eq!(r.content_type, v.content_type());
+        match v {
+            SoapVersion::V11 => {
+                assert!(
+                    r.text.contains("<faultcode>soap:Client</faultcode>"),
+                    "{}",
+                    r.text
+                );
+                assert!(r.text.contains("<faultstring>"));
+            }
+            SoapVersion::V12 => {
+                assert!(
+                    r.text.contains("<env:Value>env:Sender</env:Value>"),
+                    "{}",
+                    r.text
+                );
+                assert!(
+                    r.text.contains("<env:Value>o:invalid_value</env:Value>"),
+                    "the REST code is the subcode"
+                );
+            }
+        }
+        // missing required field, from the query layer
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(
+                r#"<create_article xmlns="{TNS}"><item><body>x</body></item></create_article>"#
+            )),
+        )
+        .await;
+        assert_eq!(
+            (r.fault().status, r.fault().code),
+            (422, "missing_field".into())
+        );
+        // unknown field in an item
+        let r = post_raw(&admin, content_type(v), wrap(&format!(r#"<create_article xmlns="{TNS}"><item><title>t</title><nope>1</nope></item></create_article>"#))).await;
+        assert_eq!(
+            (r.fault().status, r.fault().code),
+            (422, "unknown_field".into())
+        );
+        // unknown collection, unknown operation
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(r#"<list_ghost xmlns="{TNS}"/>"#)),
+        )
+        .await;
+        assert_eq!(
+            (r.fault().status, r.fault().code),
+            (404, "unknown_collection".into())
+        );
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(r#"<explode_article xmlns="{TNS}"/>"#)),
+        )
+        .await;
+        assert_eq!(r.fault().code, "unknown_operation");
+        // a response element is not an operation
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(r#"<list_articleResponse xmlns="{TNS}"/>"#)),
+        )
+        .await;
+        assert_eq!(r.fault().status / 100, 4, "{}", r.text);
+        // not found
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(
+                r#"<get_article xmlns="{TNS}"><id>{}</id></get_article>"#,
+                Uuid::new_v4()
+            )),
+        )
+        .await;
+        assert_eq!(
+            (r.fault().status, r.fault().code),
+            (404, "not_found".into())
+        );
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(
+                r#"<get_article xmlns="{TNS}"><id>nope</id></get_article>"#
+            )),
+        )
+        .await;
+        assert_eq!(
+            (
+                r.fault().status,
+                r.fault().code,
+                r.fault().field().map(str::to_string)
+            ),
+            (400, "invalid_value".into(), Some("id".into()))
+        );
+        // structure problems
+        for (what, body) in [
+            ("missing id", format!(r#"<get_article xmlns="{TNS}"/>"#)),
+            (
+                "unexpected element",
+                format!(
+                    r#"<get_article xmlns="{TNS}"><id>{}</id><bogus/></get_article>"#,
+                    Uuid::new_v4()
+                ),
+            ),
+            (
+                "duplicate element",
+                format!(
+                    r#"<get_article xmlns="{TNS}"><id>{0}</id><id>{0}</id></get_article>"#,
+                    Uuid::new_v4()
+                ),
+            ),
+            (
+                "wrong namespace",
+                r#"<get_article xmlns="urn:other"/>"#.to_string(),
+            ),
+            (
+                "unqualified child",
+                format!(
+                    r#"<get_article xmlns="{TNS}"><id xmlns="">{}</id></get_article>"#,
+                    Uuid::new_v4()
+                ),
+            ),
+            (
+                "bad limit",
+                format!(r#"<list_article xmlns="{TNS}"><limit>-1</limit></list_article>"#),
+            ),
+            (
+                "bad boolean",
+                format!(
+                    r#"<list_article xmlns="{TNS}"><totalCount>maybe</totalCount></list_article>"#
+                ),
+            ),
+            (
+                "duplicate field",
+                format!(
+                    r#"<create_article xmlns="{TNS}"><item><title>a</title><title>b</title></item></create_article>"#
+                ),
+            ),
+        ] {
+            let r = post_raw(&admin, content_type(v), wrap(&body)).await;
+            let f = r.fault();
+            assert_eq!(
+                (f.status, f.code.as_str()),
+                (400, "invalid_request"),
+                "{what}: {}",
+                r.text
+            );
+            assert_eq!(f.class(), ochna_soap::fault::FaultClass::Sender);
+        }
+        // bulk needs exactly one of keys / filter
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(r#"<bulkDelete_article xmlns="{TNS}"/>"#)),
+        )
+        .await;
+        assert_eq!(
+            (r.fault().status, r.fault().code),
+            (400, "invalid_operation".into())
+        );
+        // a conflict, with the same redaction as REST
+        let item = format!("<item><title>a</title><slug>same{v:?}</slug></item>");
+        let ok = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(
+                r#"<create_article xmlns="{TNS}">{item}</create_article>"#
+            )),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+        let r = post_raw(
+            &admin,
+            content_type(v),
+            wrap(&format!(
+                r#"<create_article xmlns="{TNS}">{item}</create_article>"#
+            )),
+        )
+        .await;
+        assert_eq!((r.fault().status, r.fault().code), (409, "conflict".into()));
+        assert!(
+            !r.text.contains(&format!("same{v:?}")),
+            "the clashing value is not leaked: {}",
+            r.text
+        );
+    }
+
+    // a fault is a SOAP 1.1 / 1.2 document a parser accepts
+    let r = post_raw(
+        &admin,
+        "text/xml",
+        envelope(
+            SoapVersion::V11,
+            "",
+            &format!(r#"<list_ghost xmlns="{TNS}"/>"#),
+        ),
+    )
+    .await;
+    let doc = xml::parse(r.text.as_bytes(), &big_limits()).unwrap();
+    assert!(doc.is(NS_ENV11, "Envelope") && doc.children[0].children[0].is(NS_ENV11, "Fault"));
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn soap_level_faults_and_content_types() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let admin = env.admin.clone();
+    let op = format!(r#"<list_article xmlns="{TNS}"/>"#);
+
+    // not an envelope / wrong SOAP version / not XML
+    let r = post_raw(&admin, "text/xml", "<hello/>").await;
+    assert_eq!(
+        (r.status, r.fault().code),
+        (StatusCode::INTERNAL_SERVER_ERROR, "invalid_request".into())
+    );
+    let r = post_raw(
+        &admin,
+        "text/xml",
+        r#"<e:Envelope xmlns:e="urn:nope"><e:Body/></e:Envelope>"#,
+    )
+    .await;
+    assert_eq!(r.fault().code, "version_mismatch");
+    assert!(r.text.contains("soap:VersionMismatch"));
+    let r = post_raw(
+        &admin,
+        "application/soap+xml",
+        r#"<e:Envelope xmlns:e="urn:nope"><e:Body/></e:Envelope>"#,
+    )
+    .await;
+    assert!(r.text.contains("env:VersionMismatch"), "{}", r.text);
+    let r = post_raw(&admin, "text/xml", "not xml at all").await;
+    assert_eq!(r.fault().code, "invalid_request");
+    let r = post_raw(&admin, "text/xml", envelope(SoapVersion::V11, "", "")).await;
+    assert_eq!(r.fault().code, "invalid_request");
+    let r = post_raw(
+        &admin,
+        "text/xml",
+        envelope(SoapVersion::V11, "", &format!("{op}{op}")),
+    )
+    .await;
+    assert_eq!(r.fault().code, "invalid_request");
+
+    // content types: both dialects, charset, anything else is refused
+    for ct in [
+        "text/xml",
+        "text/xml; charset=utf-8",
+        "text/xml;charset=\"UTF-8\"",
+        "application/xml",
+        "TEXT/XML",
+    ] {
+        let r = post_raw(&admin, ct, envelope(SoapVersion::V11, "", &op)).await;
+        assert_eq!(r.status, StatusCode::OK, "{ct}: {}", r.text);
+        assert_eq!(
+            r.content_type,
+            SoapVersion::V11.content_type(),
+            "the answer follows the envelope"
+        );
+    }
+    let r = post_raw(
+        &admin,
+        "application/soap+xml; charset=utf-8; action=\"urn:x\"",
+        envelope(SoapVersion::V12, "", &op),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.content_type, SoapVersion::V12.content_type());
+    // a 1.2 envelope sent as text/xml is still understood and answered as 1.2
+    let r = post_raw(&admin, "text/xml", envelope(SoapVersion::V12, "", &op)).await;
+    assert_eq!(
+        (r.status, r.content_type.as_str()),
+        (StatusCode::OK, SoapVersion::V12.content_type())
+    );
+    for ct in ["application/json", "text/plain", ""] {
+        let r = post_raw(&admin, ct, envelope(SoapVersion::V11, "", &op)).await;
+        assert_eq!(r.fault().code, "invalid_request", "{ct:?}");
+    }
+    let r = post_raw(
+        &admin,
+        "text/xml; charset=iso-8859-1",
+        envelope(SoapVersion::V11, "", &op),
+    )
+    .await;
+    assert_eq!(r.fault().code, "invalid_request");
+    // the SOAPAction header is not needed and not trusted
+    let r = admin
+        .request(
+            Method::POST,
+            "/soap",
+            &[
+                ("content-type", "text/xml"),
+                ("soapaction", "\"urn:other#delete_article\""),
+            ],
+            Body::from(envelope(SoapVersion::V11, "", &op)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // headers: mustUnderstand and WS-Security are refused loudly
+    let ns11 = NS_ENV11;
+    let must = format!(r#"<e:Header><x:h xmlns:x="urn:x" e:mustUnderstand="1"/></e:Header>"#);
+    let r = post_raw(&admin, "text/xml", envelope(SoapVersion::V11, &must, &op)).await;
+    assert_eq!(r.fault().code, "must_understand");
+    assert!(r.text.contains("soap:MustUnderstand"));
+    let _ = ns11;
+    let must12 = r#"<e:Header><x:h xmlns:x="urn:x" e:mustUnderstand="true"/></e:Header>"#;
+    let r = post_raw(
+        &admin,
+        "application/soap+xml",
+        envelope(SoapVersion::V12, must12, &op),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text.contains("env:MustUnderstand"), "{}", r.text);
+    let wsse = format!(
+        r#"<e:Header><wsse:Security xmlns:wsse="{}" e:mustUnderstand="1"><wsse:UsernameToken><wsse:Username>a</wsse:Username><wsse:Password>b</wsse:Password></wsse:UsernameToken></wsse:Security></e:Header>"#,
+        ochna_soap::names::NS_WSSE
+    );
+    let r = post_raw(
+        &env.anon,
+        "text/xml",
+        envelope(SoapVersion::V11, &wsse, &op),
+    )
+    .await;
+    let f = r.fault();
+    assert_eq!(f.code, "must_understand");
+    assert!(f.message.contains("Authorization: Bearer"), "{}", f.message);
+    // a harmless header is ignored
+    let ok = r#"<e:Header><x:trace xmlns:x="urn:x">1</x:trace></e:Header>"#;
+    let r = post_raw(&admin, "text/xml", envelope(SoapVersion::V11, ok, &op)).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // other methods on /soap
+    let (s, b) = admin.put("/soap", json!({})).await;
+    assert_eq!(
+        (s, b["error"]["code"].as_str()),
+        (StatusCode::METHOD_NOT_ALLOWED, Some("method_not_allowed"))
+    );
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn authentication_uses_the_authorization_header() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let op = format!(r#"<list_article xmlns="{TNS}"/>"#);
+    let (admin_id, _) = {
+        let (s, b) = env.admin.get("/users/me").await;
+        assert_eq!(s, StatusCode::OK);
+        (b["data"]["id"].as_str().unwrap().to_string(), ())
+    };
+
+    // a bad token is a 401 fault, never an anonymous call
+    for v in BOTH {
+        let bad = Client::bearer(&env.node, "not-a-token");
+        let r = post_raw(&bad, content_type(v), envelope(v, "", &op)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+        assert_eq!(r.fault().code, "token_invalid");
+        assert!(r.www_authenticate.as_deref().unwrap().starts_with("Bearer"));
+    }
+    // a valid API token works like a JWT
+    let (s, b) = env
+        .admin
+        .post("/tokens", json!({"name": "soap", "user_id": admin_id}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let pat = Client::bearer(&env.node, b["data"]["token"].as_str().unwrap());
+    let r = post_raw(&pat, "text/xml", envelope(SoapVersion::V11, "", &op)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    // no header: anonymous, and without a Public permission that is a 401 fault
+    let r = post_raw(&env.anon, "text/xml", envelope(SoapVersion::V11, "", &op)).await;
+    assert_eq!(
+        (r.status, r.fault().code),
+        (StatusCode::UNAUTHORIZED, "unauthenticated".into())
+    );
+    // ... unless the Public role may read
+    env.permissions(
+        "public",
+        json!([{"collection": "article", "action": "read", "fields": ["title"]}]),
+    )
+    .await;
+    let r = post_raw(&env.anon, "text/xml", envelope(SoapVersion::V11, "", &op)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    env.cleanup().await;
+}

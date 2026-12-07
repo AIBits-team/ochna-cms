@@ -31,7 +31,20 @@ jobs:
     name: plan (placeholder)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out (SHA-256 repository)
+        # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
+        # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch --no-tags --depth=1 origin "$REF"
+          git checkout --detach FETCH_HEAD
       - name: TODO replace with cargo-dist generated jobs
         run: |
           echo "TODO: release pipeline not implemented; see the notes at the top of this file."

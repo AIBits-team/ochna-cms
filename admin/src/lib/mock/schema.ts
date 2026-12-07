@@ -46,14 +46,24 @@ export function validateField(f: Field): string | null {
   return null;
 }
 
+/** An annotation as the server stores it: trimmed, empty means absent. */
+export function annotation(raw: unknown): string | undefined {
+  return typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : undefined;
+}
+
 export function normaliseField(raw: Record<string, unknown>): Field {
-  return {
+  const f: Field = {
     name: String(raw.name ?? ''),
     type: raw.type as FieldType,
     nullable: raw.nullable === undefined ? true : raw.nullable === true,
     unique: raw.unique === true,
     default: raw.default ?? null
   };
+  const description = annotation(raw.description);
+  const hint = annotation(raw.agent_hint);
+  if (description) f.description = description;
+  if (hint) f.agent_hint = hint;
+  return f;
 }
 
 const op = (kind: string, cls: PlanClass, description: string, ...sql: string[]): MockOperation => ({

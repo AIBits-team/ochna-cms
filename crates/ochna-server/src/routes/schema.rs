@@ -10,8 +10,8 @@ use axum::{
 };
 use ochna_core::{Error, Value};
 use ochna_schema::{
-    ApplyOptions, Change, ChangeReport, CollectionDef, FieldDef, FieldPatch, FieldType,
-    SchemaService, SchemaSnapshot,
+    ApplyOptions, Change, ChangeReport, CollectionDef, CollectionPatch, FieldDef, FieldPatch,
+    FieldType, SchemaService, SchemaSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,7 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/schema/collections", post(create_collection))
         .route(
             "/schema/collections/{name}",
-            axum::routing::delete(drop_collection),
+            patch(update_collection).delete(drop_collection),
         )
         .route("/schema/collections/{name}/fields", post(add_field))
         .route(
@@ -108,6 +108,10 @@ async fn get_schema(_who: AppAccess, State(st): State<AppState>) -> Response {
 struct CreateCollectionBody {
     name: String,
     #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    agent_hint: Option<String>,
+    #[serde(default)]
     fields: Vec<FieldDef>,
     #[serde(default)]
     confirm: bool,
@@ -123,7 +127,9 @@ async fn create_collection(
         dry_run: q.dry_run,
         confirm: q.confirm || body.confirm,
     };
-    let def = CollectionDef::new(body.name, body.fields);
+    let mut def = CollectionDef::new(body.name, body.fields);
+    def.description = body.description;
+    def.agent_hint = body.agent_hint;
     let report = st.schema.apply(Change::CreateCollection(def), opts).await?;
     Ok(respond(&st.schema, report, StatusCode::CREATED))
 }
@@ -141,6 +147,55 @@ async fn drop_collection(
     let report = st
         .schema
         .apply(Change::DropCollection { collection: name }, opts)
+        .await?;
+    Ok(respond(&st.schema, report, StatusCode::OK))
+}
+
+/// Distinguishes an absent key from an explicit `null` (clear the text).
+fn double_option_text<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(d)?))
+}
+
+/// `PATCH /schema/collections/{name}`: collection metadata (annotations).
+/// Metadata never needs DDL, so this is always an `instant` change.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchCollectionBody {
+    #[serde(default, deserialize_with = "double_option_text")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option_text")]
+    agent_hint: Option<Option<String>>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn update_collection(
+    _who: Admin,
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    ApiQuery(q): ApiQuery<FlagsQuery>,
+    ApiJson(body): ApiJson<PatchCollectionBody>,
+) -> Result<Response, ApiError> {
+    let opts = ApplyOptions {
+        dry_run: q.dry_run,
+        confirm: q.confirm || body.confirm,
+    };
+    let patch = CollectionPatch {
+        description: body.description,
+        agent_hint: body.agent_hint,
+    };
+    let report = st
+        .schema
+        .apply(
+            Change::UpdateCollection {
+                collection: name,
+                patch,
+            },
+            opts,
+        )
         .await?;
     Ok(respond(&st.schema, report, StatusCode::OK))
 }
@@ -196,6 +251,10 @@ struct PatchFieldBody {
     unique: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
     default: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option_text")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option_text")]
+    agent_hint: Option<Option<String>>,
     #[serde(default)]
     confirm: bool,
 }
@@ -217,6 +276,8 @@ async fn update_field(
         nullable: body.nullable,
         unique: body.unique,
         default: body.default,
+        description: body.description,
+        agent_hint: body.agent_hint,
     };
     let report = st
         .schema

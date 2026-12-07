@@ -22,7 +22,10 @@ use crate::{error::ApiError, state::AppState};
 
 /// Authenticate a request: no header = anonymous, otherwise the bearer token
 /// must be valid (a bad token is never downgraded to anonymous).
-async fn authenticate(parts: &Parts, state: &AppState) -> Result<Accountability, ApiError> {
+pub(crate) async fn authenticate(
+    parts: &Parts,
+    state: &AppState,
+) -> Result<Accountability, ApiError> {
     let ip = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()

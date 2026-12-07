@@ -54,6 +54,7 @@ pub fn router(state: AppState, cors: &CorsPolicy, body_limit: usize) -> Router {
         .merge(auth::routes())
         .merge(items::routes())
         .merge(admin::routes())
+        .merge(crate::graphql::routes())
         .merge(soap::routes())
         .fallback(no_such_route)
         .method_not_allowed_fallback(method_not_allowed)

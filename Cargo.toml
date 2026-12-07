@@ -7,6 +7,7 @@ members = [
     "crates/ochna-server",
     "crates/ochna-query",
     "crates/ochna-auth",
+    "crates/ochna-graphql",
     "crates/ochna-soap",
     "crates/ochna-flex",
 ]
@@ -24,10 +25,13 @@ ochna-db = { path = "crates/ochna-db" }
 ochna-schema = { path = "crates/ochna-schema" }
 ochna-query = { path = "crates/ochna-query" }
 ochna-auth = { path = "crates/ochna-auth" }
+ochna-graphql = { path = "crates/ochna-graphql" }
 ochna-soap = { path = "crates/ochna-soap" }
 
 # external
 arc-swap = "1"
+async-graphql = { version = "7", default-features = false, features = ["dynamic-schema", "dataloader"] }
+async-trait = "0.1"
 argon2 = "0.6"
 axum = "0.8"
 base64 = "0.22"

@@ -442,7 +442,7 @@ fn write_collection_types(w: &mut Writer, c: &CollectionDef) {
         "filter",
         &format!("tns:{n}Filter"),
         Some("0"),
-        None,
+        Some("unbounded"),
         false,
     );
     w.close();

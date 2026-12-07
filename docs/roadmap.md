@@ -66,6 +66,15 @@ database, with a versioned attribute registry, typed value tables, a JSONB proje
 PostgreSQL and a benchmark; collections have a `mode` (`typed` | `flex`) and flex collections are served through REST, GraphQL, SOAP and
 OpenAPI with the same permission semantics. Still to do: hybrid collections, promotion of a flex field to a typed column, entity change events and the gRPC `ochna.flex.v1` service.
 
+## Phase 2.5 - Agent foundations
+
+Agents never write directly: every agent write becomes a reviewable change set. The foundations:
+
+- Revisions and activity log: `crates/ochna-audit`, append-only activity log and per-item revisions recorded in the write's transaction for every protocol and every schema change, `/activity` and revision routes ([ADR-009](adr/009-revisions-and-activity-log.md)) - in review.
+- Agent accounts in `ochna-auth`.
+- MCP server (`ochna-mcp`): read tools and schema annotations.
+- Change sets (`ochna-changeset`): planned ops with risk class, preview, stored inverse, one-click undo.
+
 ## Phase 3 - Content, publishing, AI panel (months 5-8)
 
 Content workflows and publishing, an AI/agent panel in the admin, and resilience work.

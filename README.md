@@ -29,7 +29,7 @@ production, and no releases exist yet.
 - **Local tooling.** docker compose for PostgreSQL, a no-Docker PostgreSQL script, `just`
   recipes, a server container image, and CI with PostgreSQL 16.
 
-Not built yet: GraphQL/SOAP, Flex (schemaless) storage, relations, file storage, publishing
+Not built yet: GraphQL/SOAP, Flex (schemaless) storage in the server (the engine exists as `crates/ochna-flex`, not wired in), relations, file storage, publishing
 workflows, plugins, serving the admin from the server binary, and release packaging. See the
 [roadmap](docs/roadmap.md) for the plan and the current state.
 

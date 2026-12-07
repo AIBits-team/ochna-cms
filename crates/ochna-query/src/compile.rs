@@ -636,8 +636,16 @@ impl<'a> Cx<'a> {
 
 /// Operator / field type compatibility.
 fn check_operator(col: &Col, op: &Op) -> Result<()> {
+    check_operator_for(col.name, col.ty, op)
+}
+
+/// Whether `op` may be applied to a field named `name` of type `ty`.
+///
+/// This is the type rule of the filter language, exposed so that other
+/// storage backends (the Flex EAV store) apply exactly the same rule as the
+/// typed-table compiler.
+pub fn check_operator_for(name: &str, ty: FieldType, op: &Op) -> Result<()> {
     use FieldType::*;
-    let ty = col.ty;
     let ordered = matches!(ty, String | Text | Integer | Bigint | Decimal | Timestamp);
     let texty = matches!(ty, String | Text);
     let ok = match op {
@@ -652,10 +660,8 @@ fn check_operator(col: &Col, op: &Op) -> Result<()> {
         Ok(())
     } else {
         Err(QueryError::InvalidOperator(format!(
-            "operator {} is not supported for field '{}' of type {}",
+            "operator {} is not supported for field '{name}' of type {ty}",
             op.name(),
-            col.name,
-            ty
         )))
     }
 }

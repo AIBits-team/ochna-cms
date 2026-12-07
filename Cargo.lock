@@ -1484,6 +1484,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ochna-flex"
+version = "0.0.1"
+dependencies = [
+ "ochna-core",
+ "ochna-db",
+ "ochna-query",
+ "ochna-schema",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ochna-graphql"
 version = "0.0.1"
 dependencies = [

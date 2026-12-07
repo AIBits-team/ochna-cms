@@ -93,11 +93,12 @@ pub async fn run(pool: &PgPool, c: &Compiled) -> Result<Output> {
     }
 }
 
-type PgQuery<'q> = sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>;
+/// A query with the binds of a compiled statement attached.
+pub type PgQuery<'q> = sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>;
 
 /// `sql` only ever comes from `compile`: quoted identifiers from the schema
 /// snapshot and `$n` placeholders, never user values.
-fn bind_all<'q>(sql: &str, binds: &'q [Bind]) -> PgQuery<'q> {
+pub fn bind_all<'q>(sql: &str, binds: &'q [Bind]) -> PgQuery<'q> {
     let mut q = sqlx::query(AssertSqlSafe(sql.to_string()));
     for b in binds {
         q = match b {

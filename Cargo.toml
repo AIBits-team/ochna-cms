@@ -8,6 +8,7 @@ members = [
     "crates/ochna-query",
     "crates/ochna-auth",
     "crates/ochna-graphql",
+    "crates/ochna-flex",
 ]
 
 [workspace.package]

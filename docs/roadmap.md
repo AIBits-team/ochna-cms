@@ -1,6 +1,6 @@
 # Roadmap
 
-> Status: planning. Timelines are targets, not commitments, counted in months from
+> Status: Phase 0 done, Phase 1 in progress (see below). Timelines are targets, not commitments, counted in months from
 > project start. Each phase ends with an **exit gate**: a concrete, demonstrable
 > criterion that must hold before the phase is considered complete.
 
@@ -12,16 +12,17 @@
 | 3 | Content, publishing, AI panel | 5-8 | Chaos test passes; a three-platform post is published; a non-developer adds a field via the agent panel |
 | 4 | Ecosystem and 1.0 | 8-12 | A third-party WASM plugin runs; load test passes; security audit completed |
 
-## Phase 0 - Foundations (months 0-1)
+## Phase 0 - Foundations (months 0-1) - done
 
 Repository, tooling and CI; the schema registry, `SchemaSnapshot` and invalidation
 mechanism (ADR-002); transactional DDL for typed tables (ADR-001); local development
 infrastructure.
 
 **Exit gate:** a collection created on one node is live on a second node in under one
-second.
+second. **Met**: `crates/ochna-server/tests/multi_node.rs` asserts it (plus the polling
+fallback and serialised concurrent changes).
 
-## Phase 1 - Core MVP (months 1-3)
+## Phase 1 - Core MVP (months 1-3) - in progress
 
 Typed-table collections with CRUD, the Operation IR and enforcement point (ADR-003) with
 the first adapter(s), authentication and permissions, the admin SPA basics (ADR-005),
@@ -30,9 +31,31 @@ and the all-in-one binary (ADR-004).
 **Exit gate:** a new user can go from install to a working API in 15 minutes, and the
 permission matrix tests pass.
 
+Where it stands:
+
+| Item | State |
+| ---- | ----- |
+| Typed collections: create, add/rename/retype/drop fields with dry run and confirmation, items CRUD, bulk update and delete, filter language, sort, paging, `total_count` | Done (REST) |
+| Operation IR, filter compiler and the single enforcement point (ADR-003) | Done |
+| REST adapter, error envelope, live `/openapi.json` | Done |
+| Authentication: login, rotating refresh tokens, API tokens, login throttling, first-administrator bootstrap | Done |
+| Roles and permissions (fields, row filter, validation, presets, Public role) | Done; the permission tests in `crates/ochna-server/tests/permissions.rs` and `ochna-auth` pass |
+| Admin SPA v1: sign in, content browser and editor, collection builder, roles and permission matrix, users, API tokens; in-memory mock mode | Done as a separate static site; there is a headless-browser smoke test against the mock |
+| JavaScript SDK (`@ochna/client`) with type generation | Done (not published; builds from `sdks/js`) |
+| Local development: docker compose, no-Docker PostgreSQL script, `just` recipes, container image, CI (rustfmt, clippy, nextest on PostgreSQL 16, cargo-deny incl. licences, admin checks and build, image build) | Done; the image has not been built by a person yet |
+| Quickstart and configuration docs ([quickstart.md](quickstart.md), [configuration.md](configuration.md)) | Done |
+| All-in-one binary that also serves the admin (ADR-005 embedding) | **Not done**: the admin is hosted separately |
+| Service roles (ADR-004) | **Not done**: one all-in-one process; NATS and Valkey are unused |
+| The 15-minute install gate | **Not measured**: the quickstart exists and every step was run, but nobody has timed a newcomer. Building the server from source takes a few minutes the first time |
+| Release artifacts (prebuilt binaries, published image, npm package) | **Not done**: no releases exist |
+
+Known gaps inside Phase 1: no TLS to PostgreSQL (the sqlx build has no TLS feature), no
+relations between collections, the login throttle is per node, and the ADRs are still
+`Proposed`.
+
 ## Phase 2 - Mesh API and Flex (months 3-5)
 
-The remaining protocol adapters (REST, GraphQL, SOAP), the `conformance/` suite, and the
+The remaining protocol adapters (GraphQL and SOAP; REST already exists from Phase 1), the `conformance/` suite, and the
 Flex (EAV) service with hybrid collections (ADR-001).
 
 **Exit gate:** the three protocols agree on a conformance suite.
@@ -50,7 +73,7 @@ Content workflows and publishing, an AI/agent panel in the admin, and resilience
 
 ## Phase 4 - Ecosystem and 1.0 (months 8-12)
 
-Plugin system (WASM), SDKs, split deployment behind the gateway (ADR-004), hardening and
+Plugin system (WASM), more SDKs (the JavaScript one already exists), split deployment behind the gateway (ADR-004), hardening and
 the 1.0 release.
 
 **Exit gate:**

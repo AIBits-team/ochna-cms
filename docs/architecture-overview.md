@@ -1,99 +1,119 @@
 # Architecture overview
 
-> Status: **Proposed**. This summarises ADR-001 to ADR-005, which are all still in
-> `Proposed` status. Nothing here is final until the ADRs are accepted.
+This describes what exists in the repository today (Phase 1, pre-alpha) and how it relates
+to the design in the [ADRs](adr/README.md). All five ADRs are still `Proposed`; where the
+code does not implement a decision yet, this page says so under
+[Not built yet](#not-built-yet).
 
-Ochna is a headless CMS written in Rust. Content models are defined at runtime, stored in
-PostgreSQL, and exposed through several protocols that share one execution and
-permission path.
+Ochna is a headless CMS in Rust. Content models ("collections") are defined at runtime
+through the API, stored as real PostgreSQL tables, and served over REST with one permission
+enforcement point.
 
-## Diagram
+## What runs today
 
-```
-   Editors / admins                     API consumers (apps, sites, SDKs)
-          |                                         |
-          v                                         v
-  +----------------+       +---------------------------------------------+
-  | Admin SPA      |       | Protocol adapters (ADR-003)                 |
-  | Svelte 5 +     |       |  REST | GraphQL | SOAP | (gRPC, OData later)|
-  | SvelteKit      |       +---------------------+-----------------------+
-  | static, served |                             |  translate to / from
-  | by the binary  |-----public APIs------------>|
-  | (ADR-005)      |                             v
-  +----------------+       +---------------------------------------------+
-                           | Canonical Operation IR                      |
-                           +---------------------+-----------------------+
-                                                 v
-                           +---------------------------------------------+
-                           | Enforcement point: authn context,           |
-                           | permissions, limits (single place)          |
-                           +---------------------+-----------------------+
-                                                 v
-                           +---------------------------------------------+
-        SchemaSnapshot --->| Execution / planner                         |
-        (immutable,        +----------+------------------+---------------+
-         arc-swap)                    |                  |
-              ^                       v                  v
-              |            +-----------------+   +------------------+
-              |            | Typed tables    |   | Flex (EAV)       |
-   rebuild on |            | (ADR-001)       |   | separate service,|
-   NOTIFY     |            | transactional   |   | later; hybrid    |
-              |            | DDL             |   | collections      |
-              |            +--------+--------+   +------------------+
-              |                     |
-   +----------+---------------------v-----------------------------+
-   | PostgreSQL 16: content tables + schema registry (source of   |
-   | truth) ; LISTEN/NOTIFY schema invalidation (ADR-002)         |
-   +--------------------------------------------------------------+
+```mermaid
+flowchart LR
+    subgraph Clients
+        admin["Admin SPA<br/>(admin/, static site)"]
+        sdk["JS SDK<br/>(sdks/js)"]
+        other["curl, apps, other HTTP clients"]
+    end
 
-   Cross-node / cross-service:  NATS JetStream bus     Valkey (cache etc.)
-   Split deployment (later):  clients -> Pingora-based gateway -> role-specific
-                              processes of the same binary (ADR-004)
+    subgraph node["ochna-server (one process, any number of nodes)"]
+        rest["REST adapter<br/>routes/: auth, items, schema, admin<br/>+ /openapi.json, /health, /ready"]
+        extract["extract.rs<br/>authenticate the request<br/>(JWT, API token, anonymous)"]
+        enforce["enforce.rs<br/>single enforcement point<br/>permission to Scope"]
+        query["ochna-query<br/>Operation IR, filter language,<br/>SQL compiler and executor"]
+        auth["ochna-auth<br/>users, roles, permissions,<br/>tokens, login throttle"]
+        schema["ochna-schema<br/>SchemaService, planner,<br/>DDL, immutable SchemaSnapshot"]
+    end
+
+    pg[("PostgreSQL 16<br/>c_&lt;collection&gt; tables<br/>ochna_* registry and auth tables")]
+
+    admin --> rest
+    sdk --> rest
+    other --> rest
+    rest --> extract --> auth
+    rest --> enforce
+    enforce --> auth
+    enforce --> query
+    query -->|"snapshot (arc-swap)"| schema
+    query -->|"parameterised SQL"| pg
+    schema -->|"transactional DDL + registry"| pg
+    auth --> pg
+    pg -. "LISTEN/NOTIFY:<br/>schema version, permissions" .-> node
 ```
 
-## Summary of decisions
+Several nodes can run against the same database: a schema or permission change made through
+one node reaches the others through PostgreSQL `NOTIFY` (with a polling fallback), without a
+bus or any other service. The Phase 0 exit gate (a collection created on one node is live on
+another in under a second) is exercised by `crates/ochna-server/tests/multi_node.rs`.
 
-| ADR | Decision |
-| --- | -------- |
-| [001](adr/001-storage-modes.md) | Collections are stored as real PostgreSQL tables by default; schema changes are transactional DDL. A schemaless Flex (EAV) store comes later as a separate service, and collections may combine both (hybrid). |
-| [002](adr/002-schema-registry-and-snapshots.md) | The schema registry in PostgreSQL is the source of truth. Each node serves requests from an immutable `SchemaSnapshot`, swapped atomically with `arc-swap`, and rebuilt when PostgreSQL `LISTEN/NOTIFY` reports a change. |
-| [003](adr/003-operation-ir-and-protocol-adapters.md) | Every protocol adapter converts requests to one canonical Operation IR. A single enforcement point applies permissions before execution. |
-| [004](adr/004-single-binary-service-roles.md) | One binary, selectable service roles; all-in-one by default. Split deployment later, behind a Pingora-based gateway, using a NATS JetStream bus. |
-| [005](adr/005-svelte-spa-admin.md) | The admin is a Svelte 5 + SvelteKit static SPA, built to `admin/build` and embedded in the binary. |
+## Crates
 
-## Request flow (typical read)
+| Crate | Responsibility |
+| ----- | -------------- |
+| `ochna-core` | Environment configuration (database, bind address, node id), the shared error type, the dynamic `Value` type. |
+| `ochna-db` | Connection pool and the embedded registry migrations. |
+| `ochna-schema` | Field types and collection definitions, the migration planner (classifies changes as instant, rewrite or destructive), the DDL compiler, the transactional apply service, the immutable `SchemaSnapshot` and cross-node sync (ADR-001, ADR-002). |
+| `ochna-query` | The protocol-independent Operation IR (`Read`, `Create`, `Update`, `Delete`), the JSON filter language, and a compiler that validates against a snapshot, applies a permission `Scope` and emits parameterised SQL (ADR-003). It never decides permissions. |
+| `ochna-auth` | Users, roles, permissions (field allow-list, row filter, validation, presets), password hashing (Argon2), JWT access tokens, rotating refresh tokens, API tokens, login throttling, first-administrator bootstrap, and the in-memory policy engine that reloads on `NOTIFY`. |
+| `ochna-server` | The `ochna-server` binary and library: the axum REST adapter, request authentication, the enforcement point that joins `ochna-auth` and `ochna-query`, error mapping, the live OpenAPI generator. |
 
-1. An adapter (for example REST) receives a request and authenticates the caller.
-2. The request is taken against the current `SchemaSnapshot` and translated to Operation
-   IR. The snapshot stays fixed for the whole request.
-3. The enforcement point checks the IR against the caller's permissions, and may reject
-   or restrict it (for example by removing fields).
-4. Execution plans the IR for each collection's storage mode and runs it.
-5. The result is mapped back to the protocol's response format.
+Outside the workspace: `admin/` (the Svelte 5 + SvelteKit admin, a static site, ADR-005),
+`sdks/js` (`@ochna/client`, a typed client and type generator), `infra/` (compose, Dockerfile,
+local PostgreSQL script).
+
+## Request flow (an item read)
+
+1. `GET /items/article` arrives at a REST handler in `ochna-server`.
+2. The request is authenticated: no header means the anonymous **Public** role, `Bearer <JWT>`
+   a user, `Bearer ochna_pat_...` an API token. A bad credential is a `401`, never anonymous.
+3. The handler takes the node's current `SchemaSnapshot` (one immutable value for the whole
+   request) and asks the enforcement point (`enforce.rs`) for the caller's permission on
+   `(collection, read)`.
+4. The enforcement point turns the permission into a `Scope` (readable fields, row filter) and
+   builds an Operation IR request; `ochna-query` validates it against the snapshot, applies the
+   scope, compiles parameterised SQL and runs it. Writes also run their scope and validation
+   checks inside the same transaction.
+5. The rows are returned in the `{data, meta}` envelope.
+
+Permissions are decided in exactly one place (`enforce.rs`) and applied by the query crate, so
+a future protocol adapter only translates its wire format to the IR and back (ADR-003).
 
 ## Schema change flow
 
-1. An admin changes a collection through the API.
-2. In one PostgreSQL transaction: DDL is applied and the schema registry updated, and a
-   `NOTIFY` is issued.
-3. On commit, every node receives the notification, builds a new `SchemaSnapshot` and
-   swaps it in. Requests already running keep their old snapshot.
+1. An administrator calls `POST /schema/collections` (or a field endpoint).
+2. The planner classifies each operation. Instant changes run at once; rewrite and destructive
+   ones need `confirm=true` and can be previewed with `dry_run=true`.
+3. In **one** PostgreSQL transaction, under an advisory lock: the DDL, the registry rows, the
+   version bump and a journal entry commit together, and a `NOTIFY` is sent. A failed change
+   leaves nothing behind.
+4. The node that applied the change swaps in the new snapshot immediately; every other node
+   receives the notification (debounced 100 ms by default, polled every 5 s as a fallback),
+   builds a new snapshot and swaps it in. Requests already running keep the old one.
 
-## Infrastructure
+Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-phase1.md)
+(authentication, items, administration, OpenAPI).
 
-| Component | Used for | Local dev |
-| --------- | -------- | --------- |
-| PostgreSQL 16 | Content and schema registry, LISTEN/NOTIFY | `infra/docker-compose.yml` or `infra/dev-postgres.sh` |
-| NATS JetStream | Event / service bus | `infra/docker-compose.yml` |
-| Valkey | Caching and similar ephemeral data (TODO: precise scope) | `infra/docker-compose.yml` |
+## Decisions and their state
 
-## Open questions
+| ADR | Decision | State in code |
+| --- | -------- | ------------- |
+| [001](adr/001-storage-modes.md) Storage modes | Real PostgreSQL tables by default; Flex (EAV) and hybrid collections later. | Typed tables are implemented (`c_<name>`). Flex and hybrid do not exist. |
+| [002](adr/002-schema-registry-and-snapshots.md) Registry and snapshots | The registry in PostgreSQL is the source of truth; nodes serve from an immutable snapshot rebuilt on `NOTIFY`. | Implemented. |
+| [003](adr/003-operation-ir-and-protocol-adapters.md) Operation IR | Every protocol converts to one IR; one enforcement point. | IR, enforcement point and the REST adapter are implemented. No other adapter. |
+| [004](adr/004-single-binary-service-roles.md) One binary, service roles | All-in-one by default; split deployment later behind a gateway, with NATS. | One all-in-one process. No role selection, gateway or bus. |
+| [005](adr/005-svelte-spa-admin.md) Svelte SPA admin | Static Svelte 5 + SvelteKit SPA embedded in the binary. | The SPA exists and works against the real API (and an in-memory mock). It is **not** embedded or served by the binary; it is a separate static site. |
 
-Each ADR lists its own TODOs. The most cross-cutting ones:
+## Not built yet
 
-- Can the all-in-one mode run without NATS and Valkey, to meet the 15-minute install
-  goal (ADR-004)?
-- What are the consistency guarantees across nodes during the window between a schema
-  change and snapshot swap (ADR-002)?
-- How is the admin embedded at build time, and how do Rust-only contributors build
-  without Node (ADR-005)?
+- GraphQL, SOAP (and gRPC, OData) adapters; only REST exists.
+- Flex (EAV) storage and hybrid collections.
+- Service roles, the split deployment and the Pingora gateway.
+- NATS JetStream and Valkey: the compose file can start them (`--profile bus`), but the server
+  does not connect to them, and the all-in-one server needs only PostgreSQL.
+- Embedding the admin in the server binary (so that one process serves both the API and the UI).
+- Relations between collections (`501 not_supported`), file storage, content workflows and
+  publishing, plugins. See the [roadmap](roadmap.md).
+- TLS to PostgreSQL (the sqlx build has no TLS feature) and TLS termination (use a reverse proxy).

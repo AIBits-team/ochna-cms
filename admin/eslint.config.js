@@ -4,7 +4,7 @@ import globals from 'globals';
 import ts from 'typescript-eslint';
 
 export default ts.config(
-  { ignores: ['build/', 'build-mock/', '.svelte-kit/', 'node_modules/', 'static/'] },
+  { ignores: ['build/', 'build-mock/', 'build-real/', '.svelte-kit/', 'node_modules/', 'static/'] },
   js.configs.recommended,
   ...ts.configs.recommended,
   ...svelte.configs.recommended,

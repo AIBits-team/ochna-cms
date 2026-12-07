@@ -84,7 +84,9 @@ describe('conversion and validation', () => {
     expect(convertValue(by('views'), '4.5').ok).toBe(false);
     expect(convertValue(by('views'), '2147483648').ok).toBe(false);
     expect(convertValue(by('big'), '2147483648')).toEqual({ ok: true, value: 2147483648 });
-    expect(convertValue(by('big'), '9223372036854775807')).toEqual({ ok: true, value: '9223372036854775807' });
+    // beyond 2^53 the digits must reach the server unrounded, as a JSON number (see bigIntLiteral)
+    const huge = convertValue(by('big'), '9223372036854775807');
+    expect(huge.ok && JSON.stringify({ big: huge.value })).toBe('{"big":9223372036854775807}');
     expect(convertValue(by('big'), '9223372036854775808').ok).toBe(false);
   });
 
@@ -142,6 +144,13 @@ describe('toPayload', () => {
     expect(toPayload(fields, values, 'update', original)).toEqual({});
     const changed = { ...values, title: 'Bye', slug: '', views: '8' };
     expect(toPayload(fields, changed, 'update', original)).toEqual({ title: 'Bye', slug: null, views: 8 });
+    // a bigint beyond 2^53 (rounded by JSON.parse on the way in) that is not touched is not sent again, and an edit is
+    const stored = { ...original, big: 9007199254740992 };
+    const big = initialValues(fields, stored);
+    expect(toPayload(fields, big, 'update', stored)).toEqual({});
+    expect(JSON.stringify(toPayload(fields, { ...big, big: '9007199254740993' }, 'update', stored))).toBe(
+      '{"big":9007199254740993}'
+    );
   });
 
   it('update: equal numbers rendered differently do not count as changes', () => {

@@ -6,7 +6,7 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import FilterBuilder, { type FilterState } from '#lib/components/FilterBuilder.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
-  import { filterFields, isEmptyFilter } from '#lib/filter/filter.ts';
+  import { filterFields, isEmptyFilter, searchableFields } from '#lib/filter/filter.ts';
   import { formatCell } from '#lib/items/format.ts';
   import {
     PAGE_SIZES,
@@ -73,6 +73,8 @@
   let forbidden = $state(false);
   /** `columns`: ask for the chosen fields; `all`: ask for `*` (a role with a field allow-list). */
   let fieldMode = $state<'columns' | 'all'>('columns');
+  /** Text fields the server refused to search because the role may not read them (learned from 403 `details.field`). */
+  let unreadable: string[] = [];
   let seq = 0;
 
   const shownColumns = $derived.by(() => {
@@ -92,17 +94,27 @@
     const cols = untrack(() => chosen);
     try {
       let result;
-      try {
-        result = await api.listItems(
-          name,
-          buildListOptions(q, collection, fieldMode === 'columns' ? orderColumns(cols, collection) : null)
-        );
-      } catch (e) {
-        // The role may read only some fields: ask for everything it may read instead.
-        if (fieldMode === 'columns' && e instanceof ApiError && e.code === 'field_not_allowed') {
-          fieldMode = 'all';
-          result = await api.listItems(name, buildListOptions(q, collection, null));
-        } else throw e;
+      // A role with a field allow-list gets 403 field_not_allowed (details.field) for anything it may not read:
+      // first the chosen columns (-> ask for `*`), then the text fields the search filters on (-> leave them out).
+      for (let attempt = 0; ; attempt++) {
+        try {
+          result = await api.listItems(
+            name,
+            buildListOptions(q, collection, fieldMode === 'columns' ? orderColumns(cols, collection) : null, unreadable)
+          );
+          break;
+        } catch (e) {
+          if (!(e instanceof ApiError) || e.code !== 'field_not_allowed' || attempt > 30) throw e;
+          const field = (e.details as { field?: unknown } | undefined)?.field;
+          if (fieldMode === 'columns' && (typeof field !== 'string' || cols.includes(field))) {
+            fieldMode = 'all';
+          } else if (q.q.trim() && typeof field === 'string' && searchableFields(collection).includes(field) && !unreadable.includes(field)) {
+            unreadable = [...unreadable, field];
+            if (searchableFields(collection).every((f) => unreadable.includes(f))) {
+              throw new Error('Search is not available: your role may not read any text field of this collection.', { cause: e });
+            }
+          } else throw e;
+        }
       }
       if (mine !== seq) return;
       rows = result.data;
@@ -130,6 +142,7 @@
     void name;
     untrack(() => {
       fieldMode = 'columns';
+      unreadable = [];
       rows = [];
       total = null;
       selected = [];

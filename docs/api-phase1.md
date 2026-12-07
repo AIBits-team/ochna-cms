@@ -81,6 +81,10 @@ see/update/delete; for create/update also the rows the caller may *produce*), `v
 Rows outside the caller's `filter` behave as if they did not exist: read/get/update/delete never reveal them
 (`404` for single-item routes, nothing matched for bulk routes).
 
+`bigint` and `integer` values in item data must be JSON numbers (a numeric string is `400 invalid_value`; `decimal` is the
+type that travels as a string). JavaScript clients cannot represent a bigint beyond 2^53 with `JSON.parse`; the admin
+writes such values with `JSON.rawJSON`.
+
 Item data may **not** contain `id`, `created_at` or `updated_at`: `400 invalid_value` with `details: {"field": "id"}`.
 
 ### Read permissions on write responses
@@ -127,7 +131,9 @@ Body: a partial object (at least one field). `200 {"data": item}`; `404 not_foun
 
 Body `{"keys": ["<uuid>", ...]}` **or** `{"filter": {...}}` (exactly one), plus `"data": {...}` (the patch).
 `200 {"data": [updated items]}`. `keys` holds at most 1000 ids; an empty `keys` list is a no-op (`{"data": []}`) but the caller still needs the permission for the action.
-An empty filter `{}` is `400 invalid_operation` (a missing filter can never mean "every row"). Rows that are missing or
+An empty filter `{}` is `400 invalid_operation` (a missing filter can never mean "every row"); so is any filter that
+trivially matches every row, such as `{"_and": []}` or `{"_or": [{}]}` (an `_or` with an empty branch, which is what
+`{"_or": [{"title": undefined}]}` becomes after JSON encoding). Rows that are missing or
 invisible are skipped silently.
 
 ### `DELETE /items/{collection}` (bulk)

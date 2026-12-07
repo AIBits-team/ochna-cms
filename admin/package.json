@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@10.28.0",
   "description": "Admin UI for Ochna CMS",
   "scripts": {
     "dev": "vite dev",
@@ -15,7 +16,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "build:mock": "VITE_OCHNA_MOCK=1 vite build",
-    "smoke": "OCHNA_BUILD_DIR=build-mock VITE_OCHNA_MOCK=1 vite build && node e2e/smoke.mjs"
+    "smoke": "OCHNA_BUILD_DIR=build-mock VITE_OCHNA_MOCK=1 vite build && node e2e/smoke.mjs",
+    "smoke:real": "OCHNA_BUILD_DIR=build-real VITE_OCHNA_URL=\"$OCHNA_URL\" vite build && node e2e/real.mjs",
+    "smoke:real:boot": "bash e2e/run-real.sh"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

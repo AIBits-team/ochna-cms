@@ -1,22 +1,26 @@
 # Ochna CMS - local development dependencies.
 #
 # Usage (from the repository root):
-#   docker compose -f infra/docker-compose.yml up -d --wait          # postgres + nats + valkey
-#   docker compose -f infra/docker-compose.yml --profile dev up -d   # ... plus dev tooling (nats-box)
-#   docker compose -f infra/docker-compose.yml --profile app up -d --build   # ... plus the Ochna server image
+#   docker compose -f infra/docker-compose.yml up -d --wait            # postgres only
+#   docker compose -f infra/docker-compose.yml --profile app up -d --build --wait   # postgres + the Ochna server image
+#   docker compose -f infra/docker-compose.yml --profile bus up -d --wait           # + NATS and Valkey (not used yet)
 #   docker compose -f infra/docker-compose.yml down                  # stop (keeps volumes)
 #   docker compose -f infra/docker-compose.yml down -v               # stop and DELETE volumes
 #
 # The `just dev-up` / `just dev-down` recipes wrap these commands.
 #
 # Profiles:
-#   (none)  postgres, nats, valkey - always started; these are the backing services.
-#   dev     developer tooling (nats-box: a shell with the `nats` CLI).
+#   (none)  postgres: the only backing service the server uses today.
 #   app     the Ochna server built from infra/Dockerfile (not needed when running
-#           the server with `cargo run` on the host).
+#           the server with `cargo run` on the host). The admin UI is NOT included: it
+#           is a static site you run separately (`pnpm dev` in admin/, see docs/quickstart.md).
+#   bus     NATS JetStream and Valkey (plus nats-box, a shell with the `nats` CLI). The server does not connect to them yet (they are
+#           planned for the split deployment, ADR-004); start them only if you are
+#           working on that.
 #
 # SECURITY: credentials below are DEVELOPMENT DEFAULTS ONLY. Every published port is
-# bound to 127.0.0.1. Never reuse these values outside a local machine.
+# bound to 127.0.0.1. Never reuse these values outside a local machine. The `app` service runs in
+# OCHNA_DEV_INSECURE mode unless you set OCHNA_JWT_SECRET (see docs/configuration.md).
 #
 # NOTE: the local-cluster alternative (infra/dev-postgres.sh) uses the same default
 # port (5432); do not run both at once, or override the port with OCHNA_PG_PORT.
@@ -43,6 +47,7 @@ services:
       start_period: 10s
 
   nats:
+    profiles: ["bus"]
     # The alpine variant is used because it ships `wget`, needed by the health check.
     image: nats:2-alpine
     restart: unless-stopped
@@ -62,6 +67,7 @@ services:
       start_period: 5s
 
   valkey:
+    profiles: ["bus"]
     image: valkey/valkey:8
     restart: unless-stopped
     ports:
@@ -75,9 +81,9 @@ services:
       retries: 10
       start_period: 3s
 
-  # --- profile: dev ---------------------------------------------------------
+  # --- profile: bus (developer tooling) ------------------------------------
   nats-box:
-    profiles: ["dev"]
+    profiles: ["bus"]
     image: natsio/nats-box:latest
     # Idle container; use `docker compose ... exec nats-box nats --server nats:4222 ...`.
     command: ["sleep", "infinity"]
@@ -96,17 +102,17 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      nats:
-        condition: service_healthy
-      valkey:
-        condition: service_healthy
-    # TODO: the variable names below are PLACEHOLDERS. Align them with the server's
-    # real configuration surface once crates/ defines it, then delete this note.
+    # See docs/configuration.md for every variable. The image sets OCHNA_BIND=0.0.0.0:8080
+    # and has its own HEALTHCHECK on /health.
     environment:
-      OCHNA_DATABASE_URL: postgres://${OCHNA_PG_USER:-ochna}:${OCHNA_PG_PASSWORD:-ochna}@postgres:5432/${OCHNA_PG_DB:-ochna}
-      OCHNA_NATS_URL: nats://nats:4222
-      OCHNA_VALKEY_URL: redis://valkey:6379
-    # TODO: confirm the server's listen port (8080 is a placeholder).
+      DATABASE_URL: postgres://${OCHNA_PG_USER:-ochna}:${OCHNA_PG_PASSWORD:-ochna}@postgres:5432/${OCHNA_PG_DB:-ochna}
+      # Empty + OCHNA_DEV_INSECURE=1 => a random signing key per start (sessions end on restart).
+      # For anything longer lived set a real secret (at least 32 bytes) and OCHNA_DEV_INSECURE=0.
+      OCHNA_JWT_SECRET: ${OCHNA_JWT_SECRET:-}
+      OCHNA_DEV_INSECURE: ${OCHNA_DEV_INSECURE:-1}
+      OCHNA_ADMIN_EMAIL: ${OCHNA_ADMIN_EMAIL:-admin@example.com}
+      OCHNA_ADMIN_PASSWORD: ${OCHNA_ADMIN_PASSWORD:-change-me-please-123}
+      OCHNA_CORS_ORIGINS: ${OCHNA_CORS_ORIGINS:-http://localhost:5173}
     ports:
       - "127.0.0.1:${OCHNA_HTTP_PORT:-8080}:8080"
 

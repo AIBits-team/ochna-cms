@@ -10,7 +10,7 @@ import {
 } from '../src/index.js';
 import { expired, mockFetch, tick, tokenReply, type Handler, type MockReply } from './helpers.js';
 
-const user = { id: 'u1', email: 'a@b.c', first_name: 'A', last_name: null, role: 'admin' };
+const user = { id: 'u1', email: 'a@b.c', first_name: 'A', last_name: null, role: { id: 'r1', name: 'Administrator' }, admin: true, app_access: true };
 
 /** A server where `valid` is the set of accepted access tokens. */
 function server(valid: Set<string>, extra?: Handler): Handler {

@@ -14,6 +14,8 @@
 //!
 //! Any failure rolls everything back together: Postgres has transactional DDL.
 
+use std::{future::Future, pin::Pin, sync::Arc};
+
 use ochna_core::{Error, Result, Value};
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
@@ -41,7 +43,8 @@ pub enum Change {
     DropCollection {
         collection: String,
     },
-    /// Change collection-level metadata (annotations). Never DDL.
+    /// Change collection-level metadata: annotations (any collection) and
+    /// flex settings (flex collections only). Never DDL.
     UpdateCollection {
         collection: String,
         patch: CollectionPatch,
@@ -89,12 +92,39 @@ pub struct FieldPatch {
     pub agent_hint: Option<Option<String>>,
 }
 
-/// Partial update of a collection's metadata. Same `Option<Option<_>>`
-/// convention as [`FieldPatch`].
+/// Partial update of a collection; `None` leaves a value alone. The
+/// annotations use the same `Option<Option<_>>` convention as [`FieldPatch`]
+/// (`Some(None)` clears). The flex settings only exist on flex collections.
 #[derive(Debug, Clone, Default)]
 pub struct CollectionPatch {
     pub description: Option<Option<String>>,
     pub agent_hint: Option<Option<String>>,
+    pub infer_attributes: Option<bool>,
+    pub max_attributes: Option<u32>,
+}
+
+/// Boxed future returned by a [`FlexHook`].
+pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+/// Mirrors changes of flex collections into the flex database (implemented by
+/// the server, because the flex engine lives in another crate and database).
+///
+/// [`SchemaService::apply`] calls it **inside the registry transaction**, after
+/// the registry rows are written and before the commit, for every change that
+/// touches a flex collection. An error rolls the registry change back, so a
+/// refused flex change (for example a type conversion that fails on existing
+/// values) leaves both sides untouched, like a failing DDL statement does for a
+/// typed collection. The flex side commits on its own; if the registry commit
+/// then fails (a lost connection) the flex side is ahead, which the server's
+/// startup reconciliation repairs for additions (see `docs/flex.md`).
+pub trait FlexHook: Send + Sync {
+    /// `old`/`new`: the collection before and after (`None` on create / drop).
+    fn apply<'a>(
+        &'a self,
+        change: &'a Change,
+        old: Option<&'a CollectionDef>,
+        new: Option<&'a CollectionDef>,
+    ) -> HookFuture<'a>;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -129,6 +159,7 @@ pub struct SchemaService {
     pool: PgPool,
     handle: SchemaHandle,
     node_id: String,
+    flex: Option<Arc<dyn FlexHook>>,
 }
 
 impl SchemaService {
@@ -144,7 +175,20 @@ impl SchemaService {
             pool,
             handle: SchemaHandle::new(snapshot),
             node_id: node_id.into(),
+            flex: None,
         })
+    }
+
+    /// Install the hook that mirrors flex collection changes (see [`FlexHook`]).
+    /// Without one, changes to flex collections are refused.
+    pub fn with_flex_hook(mut self, hook: Arc<dyn FlexHook>) -> Self {
+        self.flex = Some(hook);
+        self
+    }
+
+    /// Whether flex collections can be created and changed on this node.
+    pub fn flex_enabled(&self) -> bool {
+        self.flex.is_some()
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -237,6 +281,12 @@ impl SchemaService {
 
         // Decide against the registry as it is now (under the lock).
         let (old, new) = resolve(tx, change).await?;
+        let flex_change = old.as_ref().or(new.as_ref()).is_some_and(|c| c.is_flex());
+        if flex_change && self.flex.is_none() {
+            return Err(Error::validation(
+                "flex collections are not available on this server: configure OCHNA_FLEX_DATABASE_URL",
+            ));
+        }
         let plan = planner::diff(old.as_ref(), new.as_ref())?;
         let compiled = plan.compile()?;
         let class = plan.class();
@@ -271,6 +321,9 @@ impl SchemaService {
         )
         .await?;
         execute_ddl(tx, &report.operations, version, &self.node_id).await?;
+        if flex_change && let Some(hook) = &self.flex {
+            hook.apply(change, old.as_ref(), new.as_ref()).await?;
+        }
 
         // Delivered by Postgres only if/when this transaction commits.
         sqlx::query("SELECT pg_notify($1, $2)")
@@ -345,7 +398,19 @@ async fn resolve(
             let old = store::load_collection(tx, collection)
                 .await?
                 .ok_or_else(|| not_found(collection))?;
+            let wants_flex = patch.infer_attributes.is_some() || patch.max_attributes.is_some();
+            if wants_flex && !old.is_flex() {
+                return Err(Error::validation(format!(
+                    "'{collection}' is a typed collection: infer_attributes and max_attributes only exist on flex collections"
+                )));
+            }
             let mut new = old.clone();
+            if let Some(i) = patch.infer_attributes {
+                new.flex.infer_attributes = i;
+            }
+            if let Some(m) = patch.max_attributes {
+                new.flex.max_attributes = m;
+            }
             if let Some(d) = &patch.description {
                 new.description = d.clone();
             }
@@ -468,6 +533,9 @@ async fn write_registry(
         (Some(o), None) => store::delete_collection(tx, o.id).await?,
         (Some(_), Some(n)) => {
             store::sync_fields(tx, n.id, &n.fields).await?;
+            if n.is_flex() {
+                store::update_flex_settings(tx, n).await?;
+            }
             store::touch_collection(tx, n, version).await?;
         }
         (None, None) => {}

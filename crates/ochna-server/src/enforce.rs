@@ -7,18 +7,26 @@
 //! row filter and its `validation` expression) **inside the same transaction**
 //! as the write, rolling everything back when a check fails. Adapters never
 //! talk to `ochna-query` directly.
+//!
+//! Each collection has a storage backend chosen by its mode: typed collections
+//! run through `ochna_query` on the main pool, flex collections through
+//! `ochna_flex::FlexStore` on the flex pool. Both take the same [`Operation`],
+//! [`Scope`] and [`VarContext`] and return the same [`Output`] and
+//! [`QueryError`] codes, so everything else here (permission resolution, the
+//! post-write checks, error mapping) is shared and identical for both.
 
 use std::sync::Arc;
 
 use axum::http::StatusCode;
 use ochna_auth::{Accountability, Action, AuthService, PolicySnapshot, ResolvedPermission};
+use ochna_flex::FlexStore;
 use ochna_query::{
     CreateOp, DeleteOp, FieldSelector, Filter, Operation, Output, QueryError, ReadOp, Record,
-    Scope, SortSpec, Target, UpdateOp, VarContext, execute, execute_in,
+    Scope, SortSpec, Target, UpdateOp, VarContext,
 };
-use ochna_schema::{SchemaService, SchemaSnapshot};
+use ochna_schema::{CollectionMode, SchemaService, SchemaSnapshot};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -41,11 +49,60 @@ pub struct ReadParams {
 pub struct Enforcer {
     schema: SchemaService,
     auth: AuthService,
+    /// The flex store, when the server has a flex database configured.
+    flex: Option<FlexStore>,
+}
+
+/// Where a collection's items live.
+#[derive(Clone)]
+enum Backend {
+    Typed(PgPool),
+    Flex(FlexStore),
+}
+
+impl Backend {
+    async fn begin(&self) -> Result<Transaction<'static, Postgres>, ApiError> {
+        let pool = match self {
+            Backend::Typed(p) => p,
+            Backend::Flex(f) => f.pool(),
+        };
+        pool.begin().await.map_err(db_error)
+    }
+
+    /// Run `op` in its own statement(s) (reads).
+    async fn run(
+        &self,
+        snapshot: &SchemaSnapshot,
+        op: Operation,
+        scope: Scope,
+        vars: VarContext,
+    ) -> Result<Output, QueryError> {
+        match self {
+            Backend::Typed(pool) => ochna_query::execute(pool, snapshot, op, scope, vars).await,
+            Backend::Flex(flex) => flex.execute(op, scope, vars).await,
+        }
+    }
+
+    /// Run `op` on the caller's connection or transaction.
+    async fn run_in(
+        &self,
+        conn: &mut PgConnection,
+        snapshot: &SchemaSnapshot,
+        op: Operation,
+        scope: Scope,
+        vars: VarContext,
+    ) -> Result<Output, QueryError> {
+        match self {
+            Backend::Typed(_) => ochna_query::execute_in(conn, snapshot, op, scope, vars).await,
+            Backend::Flex(flex) => flex.execute_in(conn, op, scope, vars).await,
+        }
+    }
 }
 
 /// Everything resolved for one operation.
 struct Ctx {
     snapshot: Arc<SchemaSnapshot>,
+    backend: Backend,
     perm: ResolvedPermission,
     scope: Scope,
     vars: VarContext,
@@ -53,7 +110,17 @@ struct Ctx {
 
 impl Enforcer {
     pub fn new(schema: SchemaService, auth: AuthService) -> Self {
-        Enforcer { schema, auth }
+        Enforcer {
+            schema,
+            auth,
+            flex: None,
+        }
+    }
+
+    /// Serve flex collections from this store.
+    pub fn with_flex(mut self, flex: Option<FlexStore>) -> Self {
+        self.flex = flex;
+        self
     }
 
     /// Check that the caller may attempt `action` on `collection` at all
@@ -102,15 +169,10 @@ impl Enforcer {
         }
         op.offset = p.offset;
         op.total_count = p.total_count;
-        execute(
-            self.schema.pool(),
-            &cx.snapshot,
-            Operation::Read(op),
-            cx.scope,
-            cx.vars,
-        )
-        .await
-        .map_err(|e| map_query(who, e))
+        cx.backend
+            .run(&cx.snapshot, Operation::Read(op), cx.scope, cx.vars)
+            .await
+            .map_err(|e| map_query(who, e))
     }
 
     /// One item; `404` when missing or not visible.
@@ -193,8 +255,10 @@ impl Enforcer {
         op: Operation,
     ) -> Result<Output, ApiError> {
         let cx = self.prepare(who, collection, action)?;
-        let mut tx = self.schema.pool().begin().await.map_err(db_error)?;
-        let out = execute_in(&mut tx, &cx.snapshot, op, cx.scope.clone(), cx.vars.clone())
+        let mut tx = cx.backend.begin().await?;
+        let out = cx
+            .backend
+            .run_in(&mut tx, &cx.snapshot, op, cx.scope.clone(), cx.vars.clone())
             .await
             .map_err(|e| map_query(who, e))?;
 
@@ -239,12 +303,34 @@ impl Enforcer {
         } else {
             VarContext::for_user(who.user_id, who.role_id)
         };
+        let backend = self.backend(&snapshot, collection)?;
         Ok(Ctx {
             snapshot,
+            backend,
             perm,
             scope,
             vars,
         })
+    }
+}
+
+impl Enforcer {
+    /// The backend of `collection`. An unknown collection is served by the
+    /// typed backend, which answers `404 unknown_collection` as it always did.
+    fn backend(&self, snapshot: &SchemaSnapshot, collection: &str) -> Result<Backend, ApiError> {
+        match snapshot.collection(collection).map(|c| c.mode) {
+            Some(CollectionMode::Flex) => match &self.flex {
+                Some(f) => Ok(Backend::Flex(f.clone())),
+                None => Err(ApiError::http(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "flex_unavailable",
+                    format!(
+                        "'{collection}' is a flex collection but this server has no flex database (OCHNA_FLEX_DATABASE_URL)"
+                    ),
+                )),
+            },
+            _ => Ok(Backend::Typed(self.schema.pool().clone())),
+        }
     }
 }
 
@@ -362,14 +448,16 @@ async fn count(
         filter: scope_filter,
         ..Scope::default()
     };
-    let out = execute_in(
-        conn,
-        &cx.snapshot,
-        Operation::Read(op),
-        scope,
-        cx.vars.clone(),
-    )
-    .await?;
+    let out = cx
+        .backend
+        .run_in(
+            conn,
+            &cx.snapshot,
+            Operation::Read(op),
+            scope,
+            cx.vars.clone(),
+        )
+        .await?;
     Ok(out.total_count.unwrap_or(0))
 }
 

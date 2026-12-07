@@ -81,6 +81,9 @@ pub struct ServerOptions {
     pub soap: ochna_soap::SoapConfig,
     /// The MCP server (`OCHNA_MCP_*`).
     pub mcp: ochna_mcp::McpOptions,
+    /// The flex database (`OCHNA_FLEX_*`). `None`: flex collections are not
+    /// available and creating one is refused.
+    pub flex: Option<ochna_flex::FlexConfig>,
 }
 
 impl ServerOptions {
@@ -94,6 +97,7 @@ impl ServerOptions {
             graphql: ochna_graphql::GraphqlOptions::default(),
             soap: ochna_soap::SoapConfig::default(),
             mcp: ochna_mcp::McpOptions::default(),
+            flex: None,
         }
     }
 
@@ -169,6 +173,11 @@ impl ServerOptions {
         let mut mcp = ochna_mcp::McpOptions::from_lookup(&get).map_err(Error::Config)?;
         // A JSON-RPC body is never larger than any other request body.
         mcp.max_request_bytes = body_limit;
+        // Flex is opt-in: only a configured database URL turns it on.
+        let flex = match get("OCHNA_FLEX_DATABASE_URL").filter(|s| !s.trim().is_empty()) {
+            Some(_) => Some(ochna_flex::FlexConfig::from_lookup(&get)?),
+            None => None,
+        };
 
         Ok(ServerOptions {
             auth,
@@ -178,6 +187,7 @@ impl ServerOptions {
             graphql,
             soap,
             mcp,
+            flex,
         })
     }
 }
@@ -261,6 +271,38 @@ mod tests {
         ]))
         .unwrap();
         assert!(o.admin.is_none());
+    }
+
+    #[test]
+    fn flex_is_only_on_when_a_database_is_configured() {
+        let o = ServerOptions::from_lookup(lookup(&[("OCHNA_JWT_SECRET", SECRET)])).unwrap();
+        assert!(o.flex.is_none());
+        let o = ServerOptions::from_lookup(lookup(&[
+            ("OCHNA_JWT_SECRET", SECRET),
+            ("OCHNA_FLEX_DATABASE_URL", "postgres://u@h/flex"),
+            ("OCHNA_FLEX_DB_MAX_CONNECTIONS", "3"),
+        ]))
+        .unwrap();
+        let f = o.flex.unwrap();
+        assert_eq!(f.database_url, "postgres://u@h/flex");
+        assert_eq!(f.max_connections, 3);
+        // an empty value counts as not configured; other flex settings alone do not enable it
+        let o = ServerOptions::from_lookup(lookup(&[
+            ("OCHNA_JWT_SECRET", SECRET),
+            ("OCHNA_FLEX_DATABASE_URL", "  "),
+            ("OCHNA_FLEX_DB_MAX_CONNECTIONS", "3"),
+        ]))
+        .unwrap();
+        assert!(o.flex.is_none());
+        // a bad flex setting is a startup error once flex is configured
+        assert!(
+            ServerOptions::from_lookup(lookup(&[
+                ("OCHNA_JWT_SECRET", SECRET),
+                ("OCHNA_FLEX_DATABASE_URL", "postgres://u@h/flex"),
+                ("OCHNA_FLEX_DB_MAX_CONNECTIONS", "0"),
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

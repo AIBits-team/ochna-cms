@@ -222,6 +222,35 @@ The password hash is never returned.
   "expires_at": null, "last_used_at": null, "revoked_at": null }
 ```
 
+## Activity log and revisions (ADR-009)
+
+Every item create, update and delete (REST, GraphQL and SOAP alike) and every applied schema change is recorded in the
+append-only activity log, in the same transaction as the change (a refused or rolled-back write leaves no entry).
+Each item write and schema change also stores a revision: the full item after the write (`null` after a delete) and
+the delta of changed fields, versioned per item from 1. Schema changes are revisions of the collection `$schema`,
+keyed by collection name.
+
+### `GET /activity` (admin only)
+
+Newest first, `{data: [activity], meta?}`. An activity: `id`, `at`, `actor` (`{kind, id, on_behalf_of}`; `kind` is
+`user`, `agent`, `token`, `anonymous` or `system`), `action` (`item.create`, `item.update`, `item.delete`,
+`schema.apply`), `collection`, `item`, `change_set_id`, `ip`, `summary` (`fields` changed, `bulk: n` for bulk writes,
+or the schema `change`, `class`, `operations`, `schema_version`), `revision_id`.
+
+Query: `collection`, `item`, `actor` (uuid), `actor_kind`, `action` (exact, or a prefix such as `item.*`),
+`change_set` (uuid), `since` / `until` (RFC 3339; `at >= since`, `at < until`), `limit` (default 100, max 1000),
+`offset`, `meta=total_count`. Unknown parameters are `400`.
+
+### `GET /items/{collection}/{id}/revisions`
+
+The item's revisions, newest first (`id`, `activity_id`, `collection`, `item`, `version`, `data`, `delta`, `at`,
+`action`, `actor`); paging as above. Administrators see every revision in full, also of deleted items. Anyone else
+needs read permission on the item as it is now (`404` when it does not exist or is not visible) and sees only the
+fields that permission lets them read.
+
+### `GET /revisions/{id}` (admin only)
+
+One revision in full; `404` when unknown.
 ### Agents
 
 Agents ([ADR-010](adr/010-agent-principals.md)) act on behalf of an owner. Their effective permissions are the owner's role

@@ -72,12 +72,12 @@ OpenAPI with the same permission semantics. Still to do: hybrid collections, pro
 
 ## Phase 2.5 - Agent foundations
 
-Groundwork for agents that work on content safely: every agent write becomes a reviewable change set with a stored inverse.
+Agents never write directly: every agent write becomes a reviewable change set. The foundations:
 
-- Revisions and activity log (`ochna-audit`): to do.
+- Revisions and activity log: `crates/ochna-audit`, append-only activity log and per-item revisions recorded in the write's transaction for every protocol and every schema change, `/activity` and revision routes ([ADR-009](adr/009-revisions-and-activity-log.md)) - in review.
 - Agent accounts (done, [ADR-010](adr/010-agent-principals.md)): agents in `ochna-auth` with an owner, an optional cap role (effective permissions are owner role intersected with the cap), an autonomy level (`suggest` < `draft` < `edit` < `publish`), pause/resume and short-lived `ochna_agt_` tokens; admin REST endpoints and an Agents page in the admin. Budgets are stored but not enforced yet.
-- MCP server (`ochna-mcp`): to do.
-- Change sets (`ochna-changeset`): to do.
+- MCP server (`ochna-mcp`): read tools and schema annotations.
+- Change sets (`ochna-changeset`): planned ops with risk class, preview, stored inverse, one-click undo.
 
 ## Phase 3 - Content, publishing, AI panel (months 5-8)
 

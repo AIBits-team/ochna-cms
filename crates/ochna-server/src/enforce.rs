@@ -15,9 +15,10 @@
 //! [`QueryError`] codes, so everything else here (permission resolution, the
 //! post-write checks, error mapping) is shared and identical for both.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::http::StatusCode;
+use ochna_audit::AuditService;
 use ochna_auth::{Accountability, Action, AuthService, PolicySnapshot, ResolvedPermission};
 use ochna_flex::FlexStore;
 use ochna_query::{
@@ -29,7 +30,10 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::error::ApiError;
+use crate::{
+    audit::{ItemWrite, record_items},
+    error::ApiError,
+};
 
 /// System columns a client may never set.
 pub const RESERVED_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
@@ -49,6 +53,7 @@ pub struct ReadParams {
 pub struct Enforcer {
     schema: SchemaService,
     auth: AuthService,
+    audit: AuditService,
     /// The flex store, when the server has a flex database configured.
     flex: Option<FlexStore>,
 }
@@ -110,9 +115,11 @@ struct Ctx {
 
 impl Enforcer {
     pub fn new(schema: SchemaService, auth: AuthService) -> Self {
+        let audit = AuditService::new(schema.pool().clone());
         Enforcer {
             schema,
             auth,
+            audit,
             flex: None,
         }
     }
@@ -240,6 +247,14 @@ impl Enforcer {
         op: Operation,
     ) -> Result<Output, ApiError> {
         let cx = self.prepare(who, collection, action)?;
+        // Fields this write sets, for the activity log's delta.
+        let mut touched: Vec<String> = match &op {
+            Operation::Update(u) => u.patch.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        touched.extend(cx.scope.presets.keys().cloned());
+        touched.sort();
+        touched.dedup();
         let mut tx = cx.backend.begin().await?;
         let out = cx
             .backend
@@ -256,8 +271,55 @@ impl Enforcer {
                     CheckError::Api(a) => a,
                 })?;
         }
-        // Dropping `tx` on any error above rolls everything back.
-        tx.commit().await.map_err(db_error)?;
+        if out.rows.is_empty() {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(out);
+        }
+        // Record the write in the activity log (ADR-009). The full rows are
+        // read on the write's own transaction (they include what the caller
+        // may not read).
+        let ids = row_ids(&out.rows)?;
+        let full = if action == Action::Delete {
+            HashMap::new()
+        } else {
+            full_rows(
+                &cx.backend,
+                &mut tx,
+                &cx.snapshot,
+                &cx.vars,
+                collection,
+                &ids,
+            )
+            .await
+            .map_err(|e| map_query(who, e))?
+        };
+        let w = ItemWrite {
+            who,
+            collection,
+            action,
+            ids: &ids,
+            touched,
+            full,
+        };
+        match &cx.backend {
+            // Typed items live in the main database: the log is written in
+            // the same transaction and commits or rolls back with the write.
+            Backend::Typed(_) => {
+                record_items(&self.audit, &mut tx, w).await?;
+                // Dropping `tx` on any error above rolls everything back.
+                tx.commit().await.map_err(db_error)?;
+            }
+            // Flex items live in another database. The log rows are written
+            // (uncommitted) first, the flex write commits, then the log: a
+            // failed or rolled-back write leaves no log; only a lost
+            // connection between the two commits can lose a log entry.
+            Backend::Flex(_) => {
+                let mut log = self.audit.pool().begin().await.map_err(db_error)?;
+                record_items(&self.audit, &mut log, w).await?;
+                tx.commit().await.map_err(db_error)?;
+                log.commit().await.map_err(db_error)?;
+            }
+        }
         Ok(out)
     }
 
@@ -484,6 +546,40 @@ fn db_error(e: sqlx::Error) -> ApiError {
 
 pub fn not_found_item() -> ApiError {
     ApiError::http(StatusCode::NOT_FOUND, "not_found", "item not found")
+}
+
+/// Every column of the rows `ids`, keyed by id, read without any scope on the
+/// write's own connection (for the revision snapshot).
+async fn full_rows(
+    backend: &Backend,
+    conn: &mut PgConnection,
+    snapshot: &SchemaSnapshot,
+    vars: &VarContext,
+    collection: &str,
+    ids: &[Uuid],
+) -> Result<HashMap<String, Record>, QueryError> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(ochna_query::MAX_BATCH) {
+        let mut op = ReadOp::new(collection);
+        op.filter = Some(Filter::from_json(&json!({ "id": { "_in": chunk } }))?);
+        op.limit = chunk.len() as u32;
+        let rows = backend
+            .run_in(
+                conn,
+                snapshot,
+                Operation::Read(op),
+                Scope::unrestricted(),
+                vars.clone(),
+            )
+            .await?
+            .rows;
+        for row in rows {
+            if let Some(id) = row.get("id").and_then(Value::as_str) {
+                out.insert(id.to_string(), row);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

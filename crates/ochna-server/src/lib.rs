@@ -5,6 +5,7 @@
 //! where permissions meet `ochna-query` (ADR-003), [`extract`] authenticates
 //! requests, [`openapi`] renders the live API description.
 
+pub mod audit;
 pub mod config;
 pub mod enforce;
 pub mod error;
@@ -88,6 +89,10 @@ impl Node {
         opts: ServerOptions,
     ) -> Result<Node> {
         ochna_db::run_migrations(&pool).await?;
+        ochna_audit::migrate(&pool).await.map_err(|e| match e {
+            ochna_audit::AuditError::Database(e) => Error::Database(e),
+            other => Error::Config(other.to_string()),
+        })?;
         let auth = AuthService::init(pool.clone(), opts.auth.clone())
             .await
             .map_err(auth_err)?;

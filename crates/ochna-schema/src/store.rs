@@ -64,16 +64,26 @@ pub async fn load_snapshot(pool: &PgPool) -> Result<SchemaSnapshot> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
+    let snapshot = load_snapshot_in(&mut tx).await?;
+    tx.commit().await?;
+    Ok(snapshot)
+}
 
+/// Build a snapshot of the whole registry through an open connection or
+/// transaction. Inside a transaction that has applied schema changes (see
+/// [`crate::SchemaService::apply_in`]) the snapshot includes those uncommitted
+/// changes, which is what lets later item writes of the same transaction be
+/// compiled against them.
+pub async fn load_snapshot_in(conn: &mut PgConnection) -> Result<SchemaSnapshot> {
     let version: i64 = sqlx::query_scalar("SELECT version FROM ochna_schema_counter")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
 
     let coll_rows = sqlx::query(
         "SELECT id, name, description, agent_hint, mode, infer_attributes, max_attributes \
          FROM ochna_collections ORDER BY name",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     let mut collections: Vec<CollectionDef> = Vec::with_capacity(coll_rows.len());
     let mut index: HashMap<Uuid, usize> = HashMap::new();
@@ -88,7 +98,7 @@ pub async fn load_snapshot(pool: &PgPool) -> Result<SchemaSnapshot> {
                 description, agent_hint \
          FROM ochna_fields ORDER BY collection_id, position",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     for r in &field_rows {
         let cid: Uuid = r.try_get("collection_id")?;
@@ -96,7 +106,6 @@ pub async fn load_snapshot(pool: &PgPool) -> Result<SchemaSnapshot> {
             collections[i].fields.push(field_from_row(r)?);
         }
     }
-    tx.commit().await?;
     Ok(SchemaSnapshot::new(version, collections))
 }
 

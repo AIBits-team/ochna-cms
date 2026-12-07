@@ -45,6 +45,8 @@ pub struct ItemWrite<'a> {
     pub touched: Vec<String>,
     /// Every column of the written rows, keyed by id (empty for deletes).
     pub full: HashMap<String, Record>,
+    /// The change set the write belongs to, if any.
+    pub change_set: Option<Uuid>,
 }
 
 /// Record `w` on `conn` (the write's transaction for typed collections, a
@@ -102,6 +104,7 @@ pub async fn record_items(
         let activity = ActivityRecord::new(actor, action)
             .item(w.collection, key.clone())
             .ip(w.who.ip.clone())
+            .change_set(w.change_set)
             .summary(summary);
         let revision = RevisionRecord {
             collection: w.collection.to_string(),
@@ -123,6 +126,8 @@ pub async fn record_items(
 pub struct SchemaAudit<'a> {
     pub audit: &'a AuditService,
     pub who: &'a Accountability,
+    /// The change set that applied the change, if any.
+    pub change_set: Option<Uuid>,
 }
 
 impl ApplyHook for SchemaAudit<'_> {
@@ -162,6 +167,7 @@ impl ApplyHook for SchemaAudit<'_> {
             ActivityRecord::new(Actor::from_accountability(self.who), actions::SCHEMA_APPLY)
                 .item(SCHEMA_COLLECTION, name.clone())
                 .ip(self.who.ip.clone())
+                .change_set(self.change_set)
                 .summary(summary);
         let revision = RevisionRecord {
             collection: SCHEMA_COLLECTION.to_string(),

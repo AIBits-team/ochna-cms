@@ -42,6 +42,7 @@ impl AppState {
     /// The hook that records an applied schema change in the activity log.
     fn schema_audit<'a>(&'a self, who: &'a ochna_auth::Accountability) -> SchemaAudit<'a> {
         SchemaAudit {
+            change_set: None,
             audit: &self.audit,
             who,
         }

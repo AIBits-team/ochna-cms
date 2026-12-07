@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use ochna_audit::AuditService;
 use ochna_auth::AuthService;
+use ochna_changeset::ChangeSetService;
 use ochna_graphql::{GraphqlOptions, GraphqlService};
 use ochna_mcp::McpOptions;
 use ochna_schema::SchemaService;
 use ochna_soap::SoapService;
 
-use crate::{flex::FlexRuntime, openapi::OpenApiCache};
+use crate::{enforce::Enforcer, flex::FlexRuntime, openapi::OpenApiCache};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,6 +20,9 @@ pub struct AppState {
     pub openapi: Arc<OpenApiCache>,
     pub graphql: Arc<GraphqlService>,
     pub soap: Arc<SoapService>,
+    /// Change sets. The author's autonomy level comes from the caller's
+    /// account (`Accountability::autonomy`, set for agents only).
+    pub changesets: ChangeSetService,
     /// MCP adapter options (`/mcp`).
     pub mcp: Arc<McpOptions>,
     /// The flex database; `None` when `OCHNA_FLEX_DATABASE_URL` is not set.
@@ -33,7 +37,13 @@ impl AppState {
             None,
             GraphqlOptions::default(),
         );
+        let changesets = ChangeSetService::new(
+            schema.clone(),
+            auth.clone(),
+            Arc::new(Enforcer::new(schema.clone(), auth.clone())),
+        );
         AppState {
+            changesets,
             audit: AuditService::new(schema.pool().clone()),
             schema,
             auth,
@@ -48,6 +58,16 @@ impl AppState {
     /// Serve flex collections from this flex database (REST, GraphQL and SOAP).
     pub fn with_flex(mut self, flex: Option<Arc<FlexRuntime>>) -> Self {
         self.flex = flex;
+        // Change sets refuse flex collections; with the store known they say
+        // so (`not_supported`) instead of `flex_unavailable`.
+        self.changesets = ChangeSetService::new(
+            self.schema.clone(),
+            self.auth.clone(),
+            Arc::new(
+                Enforcer::new(self.schema.clone(), self.auth.clone())
+                    .with_flex(self.flex.as_ref().map(|f| f.store().clone())),
+            ),
+        );
         // The GraphQL backend has its own enforcer: rebuild it around the store.
         let options = self.graphql.options().clone();
         self.with_graphql(options)

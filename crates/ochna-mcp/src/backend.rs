@@ -13,6 +13,7 @@ use ochna_auth::Accountability;
 use ochna_query::{Filter, Output, SortSpec};
 use ochna_schema::SchemaSnapshot;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 /// An error as the REST adapter would report it: HTTP-equivalent status,
 /// stable machine-readable `code`, message and optional details. Tool results
@@ -103,6 +104,44 @@ pub trait Backend: Send + Sync + 'static {
         collection: &str,
         params: ReadParams,
     ) -> Result<Output, ToolError>;
+
+    /// Submit a change set as `who` (ADR-012): `ops` in the change set
+    /// operation JSON (`docs/change-sets.md`). The backend stores, plans and
+    /// decides it, and applies it only when the decision allows it for this
+    /// author. Returns the result to show the agent (id, status, decision,
+    /// plan preview). Backends without change sets answer `not_supported`.
+    async fn propose_changes(
+        &self,
+        _who: &Accountability,
+        _title: String,
+        _reason: String,
+        _ops: Vec<Value>,
+    ) -> Result<Value, ToolError> {
+        Err(change_sets_unsupported())
+    }
+
+    /// One change set `who` may see (its own), or `not_found`.
+    async fn get_change_set(&self, _who: &Accountability, _id: Uuid) -> Result<Value, ToolError> {
+        Err(change_sets_unsupported())
+    }
+
+    /// `who`'s own change sets, newest first.
+    async fn list_change_sets(
+        &self,
+        _who: &Accountability,
+        _status: Option<String>,
+        _limit: u32,
+    ) -> Result<Value, ToolError> {
+        Err(change_sets_unsupported())
+    }
+}
+
+fn change_sets_unsupported() -> ToolError {
+    ToolError::new(
+        501,
+        "not_supported",
+        "this server does not accept change sets",
+    )
 }
 
 /// Errors the adapter meets before calling the backend (a filter that does

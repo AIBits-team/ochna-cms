@@ -10,6 +10,7 @@ members = [
     "crates/ochna-graphql",
     "crates/ochna-soap",
     "crates/ochna-flex",
+    "crates/ochna-changeset",
     "crates/ochna-mcp",
     "crates/ochna-audit",
     "conformance",
@@ -31,6 +32,7 @@ ochna-query = { path = "crates/ochna-query" }
 ochna-auth = { path = "crates/ochna-auth" }
 ochna-graphql = { path = "crates/ochna-graphql" }
 ochna-soap = { path = "crates/ochna-soap" }
+ochna-changeset = { path = "crates/ochna-changeset" }
 ochna-mcp = { path = "crates/ochna-mcp" }
 ochna-audit = { path = "crates/ochna-audit" }
 

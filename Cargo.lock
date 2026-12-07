@@ -1537,6 +1537,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ochna-changeset"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "ochna-auth",
+ "ochna-core",
+ "ochna-query",
+ "ochna-schema",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ochna-conformance"
 version = "0.0.1"
 dependencies = [
@@ -1668,6 +1688,7 @@ dependencies = [
  "http-body-util",
  "ochna-audit",
  "ochna-auth",
+ "ochna-changeset",
  "ochna-core",
  "ochna-db",
  "ochna-flex",

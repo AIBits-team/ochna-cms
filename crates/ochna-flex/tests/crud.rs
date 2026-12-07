@@ -415,3 +415,73 @@ async fn text_values_beyond_the_btree_limit() {
     assert_eq!(r.total_count, Some(2));
     db.cleanup().await;
 }
+
+/// The single-attribute sort has its own plan (index order, NULL group merged
+/// in): check it against a plain Rust sort for a required and an optional
+/// attribute, both directions, many window sizes.
+#[tokio::test]
+async fn single_attribute_sort_pages_match_a_reference_order() {
+    let db = TestDb::create().await;
+    db.collection("c", CollectionOptions::default()).await;
+    db.store
+        .define_attribute("c", AttributeSpec::new("r", FieldType::Integer).required())
+        .await
+        .unwrap();
+    db.attrs("c", &[("o", FieldType::Integer)]).await;
+    let items: Vec<Value> = (0..45)
+        .map(|n| {
+            let mut m = json!({"r": n % 6});
+            if n % 4 != 0 {
+                m["o"] = json!(n % 7);
+            }
+            m
+        })
+        .collect();
+    db.ok(json!({"op": "create", "collection": "c", "items": items}))
+        .await;
+    let all = db
+        .ok(json!({"op": "read", "collection": "c", "limit": 1000}))
+        .await
+        .rows;
+    assert_eq!(all.len(), 45);
+    for attr in ["r", "o"] {
+        for desc in [false, true] {
+            let mut expect = all.clone(); // already in id order
+            expect.sort_by(|a, b| {
+                let (x, y) = (a[attr].as_i64(), b[attr].as_i64());
+                // NULLs are the largest value, as in PostgreSQL
+                let ord = match (x, y) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (Some(x), Some(y)) => x.cmp(&y),
+                };
+                if desc { ord.reverse() } else { ord }
+            });
+            let want: Vec<Value> = expect.iter().map(|r| r["id"].clone()).collect();
+            for (limit, offset) in [
+                (1000, 0),
+                (1, 0),
+                (10, 0),
+                (10, 10),
+                (7, 33),
+                (100, 40),
+                (5, 500),
+            ] {
+                let got = db
+                    .ok(json!({"op": "read", "collection": "c", "fields": ["id"],
+                               "sort": [{"field": attr, "desc": desc}], "limit": limit, "offset": offset}))
+                    .await;
+                let got: Vec<Value> = got.rows.iter().map(|r| r["id"].clone()).collect();
+                let lo = offset.min(want.len());
+                let hi = (offset + limit).min(want.len());
+                assert_eq!(
+                    got,
+                    want[lo..hi],
+                    "{attr} desc={desc} limit={limit} offset={offset}"
+                );
+            }
+        }
+    }
+    db.cleanup().await;
+}

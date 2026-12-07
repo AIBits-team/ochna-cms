@@ -391,6 +391,68 @@ async fn filters_sorts_and_pages_match_the_typed_path() {
             assert_eq!(expect.rows, flex.ok(op).await.rows);
         }
     }
+    // A sort by exactly one attribute takes a different (index-ordered) plan.
+    // Ties are ordered by id, which differs between the two stores, so compare
+    // the sequence of sort values, and check the flex pages against themselves.
+    for f in ["s", "t", "i", "b", "flag", "d", "ts", "u", "j", "n"] {
+        for desc in [false, true] {
+            let sort = json!([{"field": f, "desc": desc}]);
+            let op = |coll: &str, limit: u32, offset: u32| {
+                json!({"op": "read", "collection": coll, "sort": sort, "limit": limit,
+                       "offset": offset, "total_count": true, "fields": ["id", f]})
+            };
+            let expect = typed.run(op("thing", 1000, 0)).await.unwrap();
+            for coll in ["thing", "thing_np"] {
+                let full = flex.ok(op(coll, 1000, 0)).await;
+                let values = |o: &ochna_query::Output| -> Vec<Value> {
+                    o.rows.iter().map(|r| r[f].clone()).collect()
+                };
+                assert_eq!(
+                    values(&expect),
+                    values(&full),
+                    "single-key sort {f} desc={desc} {coll}"
+                );
+                // ties are broken by ascending id
+                for w in full.rows.windows(2) {
+                    if w[0][f] == w[1][f] {
+                        assert!(w[0]["id"].as_str() < w[1]["id"].as_str(), "{f} {desc}");
+                    }
+                }
+                // pages of every size reassemble the full ordering
+                for page in [1u32, 7, 13] {
+                    let mut got: Vec<Value> = Vec::new();
+                    let mut offset = 0;
+                    loop {
+                        let o = flex.ok(op(coll, page, offset)).await;
+                        assert_eq!(o.total_count, Some(40));
+                        if o.rows.is_empty() {
+                            break;
+                        }
+                        got.extend(o.rows.iter().map(|r| r["id"].clone()));
+                        offset += page;
+                    }
+                    let want: Vec<Value> = full.rows.iter().map(|r| r["id"].clone()).collect();
+                    assert_eq!(got, want, "pages of {page} for {f} desc={desc} {coll}");
+                }
+            }
+        }
+    }
+    // single-key sort combined with a filter and the scope's own filter
+    let o = flex
+        .ok(
+            json!({"op": "read", "collection": "thing", "sort": [{"field": "i", "desc": true}],
+                   "filter": {"flag": true}, "limit": 3, "offset": 1, "fields": ["n", "i"]}),
+        )
+        .await;
+    let t = typed
+        .run(json!({"op": "read", "collection": "thing", "sort": [{"field": "i", "desc": true}, {"field": "n"}],
+                   "filter": {"flag": true}, "limit": 3, "offset": 1, "fields": ["n", "i"]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        o.rows.iter().map(|r| r["i"].clone()).collect::<Vec<_>>(),
+        t.rows.iter().map(|r| r["i"].clone()).collect::<Vec<_>>()
+    );
     // errors of sort and limits
     for op in [
         json!({"op": "read", "collection": "thing", "sort": [{"field": "nope"}]}),

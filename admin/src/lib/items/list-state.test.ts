@@ -138,6 +138,11 @@ describe('buildListOptions', () => {
     expect(buildListOptions({ ...base, q: 'foo' }, collection, null).filter).toEqual({ a: { _icontains: 'foo' } });
     expect(buildListOptions({ ...base, filter: { b: 1 } }, collection, null).filter).toEqual({ b: 1 });
   });
+
+  it('leaves unreadable text fields out of the search (the server answers 403 field_not_allowed for them)', () => {
+    expect(buildListOptions({ ...base, q: 'foo' }, collection, null, ['a']).filter).toBeNull();
+    expect(buildListOptions({ ...base, q: 'foo', filter: { b: 1 } }, collection, null, ['a']).filter).toEqual({ b: 1 });
+  });
 });
 
 describe('columns', () => {

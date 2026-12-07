@@ -117,7 +117,8 @@ impl TestDb {
         let TestDb {
             admin, pool, name, ..
         } = self;
-        pool.close().await;
+        // a leaked connection must not hang the suite
+        let _ = tokio::time::timeout(Duration::from_secs(5), pool.close()).await;
         let _ = sqlx::query(AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
         )))

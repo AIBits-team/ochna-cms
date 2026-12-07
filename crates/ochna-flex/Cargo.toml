@@ -21,6 +21,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+# `io-util` for the socket forwarder in the connection tests
+tokio = { workspace = true, features = ["io-util"] }
 
 [lints]
 workspace = true

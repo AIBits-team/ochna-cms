@@ -111,7 +111,7 @@ pub struct World {
     /// The pool of the node under test, also used to seed and to count rows.
     pub pool: PgPool,
     pub node: Node,
-    /// `admin`, `anon`, every user and every API token by name.
+    /// `admin`, `anon`, `bogus` (an invalid token), every user and every API token by name.
     clients: BTreeMap<String, Client>,
     /// Seed row key -> id.
     pub rows: BTreeMap<String, String>,
@@ -207,6 +207,14 @@ impl World {
         let mut clients = BTreeMap::new();
         clients.insert("anon".to_string(), anon.clone());
         clients.insert("admin".to_string(), admin.clone());
+        // A credential that does not exist: never downgraded to anonymous.
+        clients.insert(
+            "bogus".to_string(),
+            Client {
+                router: node.router.clone(),
+                token: Some("ochna_pat_this-token-does-not-exist-0000000000".to_string()),
+            },
+        );
 
         let mut w = World {
             admin_pool,

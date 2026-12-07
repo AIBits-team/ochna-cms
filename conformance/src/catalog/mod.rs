@@ -2,6 +2,8 @@
 
 mod fixtures;
 mod lists;
+mod perms;
+mod writes;
 
 use crate::scenario::Scenario;
 
@@ -9,5 +11,7 @@ use crate::scenario::Scenario;
 pub fn all() -> Vec<Scenario> {
     let mut v = Vec::new();
     v.extend(lists::scenarios());
+    v.extend(writes::scenarios());
+    v.extend(perms::scenarios());
     v
 }

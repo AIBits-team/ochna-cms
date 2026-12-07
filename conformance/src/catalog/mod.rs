@@ -22,7 +22,12 @@ pub fn all() -> Vec<Scenario> {
     v.extend(schema::scenarios());
     // Report order: a group's scenarios stay together whichever module wrote them.
     const ORDER: [&str; 6] = ["list", "get", "write", "err", "perm", "schema"];
-    v.sort_by_key(|s| ORDER.iter().position(|g| *g == s.group()).unwrap_or(ORDER.len()));
+    v.sort_by_key(|s| {
+        ORDER
+            .iter()
+            .position(|g| *g == s.group())
+            .unwrap_or(ORDER.len())
+    });
     let mut ids: Vec<&str> = v.iter().map(|s| s.id).collect();
     ids.sort_unstable();
     ids.dedup();

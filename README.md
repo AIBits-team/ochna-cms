@@ -79,7 +79,7 @@ for the admin and the SDK.
 | `sdks/js/` | `@ochna/client`: TypeScript client and `ochna codegen` type generator |
 | `docs/` | Quickstart, configuration, architecture overview, roadmap, API contracts and ADRs |
 | `infra/` | docker-compose, server Dockerfile, local PostgreSQL helper script |
-| `conformance/` | Cross-protocol conformance suite (planned for roadmap Phase 2; not present yet) |
+| `conformance/` | Cross-protocol conformance suite: every scenario through REST, GraphQL and SOAP, with a generated report ([conformance/README.md](conformance/README.md)) |
 
 The stack: Rust, PostgreSQL 16, Svelte 5 / SvelteKit (admin, pnpm). NATS JetStream and Valkey
 are part of the design (ADR-004) and the compose file, but the server does not use them yet.

@@ -1,6 +1,6 @@
 //! Agent administration (ADR-010): agents, their tokens, pause and resume.
 //!
-//! Administrators only (the [`Admin`] extractor comes first in every handler),
+//! Administrators only (the [`HumanAdmin`] extractor comes first in every handler),
 //! and never through an agent token: an agent cannot create or change agents
 //! or mint tokens, even when it is itself an admin.
 
@@ -11,7 +11,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use chrono::{DateTime, Utc};
-use ochna_auth::{Accountability, AgentStatus, AgentUpdate, AutonomyLevel, NewAgent};
+use ochna_auth::{AgentStatus, AgentUpdate, AutonomyLevel, NewAgent};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::{data, parse_uuid};
 use crate::{
     error::ApiError,
-    extract::{Admin, ApiJson},
+    extract::{ApiJson, HumanAdmin},
     state::AppState,
 };
 
@@ -39,14 +39,6 @@ pub fn routes() -> Router<AppState> {
         .route("/agents/{id}/resume", post(resume_agent))
 }
 
-/// Agents manage nothing about agents.
-fn human(who: &Accountability) -> Result<(), ApiError> {
-    if who.is_agent() {
-        return Err(ApiError::forbidden("agents cannot manage agents"));
-    }
-    Ok(())
-}
-
 /// `Option<Option<T>>` for PATCH bodies: absent = leave alone, `null` = clear.
 fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -56,11 +48,7 @@ where
     Ok(Some(Option::<T>::deserialize(d)?))
 }
 
-async fn list_agents(
-    Admin(who): Admin,
-    State(st): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    human(&who)?;
+async fn list_agents(_a: HumanAdmin, State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
     Ok(data(st.auth.list_agents(None).await?))
 }
 
@@ -84,11 +72,10 @@ struct CreateAgentBody {
 }
 
 async fn create_agent(
-    Admin(who): Admin,
+    HumanAdmin(who): HumanAdmin,
     State(st): State<AppState>,
     ApiJson(b): ApiJson<CreateAgentBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    human(&who)?;
     let agent = st
         .auth
         .create_agent(NewAgent {
@@ -105,11 +92,10 @@ async fn create_agent(
 }
 
 async fn get_agent(
-    Admin(who): Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    human(&who)?;
     let id = parse_uuid(&id, "agent")?;
     Ok(data(st.auth.get_agent(id).await?))
 }
@@ -131,12 +117,11 @@ struct PatchAgentBody {
 }
 
 async fn update_agent(
-    Admin(who): Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
     ApiJson(b): ApiJson<PatchAgentBody>,
 ) -> Result<Json<Value>, ApiError> {
-    human(&who)?;
     let id = parse_uuid(&id, "agent")?;
     let upd = AgentUpdate {
         name: b.name,
@@ -155,42 +140,38 @@ async fn update_agent(
 }
 
 async fn delete_agent(
-    Admin(who): Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    human(&who)?;
     let id = parse_uuid(&id, "agent")?;
     st.auth.delete_agent(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn pause_agent(
-    Admin(who): Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    human(&who)?;
     let id = parse_uuid(&id, "agent")?;
     Ok(data(st.auth.pause_agent(id).await?))
 }
 
 async fn resume_agent(
-    Admin(who): Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    human(&who)?;
     let id = parse_uuid(&id, "agent")?;
     Ok(data(st.auth.resume_agent(id).await?))
 }
 
 async fn list_agent_tokens(
-    Admin(who): Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    human(&who)?;
     let id = parse_uuid(&id, "agent")?;
     st.auth.get_agent(id).await?; // 404 for an unknown agent
     Ok(data(st.auth.list_agent_tokens(id).await?))
@@ -206,12 +187,11 @@ struct CreateAgentTokenBody {
 }
 
 async fn create_agent_token(
-    Admin(who): Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
     ApiJson(b): ApiJson<CreateAgentTokenBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    human(&who)?;
     let id = parse_uuid(&id, "agent")?;
     let created = st
         .auth
@@ -225,11 +205,10 @@ async fn create_agent_token(
 }
 
 async fn revoke_agent_token(
-    Admin(who): Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path((id, tid)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    human(&who)?;
     let id = parse_uuid(&id, "agent")?;
     let tid = parse_uuid(&tid, "token")?;
     st.auth.revoke_agent_token(id, tid).await?;

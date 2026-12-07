@@ -27,11 +27,19 @@ export interface Field {
   nullable: boolean;
   unique: boolean;
   default: unknown | null;
+  /** What the field means (optional, plain text). */
+  description?: string;
+  /** Guidance for AI agents (optional, plain text). */
+  agent_hint?: string;
 }
 
 export interface Collection {
   id?: string;
   name: string;
+  /** What the collection holds (optional, plain text). */
+  description?: string;
+  /** Guidance for AI agents (optional, plain text). */
+  agent_hint?: string;
   fields: Field[];
 }
 
@@ -52,6 +60,8 @@ export interface FieldInput {
   nullable?: boolean;
   unique?: boolean;
   default?: unknown | null;
+  description?: string | null;
+  agent_hint?: string | null;
 }
 
 /** Partial field change for PATCH /schema/collections/{c}/fields/{f}. */
@@ -59,6 +69,8 @@ export type FieldPatch = Partial<FieldInput>;
 
 export interface CreateCollectionInput {
   name: string;
+  description?: string;
+  agent_hint?: string;
   fields: FieldInput[];
   confirm?: boolean;
 }

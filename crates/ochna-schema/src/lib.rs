@@ -2,6 +2,7 @@
 //! immutable snapshot, the migration planner, the DDL compiler, the
 //! transactional apply service and cross-node sync.
 
+pub mod annotation;
 pub mod ddl;
 pub mod field;
 pub mod ident;
@@ -14,4 +15,4 @@ pub mod sync;
 pub use field::{FieldDef, FieldType};
 pub use model::{CollectionDef, SchemaHandle, SchemaSnapshot};
 pub use planner::{CompiledOp, OpClass, Operation, Plan, PlannedOp};
-pub use service::{ApplyOptions, Change, ChangeReport, FieldPatch, SchemaService};
+pub use service::{ApplyOptions, Change, ChangeReport, CollectionPatch, FieldPatch, SchemaService};

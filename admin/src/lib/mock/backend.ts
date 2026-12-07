@@ -36,6 +36,7 @@ import {
 } from './query';
 import {
   COLLECTION_IDENT,
+  annotation,
   normaliseField,
   planAddField,
   planCreate,
@@ -431,6 +432,10 @@ function handleSchema(method: string, path: string, query: URLSearchParams, body
       status: 201,
       apply: () => {
         const col: Collection = { id: uuid(), name, fields: fields.map((f) => ({ ...f, id: uuid() })) };
+        const description = annotation(b.description);
+        const hint = annotation(b.agent_hint);
+        if (description) col.description = description;
+        if (hint) col.agent_hint = hint;
         state.collections.push(col);
         state.collections.sort((a, c) => a.name.localeCompare(c.name));
         state.items[name] = [];

@@ -70,11 +70,18 @@ fn field_schema(f: &FieldDef) -> Value {
     if f.field_type == FieldType::String {
         s.insert("maxLength".into(), json!(255));
     }
+    let mut description = f.description.clone().unwrap_or_default();
     if f.field_type == FieldType::Decimal {
-        s.insert(
-            "description".into(),
-            json!("decimal number as a string; JSON numbers are accepted as input"),
-        );
+        if !description.is_empty() {
+            description.push_str("\n\n");
+        }
+        description.push_str("decimal number as a string; JSON numbers are accepted as input");
+    }
+    if !description.is_empty() {
+        s.insert("description".into(), json!(description));
+    }
+    if let Some(hint) = &f.agent_hint {
+        s.insert("x-agent-hint".into(), json!(hint));
     }
     if let Some(d) = f
         .default
@@ -112,12 +119,19 @@ fn collection_schemas(c: &CollectionDef) -> [(String, Value); 3] {
             required.push(Value::String(f.name.clone()));
         }
     }
-    let read = json!({
+    let generic = "A stored item. A role may see only a subset of the fields; the system columns are always present.";
+    let mut read = json!({
         "type": "object",
-        "description": "A stored item. A role may see only a subset of the fields; the system columns are always present.",
+        "description": match &c.description {
+            Some(d) => format!("{d}\n\n{generic}"),
+            None => generic.to_string(),
+        },
         "properties": read_props,
         "required": ["id", "created_at", "updated_at"],
     });
+    if let Some(hint) = &c.agent_hint {
+        read["x-agent-hint"] = json!(hint);
+    }
     let mut create = json!({
         "type": "object",
         "properties": write_props,
@@ -530,6 +544,35 @@ mod tests {
         );
         assert!(s["Error"].is_object());
         assert!(doc["components"]["securitySchemes"]["bearerAuth"].is_object());
+    }
+
+    #[test]
+    fn annotations_become_descriptions() {
+        let c = CollectionDef::new(
+            "post",
+            vec![
+                FieldDef::new("title", FieldType::String)
+                    .with_description("Headline shown on the site")
+                    .with_agent_hint("Under 60 characters"),
+                FieldDef::new("price", FieldType::Decimal).with_description("Price in EUR"),
+            ],
+        )
+        .with_description("Blog posts")
+        .with_agent_hint("Never invent authors");
+        let doc = build(&SchemaSnapshot::new(1, [c]));
+        let s = &doc["components"]["schemas"]["post"];
+        assert!(
+            s["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Blog posts\n\n")
+        );
+        assert_eq!(s["x-agent-hint"], "Never invent authors");
+        let title = &s["properties"]["title"];
+        assert_eq!(title["description"], "Headline shown on the site");
+        assert_eq!(title["x-agent-hint"], "Under 60 characters");
+        let price = s["properties"]["price"]["description"].as_str().unwrap();
+        assert!(price.starts_with("Price in EUR\n\n") && price.contains("decimal number"));
     }
 
     #[test]

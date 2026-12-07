@@ -8,13 +8,22 @@
   } from '#lib/api/index.ts';
   import AdminOnly from '#lib/components/AdminOnly.svelte';
   import PlanView from '#lib/components/PlanView.svelte';
-  import { isValid, newRow, toRequest, validateForm, type FieldRow } from '#lib/collection-form.ts';
+  import {
+    MAX_ANNOTATION,
+    isValid,
+    newRow,
+    toRequest,
+    validateForm,
+    type CollectionNotes,
+    type FieldRow
+  } from '#lib/collection-form.ts';
   import { applyLabel, requiresConfirmation, risky } from '#lib/plan.ts';
   import { live } from '#lib/stores/live.svelte.ts';
 
   type Step = 'edit' | 'review' | 'done';
 
   let name = $state('');
+  let notes = $state<CollectionNotes>({ description: '', agent_hint: '' });
   let rows = $state<FieldRow[]>([newRow()]);
   let step = $state<Step>('edit');
   let plan = $state<PlanStep[]>([]);
@@ -25,7 +34,7 @@
   let appliedName = $state('');
   let showErrors = $state(false);
 
-  const errors = $derived(validateForm(name, rows));
+  const errors = $derived(validateForm(name, rows, notes));
   const needsConfirm = $derived(requiresConfirmation(plan));
   const locked = $derived(step !== 'edit' || busy);
 
@@ -45,7 +54,7 @@
     error = null;
     notice = null;
     try {
-      const res = await api.createCollection(toRequest(name, rows), { dryRun: true });
+      const res = await api.createCollection(toRequest(name, rows, notes), { dryRun: true });
       plan = res.plan;
       step = 'review';
     } catch (e) {
@@ -65,7 +74,7 @@
     error = null;
     notice = null;
     try {
-      const res = await api.createCollection(toRequest(name, rows), {
+      const res = await api.createCollection(toRequest(name, rows, notes), {
         confirm: needsConfirm
       });
       appliedVersion = res.version;
@@ -95,6 +104,7 @@
 
   function reset() {
     name = '';
+    notes = { description: '', agent_hint: '' };
     rows = [newRow()];
     plan = [];
     step = 'edit';
@@ -142,6 +152,32 @@
       {#if showErrors && errors.name}<p class="err" id="col-name-err">{errors.name}</p>{/if}
     </div>
 
+    <div class="notes">
+      <div class="field">
+        <label for="col-description">Description <span class="optional">(optional)</span></label>
+        <textarea
+          id="col-description"
+          rows="2"
+          maxlength={MAX_ANNOTATION}
+          bind:value={notes.description}
+          disabled={locked}
+          placeholder="What this collection holds, for editors and AI agents"
+        ></textarea>
+      </div>
+      <div class="field">
+        <label for="col-agent-hint">Agent hint <span class="optional">(optional)</span></label>
+        <textarea
+          id="col-agent-hint"
+          rows="2"
+          maxlength={MAX_ANNOTATION}
+          bind:value={notes.agent_hint}
+          disabled={locked}
+          placeholder="Guidance for AI agents, e.g. how items are written or reviewed"
+        ></textarea>
+      </div>
+      {#if showErrors && errors.notes}<p class="err">{errors.notes}</p>{/if}
+    </div>
+
     <fieldset disabled={locked}>
       <legend>Fields</legend>
       <div class="rows">
@@ -176,6 +212,23 @@
               aria-label="Remove field {i + 1}"
               disabled={rows.length === 1}>Remove</button
             >
+            <details class="row-notes">
+              <summary>Description and agent hint</summary>
+              <textarea
+                rows="2"
+                maxlength={MAX_ANNOTATION}
+                aria-label="Field {i + 1} description"
+                placeholder="What this field means (optional)"
+                bind:value={row.description}
+              ></textarea>
+              <textarea
+                rows="2"
+                maxlength={MAX_ANNOTATION}
+                aria-label="Field {i + 1} agent hint"
+                placeholder="Guidance for AI agents (optional)"
+                bind:value={row.agent_hint}
+              ></textarea>
+            </details>
           </div>
         {/each}
       </div>
@@ -259,6 +312,39 @@
     grid-template-columns: minmax(8rem, 2fr) minmax(7rem, 1fr) 6rem 6rem auto;
     gap: var(--space-3);
     align-items: start;
+  }
+  .notes {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+    gap: var(--space-3);
+    max-width: 48rem;
+  }
+  .notes .field {
+    max-width: none;
+  }
+  .notes textarea,
+  .row-notes textarea {
+    width: 100%;
+    resize: vertical;
+    font: inherit;
+  }
+  .optional {
+    color: var(--text-muted);
+    font-weight: normal;
+    font-size: var(--text-sm);
+  }
+  .row-notes {
+    grid-column: 1 / -1;
+    display: grid;
+    gap: var(--space-2);
+  }
+  .row-notes summary {
+    cursor: pointer;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+  .row-notes textarea + textarea {
+    margin-top: var(--space-2);
   }
   .row.head {
     font-size: var(--text-sm);

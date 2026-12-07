@@ -1480,6 +1480,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ochna-conformance"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "chrono",
+ "http-body-util",
+ "ochna-auth",
+ "ochna-db",
+ "ochna-graphql",
+ "ochna-query",
+ "ochna-schema",
+ "ochna-server",
+ "ochna-soap",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "ochna-core"
 version = "0.0.1"
 dependencies = [

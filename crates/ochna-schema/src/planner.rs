@@ -1,0 +1,663 @@
+//! Migration planner: diffs an old collection definition against a new one
+//! and produces typed [`Operation`]s, each classified by how dangerous it is.
+//!
+//! The planner is pure (no I/O). It cannot know whether a table is populated,
+//! so classification is deliberately conservative: anything that *may* rewrite
+//! the table or fail on existing data is `Rewrite`.
+
+use std::collections::HashSet;
+
+use ochna_core::{Error, Result, Value};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ddl,
+    field::{FieldDef, FieldType},
+    model::CollectionDef,
+};
+
+/// How disruptive a migration step is. Ordered: `Instant < Rewrite < Destructive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpClass {
+    /// Metadata-only on PostgreSQL 11+: create table, add nullable column,
+    /// add column with constant default, rename. Executed without confirmation.
+    Instant,
+    /// May rewrite or fully scan the table, take long locks, or fail on
+    /// existing data: type change, set NOT NULL, index on existing data.
+    Rewrite,
+    /// Loses data: drop column / drop table.
+    Destructive,
+}
+
+impl OpClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpClass::Instant => "instant",
+            OpClass::Rewrite => "rewrite",
+            OpClass::Destructive => "destructive",
+        }
+    }
+}
+
+/// A single schema operation on one physical table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Operation {
+    CreateTable {
+        table: String,
+        columns: Vec<FieldDef>,
+    },
+    AddColumn {
+        table: String,
+        field: FieldDef,
+    },
+    RenameColumn {
+        table: String,
+        from: String,
+        to: String,
+        /// The column has a unique index whose name is derived from the column
+        /// name and must be renamed with it.
+        unique: bool,
+    },
+    AlterColumnType {
+        table: String,
+        column: String,
+        from: FieldType,
+        to: FieldType,
+        /// The old column had a default (dropped before the type change,
+        /// because it may not be castable).
+        had_default: bool,
+        /// Default to install after the type change.
+        new_default: Option<Value>,
+    },
+    SetNotNull {
+        table: String,
+        column: String,
+    },
+    DropNotNull {
+        table: String,
+        column: String,
+    },
+    SetDefault {
+        table: String,
+        column: String,
+        field_type: FieldType,
+        /// `None` drops the default.
+        default: Option<Value>,
+    },
+    AddIndex {
+        table: String,
+        column: String,
+        unique: bool,
+    },
+    DropIndex {
+        table: String,
+        column: String,
+        unique: bool,
+    },
+    DropColumn {
+        table: String,
+        column: String,
+    },
+    DropTable {
+        table: String,
+    },
+}
+
+impl Operation {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Operation::CreateTable { .. } => "create_table",
+            Operation::AddColumn { .. } => "add_column",
+            Operation::RenameColumn { .. } => "rename_column",
+            Operation::AlterColumnType { .. } => "alter_column_type",
+            Operation::SetNotNull { .. } => "set_not_null",
+            Operation::DropNotNull { .. } => "drop_not_null",
+            Operation::SetDefault { .. } => "set_default",
+            Operation::AddIndex { .. } => "add_index",
+            Operation::DropIndex { .. } => "drop_index",
+            Operation::DropColumn { .. } => "drop_column",
+            Operation::DropTable { .. } => "drop_table",
+        }
+    }
+
+    /// Human readable one-liner for UIs and logs.
+    pub fn description(&self) -> String {
+        match self {
+            Operation::CreateTable { table, columns } => {
+                format!("create table {table} with {} field(s)", columns.len())
+            }
+            Operation::AddColumn { table, field } => {
+                format!("add column {}.{} ({})", table, field.name, field.field_type)
+            }
+            Operation::RenameColumn {
+                table, from, to, ..
+            } => {
+                format!("rename column {table}.{from} to {to}")
+            }
+            Operation::AlterColumnType {
+                table,
+                column,
+                from,
+                to,
+                ..
+            } => {
+                format!("change type of {table}.{column} from {from} to {to}")
+            }
+            Operation::SetNotNull { table, column } => format!("set {table}.{column} NOT NULL"),
+            Operation::DropNotNull { table, column } => format!("allow NULL in {table}.{column}"),
+            Operation::SetDefault {
+                table,
+                column,
+                default,
+                ..
+            } => match default {
+                Some(_) => format!("set default of {table}.{column}"),
+                None => format!("drop default of {table}.{column}"),
+            },
+            Operation::AddIndex {
+                table,
+                column,
+                unique,
+            } => format!(
+                "add {}index on {table}.{column}",
+                if *unique { "unique " } else { "" }
+            ),
+            Operation::DropIndex {
+                table,
+                column,
+                unique,
+            } => format!(
+                "drop {}index on {table}.{column}",
+                if *unique { "unique " } else { "" }
+            ),
+            Operation::DropColumn { table, column } => format!("drop column {table}.{column}"),
+            Operation::DropTable { table } => format!("drop table {table}"),
+        }
+    }
+}
+
+/// An operation together with its classification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedOp {
+    #[serde(flatten)]
+    pub operation: Operation,
+    pub class: OpClass,
+}
+
+/// An ordered list of operations produced by one diff.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub operations: Vec<PlannedOp>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
+
+    /// The most dangerous class in the plan (`Instant` for an empty plan).
+    pub fn class(&self) -> OpClass {
+        self.operations
+            .iter()
+            .map(|o| o.class)
+            .max()
+            .unwrap_or(OpClass::Instant)
+    }
+
+    /// Instant plans run without confirmation; anything else needs `confirm`.
+    pub fn requires_confirmation(&self) -> bool {
+        self.class() > OpClass::Instant
+    }
+
+    /// Compile to SQL, one [`CompiledOp`] per operation.
+    pub fn compile(&self) -> Result<Vec<CompiledOp>> {
+        self.operations
+            .iter()
+            .map(|p| {
+                Ok(CompiledOp {
+                    kind: p.operation.kind().to_string(),
+                    class: p.class,
+                    description: p.operation.description(),
+                    sql: ddl::compile(&p.operation)?,
+                })
+            })
+            .collect()
+    }
+
+    pub fn push(&mut self, operation: Operation, class: OpClass) {
+        self.operations.push(PlannedOp { operation, class });
+    }
+}
+
+/// An operation rendered to SQL: the unit that is journaled and shown in
+/// dry-run responses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledOp {
+    pub kind: String,
+    pub class: OpClass,
+    pub description: String,
+    pub sql: Vec<String>,
+}
+
+/// Diff `old` against `new` (either may be absent: creation / removal).
+///
+/// Fields are matched by their stable `id`; a field without an id (nil) is
+/// matched by name. A matched field whose name differs is a rename, not a
+/// drop + add — that is what keeps the data.
+pub fn diff(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Result<Plan> {
+    let mut plan = Plan::default();
+    match (old, new) {
+        (None, None) => {}
+        (None, Some(new)) => {
+            let table = new.table_name();
+            plan.push(
+                Operation::CreateTable {
+                    table: table.clone(),
+                    columns: new.fields.clone(),
+                },
+                OpClass::Instant,
+            );
+            // The table is brand new and empty: building the indexes is instant.
+            for f in new.fields.iter().filter(|f| f.unique) {
+                plan.push(
+                    Operation::AddIndex {
+                        table: table.clone(),
+                        column: f.name.clone(),
+                        unique: true,
+                    },
+                    OpClass::Instant,
+                );
+            }
+        }
+        (Some(old), None) => plan.push(
+            Operation::DropTable {
+                table: old.table_name(),
+            },
+            OpClass::Destructive,
+        ),
+        (Some(old), Some(new)) => {
+            if old.name != new.name {
+                return Err(Error::validation(
+                    "renaming a collection is not supported yet",
+                ));
+            }
+            diff_fields(&mut plan, old, new)?;
+        }
+    }
+    Ok(plan)
+}
+
+fn diff_fields(plan: &mut Plan, old: &CollectionDef, new: &CollectionDef) -> Result<()> {
+    let table = new.table_name();
+
+    // Match new fields to old ones.
+    let mut matched: Vec<(&FieldDef, &FieldDef)> = Vec::new(); // (old, new)
+    let mut added: Vec<&FieldDef> = Vec::new();
+    for nf in &new.fields {
+        let found = old.fields.iter().find(|of| {
+            if nf.id.is_nil() {
+                of.name == nf.name
+            } else {
+                of.id == nf.id
+            }
+        });
+        match found {
+            Some(of) => matched.push((of, nf)),
+            None => added.push(nf),
+        }
+    }
+    let matched_old: HashSet<&str> = matched.iter().map(|(o, _)| o.name.as_str()).collect();
+
+    // 1. Drops first, so a dropped name can be re-used in the same change.
+    for of in old
+        .fields
+        .iter()
+        .filter(|o| !matched_old.contains(o.name.as_str()))
+    {
+        plan.push(
+            Operation::DropColumn {
+                table: table.clone(),
+                column: of.name.clone(),
+            },
+            OpClass::Destructive,
+        );
+    }
+
+    // 2. Renames. Sequential renames cannot express swaps or chains, so a
+    //    rename onto the (old) name of another kept field is rejected.
+    for (of, nf) in &matched {
+        if of.name != nf.name {
+            if matched_old.contains(nf.name.as_str()) {
+                return Err(Error::conflict(format!(
+                    "cannot rename '{}' to '{}': another field currently has that name",
+                    of.name, nf.name
+                )));
+            }
+            plan.push(
+                Operation::RenameColumn {
+                    table: table.clone(),
+                    from: of.name.clone(),
+                    to: nf.name.clone(),
+                    unique: of.unique,
+                },
+                OpClass::Instant,
+            );
+        }
+    }
+
+    // 3. In-place changes, using the (possibly renamed) new column name.
+    for (of, nf) in &matched {
+        let col = nf.name.clone();
+        let type_changed = of.field_type != nf.field_type;
+        if type_changed {
+            // Fail early if no sane conversion exists.
+            ddl::using_expr(of.field_type, nf.field_type, &col)?;
+            plan.push(
+                Operation::AlterColumnType {
+                    table: table.clone(),
+                    column: col.clone(),
+                    from: of.field_type,
+                    to: nf.field_type,
+                    had_default: of.default.is_some(),
+                    new_default: nf.default.clone(),
+                },
+                OpClass::Rewrite,
+            );
+        }
+        if of.nullable && !nf.nullable {
+            plan.push(
+                Operation::SetNotNull {
+                    table: table.clone(),
+                    column: col.clone(),
+                },
+                OpClass::Rewrite, // full scan to verify, fails if NULLs exist
+            );
+        } else if !of.nullable && nf.nullable {
+            plan.push(
+                Operation::DropNotNull {
+                    table: table.clone(),
+                    column: col.clone(),
+                },
+                OpClass::Instant,
+            );
+        }
+        // A type change already re-installs the default.
+        if !type_changed && of.default != nf.default {
+            plan.push(
+                Operation::SetDefault {
+                    table: table.clone(),
+                    column: col.clone(),
+                    field_type: nf.field_type,
+                    default: nf.default.clone(),
+                },
+                OpClass::Instant,
+            );
+        }
+        if !of.unique && nf.unique {
+            plan.push(
+                Operation::AddIndex {
+                    table: table.clone(),
+                    column: col.clone(),
+                    unique: true,
+                },
+                OpClass::Rewrite, // scans existing rows, fails on duplicates
+            );
+        } else if of.unique && !nf.unique {
+            plan.push(
+                Operation::DropIndex {
+                    table: table.clone(),
+                    column: col.clone(),
+                    unique: true,
+                },
+                OpClass::Instant,
+            );
+        }
+    }
+
+    // 4. New columns.
+    for f in added {
+        // A NOT NULL column without default cannot be added to a populated
+        // table; whether it is populated is unknown here, so be conservative.
+        let class = if !f.nullable && f.default.is_none() {
+            OpClass::Rewrite
+        } else {
+            OpClass::Instant
+        };
+        plan.push(
+            Operation::AddColumn {
+                table: table.clone(),
+                field: f.clone(),
+            },
+            class,
+        );
+        if f.unique {
+            // All-NULL new column: the index cannot see duplicates. With a
+            // constant default every existing row would collide.
+            let class = if f.default.is_none() {
+                OpClass::Instant
+            } else {
+                OpClass::Rewrite
+            };
+            plan.push(
+                Operation::AddIndex {
+                    table: table.clone(),
+                    column: f.name.clone(),
+                    unique: true,
+                },
+                class,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn coll(fields: Vec<FieldDef>) -> CollectionDef {
+        let mut c = CollectionDef::new("post", fields);
+        c.assign_ids();
+        c
+    }
+
+    fn classes(p: &Plan) -> Vec<(&'static str, OpClass)> {
+        p.operations
+            .iter()
+            .map(|o| (o.operation.kind(), o.class))
+            .collect()
+    }
+
+    #[test]
+    fn create_collection_is_instant() {
+        let new = coll(vec![
+            FieldDef::new("title", FieldType::String).not_null(),
+            FieldDef::new("slug", FieldType::String).unique(),
+        ]);
+        let plan = diff(None, Some(&new)).unwrap();
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("create_table", OpClass::Instant),
+                ("add_index", OpClass::Instant)
+            ]
+        );
+        assert_eq!(plan.class(), OpClass::Instant);
+        assert!(!plan.requires_confirmation());
+    }
+
+    #[test]
+    fn drop_table_is_destructive() {
+        let old = coll(vec![]);
+        let plan = diff(Some(&old), None).unwrap();
+        assert_eq!(classes(&plan), vec![("drop_table", OpClass::Destructive)]);
+        assert!(plan.requires_confirmation());
+    }
+
+    #[test]
+    fn add_nullable_column_and_default_column_are_instant() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String)]);
+        let mut new = old.clone();
+        new.fields.push(FieldDef::new("note", FieldType::Text));
+        new.fields.push(
+            FieldDef::new("views", FieldType::Integer)
+                .not_null()
+                .with_default(Value::Int(0)),
+        );
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(plan.class(), OpClass::Instant);
+        assert_eq!(plan.operations.len(), 2);
+    }
+
+    #[test]
+    fn add_not_null_without_default_is_rewrite() {
+        let old = coll(vec![]);
+        let mut new = old.clone();
+        new.fields
+            .push(FieldDef::new("title", FieldType::String).not_null());
+        assert_eq!(
+            diff(Some(&old), Some(&new)).unwrap().class(),
+            OpClass::Rewrite
+        );
+    }
+
+    #[test]
+    fn add_unique_column_is_instant_but_unique_on_existing_is_rewrite() {
+        let old = coll(vec![FieldDef::new("slug", FieldType::String)]);
+        let mut new = old.clone();
+        new.fields
+            .push(FieldDef::new("code", FieldType::String).unique());
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(plan.class(), OpClass::Instant);
+
+        let mut new2 = old.clone();
+        new2.fields[0].unique = true;
+        let plan = diff(Some(&old), Some(&new2)).unwrap();
+        assert_eq!(classes(&plan), vec![("add_index", OpClass::Rewrite)]);
+    }
+
+    #[test]
+    fn rename_by_id_is_instant_and_keeps_data() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String).unique()]);
+        let mut new = old.clone();
+        new.fields[0].name = "headline".into();
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(classes(&plan), vec![("rename_column", OpClass::Instant)]);
+        assert!(matches!(
+            &plan.operations[0].operation,
+            Operation::RenameColumn { from, to, unique: true, .. } if from == "title" && to == "headline"
+        ));
+    }
+
+    #[test]
+    fn different_id_with_new_name_is_drop_plus_add() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String)]);
+        let mut new = old.clone();
+        new.fields[0].id = Uuid::new_v4();
+        new.fields[0].name = "headline".into();
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("drop_column", OpClass::Destructive),
+                ("add_column", OpClass::Instant)
+            ]
+        );
+    }
+
+    #[test]
+    fn nil_id_matches_by_name() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String)]);
+        let new = CollectionDef::new("post", vec![FieldDef::new("title", FieldType::String)]);
+        assert!(diff(Some(&old), Some(&new)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn type_change_is_rewrite_and_not_null_is_rewrite() {
+        let old = coll(vec![FieldDef::new("n", FieldType::Integer)]);
+        let mut new = old.clone();
+        new.fields[0].field_type = FieldType::Bigint;
+        new.fields[0].nullable = false;
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("alter_column_type", OpClass::Rewrite),
+                ("set_not_null", OpClass::Rewrite)
+            ]
+        );
+        assert_eq!(plan.class(), OpClass::Rewrite);
+    }
+
+    #[test]
+    fn unsupported_conversion_is_rejected() {
+        let old = coll(vec![FieldDef::new("u", FieldType::Uuid)]);
+        let mut new = old.clone();
+        new.fields[0].field_type = FieldType::Timestamp;
+        assert!(diff(Some(&old), Some(&new)).is_err());
+    }
+
+    #[test]
+    fn drop_column_is_destructive_and_ordered_first() {
+        let old = coll(vec![
+            FieldDef::new("a", FieldType::String),
+            FieldDef::new("b", FieldType::String),
+        ]);
+        let mut new = old.clone();
+        new.fields.remove(0);
+        new.fields.push(FieldDef::new("c", FieldType::String));
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(plan.operations[0].operation.kind(), "drop_column");
+        assert_eq!(plan.class(), OpClass::Destructive);
+    }
+
+    #[test]
+    fn nullability_default_and_unique_toggles() {
+        let old = coll(vec![
+            FieldDef::new("a", FieldType::String)
+                .not_null()
+                .unique()
+                .with_default(Value::String("x".into())),
+        ]);
+        let mut new = old.clone();
+        new.fields[0].nullable = true;
+        new.fields[0].unique = false;
+        new.fields[0].default = None;
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("drop_not_null", OpClass::Instant),
+                ("set_default", OpClass::Instant),
+                ("drop_index", OpClass::Instant)
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_collisions_are_rejected() {
+        let old = coll(vec![
+            FieldDef::new("a", FieldType::String),
+            FieldDef::new("b", FieldType::String),
+        ]);
+        let mut new = old.clone();
+        new.fields[0].name = "b".into();
+        new.fields[1].name = "a".into(); // swap
+        assert!(diff(Some(&old), Some(&new)).is_err());
+    }
+
+    #[test]
+    fn identical_definitions_produce_empty_plan() {
+        let c = coll(vec![FieldDef::new("a", FieldType::String)]);
+        assert!(diff(Some(&c), Some(&c)).unwrap().is_empty());
+        assert_eq!(Plan::default().class(), OpClass::Instant);
+    }
+
+    #[test]
+    fn class_ordering() {
+        assert!(OpClass::Instant < OpClass::Rewrite && OpClass::Rewrite < OpClass::Destructive);
+    }
+}

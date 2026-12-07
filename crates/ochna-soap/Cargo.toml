@@ -1,0 +1,17 @@
+[package]
+name = "ochna-soap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "SOAP 1.1 / 1.2 adapter for Ochna: WSDL generation, envelope parsing, faults, parity helpers"
+
+[dependencies]
+ochna-schema.workspace = true
+ochna-query.workspace = true
+quick-xml.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

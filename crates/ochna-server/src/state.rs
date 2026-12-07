@@ -5,6 +5,7 @@ use std::sync::Arc;
 use ochna_auth::AuthService;
 use ochna_graphql::{GraphqlOptions, GraphqlService};
 use ochna_schema::SchemaService;
+use ochna_soap::SoapService;
 
 use crate::openapi::OpenApiCache;
 
@@ -14,6 +15,7 @@ pub struct AppState {
     pub auth: AuthService,
     pub openapi: Arc<OpenApiCache>,
     pub graphql: Arc<GraphqlService>,
+    pub soap: Arc<SoapService>,
 }
 
 impl AppState {
@@ -25,12 +27,19 @@ impl AppState {
             auth,
             openapi: Arc::new(OpenApiCache::default()),
             graphql,
+            soap: Arc::new(SoapService::default()),
         }
     }
 
     /// Use these GraphQL options (limits, introspection, playground).
     pub fn with_graphql(mut self, options: GraphqlOptions) -> Self {
         self.graphql = crate::graphql::service(self.schema.clone(), self.auth.clone(), options);
+        self
+    }
+
+    /// Replace the SOAP adapter's configuration.
+    pub fn with_soap(mut self, config: ochna_soap::SoapConfig) -> Self {
+        self.soap = Arc::new(SoapService::new(config));
         self
     }
 }

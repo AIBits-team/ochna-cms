@@ -4,7 +4,8 @@
 and no command line option. Values are read once at startup, so changing one means restarting
 the server. The defaults below were checked against the code:
 `crates/ochna-core/src/config.rs` (database, bind address, node, sync),
-`crates/ochna-server/src/config.rs` (secrets mode, CORS, body limit, first administrator) and
+`crates/ochna-server/src/config.rs` (secrets mode, CORS, body limit, first administrator),
+`crates/ochna-soap/src/config.rs` (SOAP adapter) and
 `crates/ochna-auth/src/config.rs` (tokens, login throttling).
 
 A value that cannot be parsed (for example a non-number where a number is expected) stops the
@@ -92,6 +93,19 @@ omit the password from the URL.
 | `OCHNA_GRAPHQL_INTROSPECTION` | `app_access` | Who may use `__schema` / `__type`: `app_access` (authenticated roles with app access, and admins: those who may read `GET /schema`), `on` (everyone, anonymous included) or `off` (nobody). |
 | `OCHNA_GRAPHQL_PLAYGROUND` | `false` | `1`, `true`, `yes` or `on` (any case) serves a GraphiQL page at `GET /graphql` (loaded from a CDN; for development). Otherwise `GET /graphql` is 404. |
 | `OCHNA_GRAPHQL_INFER_RELATIONS` | `true` | Derive relation fields from `<collection>_id` uuid fields; `0`, `false`, `no` or `off` turns the derivation off. |
+### SOAP adapter
+
+The SOAP endpoint (`POST /soap`, `GET /soap?wsdl`, see [soap.md](soap.md)) is on by default. Parsing limits are checked
+while the request is read, so an oversized or hostile document is refused before it is held in memory. Defaults are in
+`crates/ochna-soap/src/config.rs`. A value that is not valid stops the server at startup.
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `OCHNA_SOAP_ENABLED` | `true` | `false`/`0`/`no` makes `/soap` answer `404 not_found`. REST is unaffected. |
+| `OCHNA_SOAP_ENDPOINT_URL` | derived from the `Host` header of the WSDL request (`http://<host>/soap`) | Absolute `http(s)` URL written into the WSDL as the service address. Set it behind a TLS-terminating proxy or when the public host name differs from `Host`. |
+| `OCHNA_SOAP_MAX_BODY_BYTES` | `1048576` (1 MiB) | Largest SOAP request body; larger ones get a `payload_too_large` fault (HTTP 413). Independent of `OCHNA_BODY_LIMIT_BYTES`, which covers the JSON routes. |
+| `OCHNA_SOAP_MAX_DEPTH` | `64` | Deepest element nesting of a request (the envelope counts). At most 256. |
+| `OCHNA_SOAP_MAX_ELEMENTS` | `50000` | Most elements in one request. |
 
 ### Logging
 

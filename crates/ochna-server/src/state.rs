@@ -22,8 +22,12 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(schema: SchemaService, auth: AuthService) -> Self {
-        let graphql =
-            crate::graphql::service(schema.clone(), auth.clone(), None, GraphqlOptions::default());
+        let graphql = crate::graphql::service(
+            schema.clone(),
+            auth.clone(),
+            None,
+            GraphqlOptions::default(),
+        );
         AppState {
             schema,
             auth,

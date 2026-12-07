@@ -10,7 +10,12 @@ version = 2
 # Fail on yanked crates; vulnerabilities and unmaintained advisories are reported.
 yanked = "deny"
 # Add RUSTSEC ids here only with a written justification and an expiry/review note.
-ignore = []
+ignore = [
+    # chrono is flagged "unmaintained" (informational: there is no known vulnerability). It is a direct
+    # dependency of several workspace crates and also of sqlx-core, so it cannot be dropped quickly.
+    # Review when sqlx stops depending on it or at the latest on 2027-03-01 (migrate to `time` or `jiff`).
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice, no vulnerability; needed by sqlx-core" },
+]
 
 [licenses]
 version = 2

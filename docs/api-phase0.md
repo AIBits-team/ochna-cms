@@ -140,11 +140,22 @@ Optional keys for a **flex** collection (see [flex.md](flex.md)): `"mode": "flex
 collection. Without a configured flex database (`OCHNA_FLEX_DATABASE_URL`) creating a flex collection is
 `422 flex_not_configured`. A flex collection has no table: its plan has no SQL.
 
+Optional **annotations** (Phase 2.5, [ADR-011](adr/011-mcp-server.md)) on the collection and on each field:
+`"description"` (what it holds, at most 2000 characters) and `"agent_hint"` (guidance for AI agents, at most 2000
+characters). Plain text; surrounding whitespace is trimmed and an empty string means "none". They are returned by
+`GET /schema` only when set, appear in OpenAPI (`description`, `x-agent-hint`) and in the MCP `describe_*` tools, and never
+reach DDL.
+
 ### `PATCH /schema/collections/{name}`
 
-Change the settings of a **flex** collection: body `{"infer_attributes": bool, "max_attributes": int}` (at least one key;
-`confirm` as everywhere). Registry-only, `instant`. Lowering `max_attributes` below the number of attributes the collection
-has is `409 conflict`. `422` on a typed collection.
+Change collection metadata. All keys are optional, but at least one is required (`confirm` as everywhere):
+
+- `description`, `agent_hint` (any collection): a string sets the annotation, `null` or `""` clears it.
+- `infer_attributes` (bool), `max_attributes` (int): the settings of a **flex** collection; `422` on a typed collection.
+  Lowering `max_attributes` below the number of attributes the collection has is `409 conflict`.
+
+Registry-only: always `instant`, no SQL (an annotation change is the operation `set_annotations`, a flex settings change
+`set_flex_options`); the schema version still advances so every node picks it up.
 
 ### `POST /schema/collections/{name}/fields`
 
@@ -159,7 +170,9 @@ Add a field. The body is a field object plus the optional `confirm` flag:
 
 ### `PATCH /schema/collections/{name}/fields/{field}`
 
-Change a field. All keys are optional; omitted keys are left unchanged.
+Change a field. All keys are optional; omitted keys are left unchanged. `description` and `agent_hint` set (string) or
+clear (`null`, `""`) the field's annotations; a change of annotations alone is `instant` with no SQL, and annotations
+never change the class of a change that has other parts.
 
 ```json
 { "name": "headline", "type": "bigint", "nullable": false, "unique": true, "default": 5, "confirm": true }

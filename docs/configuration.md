@@ -110,6 +110,20 @@ while the request is read, so an oversized or hostile document is refused before
 | `OCHNA_SOAP_MAX_DEPTH` | `64` | Deepest element nesting of a request (the envelope counts). At most 256. |
 | `OCHNA_SOAP_MAX_ELEMENTS` | `50000` | Most elements in one request. |
 
+### MCP server
+
+The MCP endpoint (`/mcp`, Streamable HTTP, see [mcp.md](mcp.md)) is on by default and read-only. It takes the same bearer
+credentials as REST. Defaults are in `crates/ochna-mcp/src/options.rs`; a value that is not valid stops the server at
+startup. The largest accepted request body is `OCHNA_BODY_LIMIT_BYTES`.
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `OCHNA_MCP_ENABLED` | `true` | `false`/`0`/`no`/`off` removes the `/mcp` route. |
+| `OCHNA_MCP_ALLOW_ANONYMOUS` | `false` | `true` serves requests without a credential with the Public role's permissions (reads only, like anonymous REST). Default: no credential is `401` with `WWW-Authenticate: Bearer`. |
+| `OCHNA_MCP_ALLOWED_HOSTS` | empty (no check) | Comma-separated `Host` values (`host` or `host:port`) accepted on `/mcp`, as DNS-rebinding protection; other hosts are refused. Set it when the server listens on localhost and anonymous access is on. |
+| `OCHNA_MCP_MAX_RESULT_BYTES` | `65536` | Most bytes of one serialised tool result (at least 1024). Larger results are cut (long strings first, then trailing items) and say so with `truncated` and `notes`. |
+| `OCHNA_MCP_MAX_VALUE_CHARS` | `4000` | Longest string value in a `search_items` result before it is cut (at least 64). |
+
 ### Logging
 
 | Variable | Default | Meaning |

@@ -28,6 +28,8 @@ jobs:
       - name: Check out (SHA-256 repository)
         # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
         # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REF: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -51,6 +53,8 @@ jobs:
       - name: Check out (SHA-256 repository)
         # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
         # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REF: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -96,6 +100,8 @@ jobs:
       - name: Check out (SHA-256 repository)
         # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
         # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REF: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -123,6 +129,8 @@ jobs:
       - name: Check out (SHA-256 repository)
         # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
         # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REF: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -148,6 +156,8 @@ jobs:
       - name: Check out (SHA-256 repository)
         # actions/checkout runs `git init` with the SHA-1 object format, so it cannot fetch from
         # this repository (object format sha256): it reports "couldn't find remote ref <sha>".
+        # (jobs with a `defaults.run.working-directory` would otherwise run this in a missing dir)
+        working-directory: ${{ github.workspace }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REF: ${{ github.event.pull_request.head.sha || github.sha }}

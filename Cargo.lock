@@ -941,6 +941,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ochna-auth"
+version = "0.0.1"
+dependencies = [
+ "ochna-core",
+]
+
+[[package]]
 name = "ochna-core"
 version = "0.0.1"
 dependencies = [
@@ -958,6 +965,13 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ochna-query"
+version = "0.0.1"
+dependencies = [
+ "ochna-core",
 ]
 
 [[package]]

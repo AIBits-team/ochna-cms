@@ -192,6 +192,12 @@ describe('client.schema and client.request', () => {
     expect(calls[0]!.body).toEqual({ x: 1 });
   });
 
+  it('request supports PUT (the server replaces role permissions with PUT /roles/{id}/permissions)', async () => {
+    const { client, calls } = setup(() => ({ body: { data: [] } }));
+    await client.request('PUT', '/roles/public/permissions', { body: [] });
+    expect(calls[0]).toMatchObject({ method: 'PUT', path: '/roles/public/permissions', body: [] });
+  });
+
   it('merges client and request headers', async () => {
     const mock = mockFetch(() => ({ body: { data: [] } }));
     const client = createClient({ url: 'http://x.test', fetch: mock.fetch, headers: { 'x-a': '1', 'x-b': '1' } });

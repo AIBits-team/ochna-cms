@@ -21,7 +21,10 @@ impl From<GqlError> for Error {
         Error::new(message).extend_with(move |_, ext| {
             ext.set("code", code.clone());
             ext.set("status", i64::from(status));
-            if let Some(d) = details.as_ref().and_then(|d| Value::from_json(d.clone()).ok()) {
+            if let Some(d) = details
+                .as_ref()
+                .and_then(|d| Value::from_json(d.clone()).ok())
+            {
                 ext.set("details", d);
             }
         })

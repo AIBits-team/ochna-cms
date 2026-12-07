@@ -14,9 +14,9 @@
 //! gains first-class relations, replace [`Relations::derive`] and nothing else
 //! in this crate changes. See ADR-006.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use ochna_schema::{CollectionDef, FieldType, SchemaSnapshot};
+use ochna_schema::{FieldType, SchemaSnapshot};
 
 /// Many-to-one: `source.fk` references `target.id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,26 +51,46 @@ pub struct Relations {
 impl Relations {
     pub fn derive(snapshot: &SchemaSnapshot) -> Relations {
         let mut rel = Relations::default();
+        // GraphQL field names already used on each type: real fields, the
+        // system columns and relations derived so far. A relation whose name
+        // is taken is skipped, so the generated schema is always valid.
+        let mut used: BTreeMap<&str, HashSet<String>> = snapshot
+            .collections
+            .values()
+            .map(|c| {
+                let mut names: HashSet<String> = c.fields.iter().map(|f| f.name.clone()).collect();
+                names.extend(
+                    ochna_schema::ident::SYSTEM_COLUMNS
+                        .iter()
+                        .map(|s| s.to_string()),
+                );
+                (c.name.as_str(), names)
+            })
+            .collect();
         for source in snapshot.collections.values() {
             for f in &source.fields {
                 if f.field_type != FieldType::Uuid {
                     continue;
                 }
-                let Some(target_name) = f.name.strip_suffix("_id").filter(|t| !t.is_empty())
-                else {
+                let Some(target_name) = f.name.strip_suffix("_id").filter(|t| !t.is_empty()) else {
                     continue;
                 };
                 let Some(target) = snapshot.collection(target_name) else {
                     continue;
                 };
-                // A real field of that name wins over a derived one.
-                if source.field(target_name).is_some() {
-                    continue;
-                }
                 let reverse = format!("{}_by_{}", source.name, f.name);
-                if target.field(&reverse).is_some() {
+                // A real field (or an earlier relation) of that name wins.
+                if used[source.name.as_str()].contains(target_name)
+                    || used[target.name.as_str()].contains(&reverse)
+                {
                     continue;
                 }
+                used.get_mut(source.name.as_str())
+                    .expect("source")
+                    .insert(target_name.to_string());
+                used.get_mut(target.name.as_str())
+                    .expect("target")
+                    .insert(reverse.clone());
                 rel.many_to_one
                     .entry(source.name.clone())
                     .or_default()
@@ -103,24 +123,16 @@ impl Relations {
     }
 }
 
-/// Convenience for tests and the parity helper.
-pub fn has_field(c: &CollectionDef, name: &str) -> bool {
-    c.field(name).is_some() || ochna_schema::ident::SYSTEM_COLUMNS.contains(&name)
-}
-
 #[cfg(test)]
 mod tests {
-    use ochna_schema::FieldDef;
+    use ochna_schema::{CollectionDef, FieldDef};
 
     use super::*;
 
     fn coll(name: &str, fields: &[(&str, FieldType)]) -> CollectionDef {
         CollectionDef::new(
             name,
-            fields
-                .iter()
-                .map(|(n, t)| FieldDef::new(*n, *t))
-                .collect(),
+            fields.iter().map(|(n, t)| FieldDef::new(*n, *t)).collect(),
         )
     }
 
@@ -134,9 +146,9 @@ mod tests {
                     "article",
                     &[
                         ("author_id", FieldType::Uuid),
-                        ("editor_id", FieldType::Uuid),       // no `editor` collection
-                        ("category_id", FieldType::String),   // not a uuid
-                        ("owner", FieldType::Uuid),           // not `_id`
+                        ("editor_id", FieldType::Uuid), // no `editor` collection
+                        ("category_id", FieldType::String), // not a uuid
+                        ("owner", FieldType::Uuid),     // not `_id`
                     ],
                 ),
             ],
@@ -144,7 +156,10 @@ mod tests {
         let r = Relations::derive(&snap);
         let m2o = r.m2o_of("article");
         assert_eq!(m2o.len(), 1);
-        assert_eq!((m2o[0].name.as_str(), m2o[0].fk.as_str()), ("author", "author_id"));
+        assert_eq!(
+            (m2o[0].name.as_str(), m2o[0].fk.as_str()),
+            ("author", "author_id")
+        );
         let o2m = r.o2m_of("author");
         assert_eq!(o2m.len(), 1);
         assert_eq!(o2m[0].name, "article_by_author_id");
@@ -159,11 +174,34 @@ mod tests {
                 coll("author", &[]),
                 coll(
                     "article",
-                    &[("author_id", FieldType::Uuid), ("author", FieldType::String)],
+                    &[
+                        ("author_id", FieldType::Uuid),
+                        ("author", FieldType::String),
+                    ],
                 ),
             ],
         );
         assert!(Relations::derive(&snap).m2o_of("article").is_empty());
+    }
+
+    #[test]
+    fn a_taken_name_skips_the_relation() {
+        // `id` collides with the system column, and `author` (the m2o name)
+        // with a collection called `post_by_author_id` having a field `author`... keep it simple:
+        // a collection named like the derived reverse field's owner field.
+        let snap = SchemaSnapshot::new(
+            1,
+            [
+                coll("id", &[]),
+                coll("thing", &[("id_id", FieldType::Uuid)]),
+                coll("author", &[("post_by_author_id", FieldType::String)]),
+                coll("post", &[("author_id", FieldType::Uuid)]),
+            ],
+        );
+        let r = Relations::derive(&snap);
+        assert!(r.m2o_of("thing").is_empty(), "`id` is a system column");
+        assert!(r.o2m_of("author").is_empty(), "taken by a real field");
+        assert!(r.m2o_of("post").is_empty());
     }
 
     #[test]

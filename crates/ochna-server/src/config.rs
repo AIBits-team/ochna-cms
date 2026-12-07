@@ -75,6 +75,8 @@ pub struct ServerOptions {
     pub body_limit: usize,
     /// Created when the database has no users yet.
     pub admin: Option<AdminBootstrap>,
+    /// The GraphQL adapter (`OCHNA_GRAPHQL_*`).
+    pub graphql: ochna_graphql::GraphqlOptions,
 }
 
 impl ServerOptions {
@@ -85,6 +87,7 @@ impl ServerOptions {
             cors: CorsPolicy::None,
             body_limit: DEFAULT_BODY_LIMIT_BYTES,
             admin: None,
+            graphql: ochna_graphql::GraphqlOptions::default(),
         }
     }
 
@@ -155,11 +158,14 @@ impl ServerOptions {
             }
         };
 
+        let graphql = ochna_graphql::GraphqlOptions::from_lookup(&get).map_err(Error::Config)?;
+
         Ok(ServerOptions {
             auth,
             cors,
             body_limit,
             admin,
+            graphql,
         })
     }
 }

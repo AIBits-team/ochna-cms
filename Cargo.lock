@@ -1535,12 +1535,14 @@ dependencies = [
 name = "ochna-server"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "axum",
  "chrono",
  "http-body-util",
  "ochna-auth",
  "ochna-core",
  "ochna-db",
+ "ochna-graphql",
  "ochna-query",
  "ochna-schema",
  "serde",

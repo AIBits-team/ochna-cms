@@ -63,9 +63,13 @@ pub(crate) struct Plan {
 
 impl Plan {
     fn coll(&self, name: &str) -> Result<&CollectionDef, GqlError> {
-        self.snapshot
-            .collection(name)
-            .ok_or_else(|| GqlError::new(404, "unknown_collection", format!("unknown collection '{name}'")))
+        self.snapshot.collection(name).ok_or_else(|| {
+            GqlError::new(
+                404,
+                "unknown_collection",
+                format!("unknown collection '{name}'"),
+            )
+        })
     }
 }
 
@@ -85,11 +89,7 @@ pub fn build(
         snapshot,
     });
     let has_collections = !plan.snapshot.collections.is_empty();
-    let mut b = Schema::build(
-        "Query",
-        has_collections.then_some("Mutation"),
-        None,
-    );
+    let mut b = Schema::build("Query", has_collections.then_some("Mutation"), None);
     for s in scalars() {
         b = b.register(s);
     }
@@ -111,7 +111,11 @@ pub fn build(
     let mut mutation = Object::new("Mutation");
 
     for coll in plan.snapshot.collections.values() {
-        let names = plan.names.get(&coll.name).expect("names for every collection").clone();
+        let names = plan
+            .names
+            .get(&coll.name)
+            .expect("names for every collection")
+            .clone();
         b = register_collection(b, &plan, coll, &names);
         query = query
             .field(get_field(&plan, coll, &names))
@@ -205,15 +209,41 @@ fn register_filters(mut b: SchemaBuilder) -> SchemaBuilder {
         );
         let texty = t == FieldType::String;
         let mut f = InputObject::new(filter_name(t))
-            .description(format!("Operators for {sc} fields. All given operators must match."))
-            .field(op("_eq", TypeRef::named(sc), "Equal (`null` matches NULL)."))
-            .field(op("_neq", TypeRef::named(sc), "Not equal (NULL counts as different)."))
-            .field(op("_null", TypeRef::named(TypeRef::BOOLEAN), "`true`: is NULL; `false`: is not NULL."))
-            .field(op("_nnull", TypeRef::named(TypeRef::BOOLEAN), "`true`: is not NULL; `false`: is NULL."));
+            .description(format!(
+                "Operators for {sc} fields. All given operators must match."
+            ))
+            .field(op(
+                "_eq",
+                TypeRef::named(sc),
+                "Equal (`null` matches NULL).",
+            ))
+            .field(op(
+                "_neq",
+                TypeRef::named(sc),
+                "Not equal (NULL counts as different).",
+            ))
+            .field(op(
+                "_null",
+                TypeRef::named(TypeRef::BOOLEAN),
+                "`true`: is NULL; `false`: is not NULL.",
+            ))
+            .field(op(
+                "_nnull",
+                TypeRef::named(TypeRef::BOOLEAN),
+                "`true`: is not NULL; `false`: is NULL.",
+            ));
         if t != FieldType::Json {
             f = f
-                .field(op("_in", TypeRef::named_nn_list(sc), "Equal to one of (at most 1000 values)."))
-                .field(op("_nin", TypeRef::named_nn_list(sc), "Equal to none of (at most 1000 values)."));
+                .field(op(
+                    "_in",
+                    TypeRef::named_nn_list(sc),
+                    "Equal to one of (at most 1000 values).",
+                ))
+                .field(op(
+                    "_nin",
+                    TypeRef::named_nn_list(sc),
+                    "Equal to none of (at most 1000 values).",
+                ));
         }
         if ordered {
             f = f
@@ -221,19 +251,51 @@ fn register_filters(mut b: SchemaBuilder) -> SchemaBuilder {
                 .field(op("_lte", TypeRef::named(sc), "Less than or equal."))
                 .field(op("_gt", TypeRef::named(sc), "Greater than."))
                 .field(op("_gte", TypeRef::named(sc), "Greater than or equal."))
-                .field(op("_between", TypeRef::named_nn_list(sc), "Between two values, bounds included: `[from, to]`."));
+                .field(op(
+                    "_between",
+                    TypeRef::named_nn_list(sc),
+                    "Between two values, bounds included: `[from, to]`.",
+                ));
         }
         if texty {
             f = f
-                .field(op("_contains", TypeRef::named(sc), "Contains the text (case sensitive)."))
-                .field(op("_icontains", TypeRef::named(sc), "Contains the text (case insensitive)."))
-                .field(op("_starts_with", TypeRef::named(sc), "Starts with (case sensitive)."))
-                .field(op("_istarts_with", TypeRef::named(sc), "Starts with (case insensitive)."))
-                .field(op("_ends_with", TypeRef::named(sc), "Ends with (case sensitive)."))
-                .field(op("_empty", TypeRef::named(TypeRef::BOOLEAN), "`true`: NULL or empty string; `false`: neither."));
+                .field(op(
+                    "_contains",
+                    TypeRef::named(sc),
+                    "Contains the text (case sensitive).",
+                ))
+                .field(op(
+                    "_icontains",
+                    TypeRef::named(sc),
+                    "Contains the text (case insensitive).",
+                ))
+                .field(op(
+                    "_starts_with",
+                    TypeRef::named(sc),
+                    "Starts with (case sensitive).",
+                ))
+                .field(op(
+                    "_istarts_with",
+                    TypeRef::named(sc),
+                    "Starts with (case insensitive).",
+                ))
+                .field(op(
+                    "_ends_with",
+                    TypeRef::named(sc),
+                    "Ends with (case sensitive).",
+                ))
+                .field(op(
+                    "_empty",
+                    TypeRef::named(TypeRef::BOOLEAN),
+                    "`true`: NULL or empty string; `false`: neither.",
+                ));
         }
         if t == FieldType::Json {
-            f = f.field(op("_contains", TypeRef::named(sc), "Contains the JSON value (`@>`)."));
+            f = f.field(op(
+                "_contains",
+                TypeRef::named(sc),
+                "Contains the JSON value (`@>`).",
+            ));
         }
         b = b.register(f);
     }
@@ -253,8 +315,8 @@ fn register_collection(
     n: &CollectionNames,
 ) -> SchemaBuilder {
     // Output object.
-    let mut obj = Object::new(&n.object)
-        .description(format!("An item of the `{}` collection.", coll.name));
+    let mut obj =
+        Object::new(&n.object).description(format!("An item of the `{}` collection.", coll.name));
     for (name, t) in SYSTEM {
         obj = obj.field(scalar_field(name, scalar_name(t), true));
     }
@@ -311,14 +373,25 @@ fn register_collection(
             "Filter on `{}`: the Ochna filter language as a typed input. Several fields are ANDed.",
             coll.name
         ))
-        .field(op("_and", TypeRef::named_nn_list(&n.filter), "All must match."))
-        .field(op("_or", TypeRef::named_nn_list(&n.filter), "At least one must match."))
+        .field(op(
+            "_and",
+            TypeRef::named_nn_list(&n.filter),
+            "All must match.",
+        ))
+        .field(op(
+            "_or",
+            TypeRef::named_nn_list(&n.filter),
+            "At least one must match.",
+        ))
         .field(op("_not", TypeRef::named(&n.filter), "Must not match."));
     for (name, t) in SYSTEM {
         filter = filter.field(InputValue::new(name, TypeRef::named(filter_name(t))));
     }
     for f in &coll.fields {
-        filter = filter.field(InputValue::new(&f.name, TypeRef::named(filter_name(f.field_type))));
+        filter = filter.field(InputValue::new(
+            &f.name,
+            TypeRef::named(filter_name(f.field_type)),
+        ));
     }
     b = b.register(filter);
 
@@ -344,11 +417,17 @@ fn register_collection(
     if !coll.fields.is_empty() {
         for (name, doc) in [
             (&n.create_input, "Data of a new item."),
-            (&n.update_input, "A partial patch: only the given fields change."),
+            (
+                &n.update_input,
+                "A partial patch: only the given fields change.",
+            ),
         ] {
             let mut input = InputObject::new(name).description(doc);
             for f in &coll.fields {
-                input = input.field(InputValue::new(&f.name, TypeRef::named(scalar_name(f.field_type))));
+                input = input.field(InputValue::new(
+                    &f.name,
+                    TypeRef::named(scalar_name(f.field_type)),
+                ));
             }
             b = b.register(input);
         }
@@ -409,9 +488,19 @@ fn fields_for<'a>(
         if n.starts_with("__") {
             continue;
         }
-        if let Some(m) = plan.relations.m2o_of(collection).iter().find(|m| m.name == n) {
+        if let Some(m) = plan
+            .relations
+            .m2o_of(collection)
+            .iter()
+            .find(|m| m.name == n)
+        {
             out.insert(m.fk.clone());
-        } else if plan.relations.o2m_of(collection).iter().any(|o| o.name == n) {
+        } else if plan
+            .relations
+            .o2m_of(collection)
+            .iter()
+            .any(|o| o.name == n)
+        {
             // `id` is already there
         } else {
             out.insert(n.to_string());
@@ -444,7 +533,10 @@ fn list_args(f: Field, n: &CollectionNames) -> Field {
             InputValue::new("limit", TypeRef::named(TypeRef::INT))
                 .description("Items per page: 0 to 1000, default 100."),
         )
-        .argument(InputValue::new("offset", TypeRef::named(TypeRef::INT)).description("Items to skip, default 0."))
+        .argument(
+            InputValue::new("offset", TypeRef::named(TypeRef::INT))
+                .description("Items to skip, default 0."),
+        )
 }
 
 fn get_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Field {
@@ -457,8 +549,9 @@ fn get_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Fie
             let rc = ctx.data::<RequestCtx>()?;
             let id = uuid_arg(&ctx.args, "id")?;
             let fields = fields_for(&plan, &cname, ctx.field().selection_set());
-            let filter = ochna_query::Filter::from_json(&serde_json::json!({ "id": id.to_string() }))
-                .map_err(GqlError::from)?;
+            let filter =
+                ochna_query::Filter::from_json(&serde_json::json!({ "id": id.to_string() }))
+                    .map_err(GqlError::from)?;
             let out = rc
                 .backend
                 .read(
@@ -559,7 +652,9 @@ fn m2o_field(plan: &Arc<Plan>, rel: &ManyToOne, target_object: &str) -> Field {
             match rc.loader.load_one(key).await {
                 Ok(Some(Ok(RelValue::One(Some(r))))) => Ok(Some(FieldValue::owned_any(r))),
                 Ok(Some(Ok(RelValue::One(None)))) | Ok(None) => Ok(None),
-                Ok(Some(Ok(RelValue::Many(_)))) => Err(GqlError::internal("loader returned a page").into()),
+                Ok(Some(Ok(RelValue::Many(_)))) => {
+                    Err(GqlError::internal("loader returned a page").into())
+                }
                 Ok(Some(Err(e))) | Err(e) => Err(Error::from((*e).clone())),
             }
         })
@@ -570,7 +665,7 @@ fn m2o_field(plan: &Arc<Plan>, rel: &ManyToOne, target_object: &str) -> Field {
 fn o2m_field(plan: &Arc<Plan>, rel: &OneToMany, source: &CollectionNames) -> Field {
     let plan = plan.clone();
     let rel = rel.clone();
-    let f = Field::new(&rel.name.clone(), TypeRef::named_nn(&source.page), {
+    let f = Field::new(rel.name.clone(), TypeRef::named_nn(&source.page), {
         let rel = rel.clone();
         move |ctx| {
             let plan = plan.clone();
@@ -635,7 +730,12 @@ fn o2m_field(plan: &Arc<Plan>, rel: &OneToMany, source: &CollectionNames) -> Fie
 
 // --------------------------------------------------------------- mutations
 
-fn add_mutations(mut m: Object, plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Object {
+fn add_mutations(
+    mut m: Object,
+    plan: &Arc<Plan>,
+    coll: &CollectionDef,
+    n: &CollectionNames,
+) -> Object {
     let object = n.object.as_str();
     let has_data = !coll.fields.is_empty();
 
@@ -663,24 +763,34 @@ fn add_mutations(mut m: Object, plan: &Arc<Plan>, coll: &CollectionDef, n: &Coll
         let cname = coll.name.clone();
         let plan = plan.clone();
         m = m.field(
-            Field::new(&n.create_many, TypeRef::named_nn_list_nn(object), move |ctx| {
-                let (cname, plan) = (cname.clone(), plan.clone());
-                FieldFuture::new(async move {
-                    let rc = ctx.data::<RequestCtx>()?;
-                    let coll = plan.coll(&cname)?;
-                    let list = ctx.args.try_get("data")?.list()?;
-                    let items = list
-                        .iter()
-                        .map(|v| item_from(coll, v))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let rows = rc.backend.create(&rc.who, &cname, items).await?;
-                    Ok(Some(FieldValue::list(
-                        rows.into_iter().map(|r| FieldValue::owned_any(Arc::new(r))),
-                    )))
-                })
-            })
-            .description(format!("Create 1 to 1000 `{}` items, all or none.", coll.name))
-            .argument(InputValue::new("data", TypeRef::named_nn_list_nn(&n.create_input))),
+            Field::new(
+                &n.create_many,
+                TypeRef::named_nn_list_nn(object),
+                move |ctx| {
+                    let (cname, plan) = (cname.clone(), plan.clone());
+                    FieldFuture::new(async move {
+                        let rc = ctx.data::<RequestCtx>()?;
+                        let coll = plan.coll(&cname)?;
+                        let list = ctx.args.try_get("data")?.list()?;
+                        let items = list
+                            .iter()
+                            .map(|v| item_from(coll, v))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let rows = rc.backend.create(&rc.who, &cname, items).await?;
+                        Ok(Some(FieldValue::list(
+                            rows.into_iter().map(|r| FieldValue::owned_any(Arc::new(r))),
+                        )))
+                    })
+                },
+            )
+            .description(format!(
+                "Create 1 to 1000 `{}` items, all or none.",
+                coll.name
+            ))
+            .argument(InputValue::new(
+                "data",
+                TypeRef::named_nn_list_nn(&n.create_input),
+            )),
         );
     }
     // update

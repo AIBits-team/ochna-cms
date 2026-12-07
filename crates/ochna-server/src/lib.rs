@@ -9,6 +9,7 @@ pub mod config;
 pub mod enforce;
 pub mod error;
 pub mod extract;
+pub mod graphql;
 pub mod openapi;
 pub mod routes;
 pub mod state;
@@ -119,7 +120,7 @@ impl Node {
 
         let service = SchemaService::start(pool, node_id).await?;
         let sync = sync::spawn(service.clone(), sync_cfg);
-        let state = AppState::new(service.clone(), auth.clone());
+        let state = AppState::new(service.clone(), auth.clone()).with_graphql(opts.graphql.clone());
         let router = routes::router(state, &opts.cors, opts.body_limit);
         Ok(Node {
             service,

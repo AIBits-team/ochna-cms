@@ -48,8 +48,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # TODO: if the server embeds admin/build at compile time, build the admin first
-      # (or provide a placeholder directory) so compilation does not fail.
+      # The server does not embed the admin (it is a separate static site), so no admin build is needed here.
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   rust-test:
@@ -101,8 +100,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          # TODO: add `licenses` once the allow-list in deny.toml is decided.
-          command: check advisories bans sources
+          command: check advisories bans sources licenses
 
   admin:
     name: admin (pnpm)
@@ -116,20 +114,17 @@ jobs:
           # Check out the PR head itself: the synthetic merge ref is created lazily by GitHub
           # and checkout fails when CI starts before it exists.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      # admin/package.json has no "packageManager" field yet, so the pnpm major is set here
-      # (lockfileVersion 9.0 is produced by pnpm 9 and 10).
-      # TODO: add "packageManager" to admin/package.json and drop `version` below.
+      # The pnpm version comes from "packageManager" in admin/package.json.
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          package_json_file: admin/package.json
       - uses: actions/setup-node@v4
         with:
-          # TODO: align with the Node version declared by admin (engines / .nvmrc).
+          # Node 22 is what admin/README.md and infra docs require.
           node-version: 22
           cache: pnpm
           cache-dependency-path: admin/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      # TODO: confirm these script names exist in admin/package.json.
       - run: pnpm run check
       - run: pnpm run lint
       - run: pnpm run test
@@ -140,3 +135,24 @@ jobs:
           path: admin/build
           if-no-files-found: error
           retention-days: 7
+
+  docker:
+    name: docker image (build only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: infra/Dockerfile
+      - uses: docker/setup-buildx-action@v3
+      # Build only (nothing is pushed). The cache keeps repeated runs reasonable.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile
+          push: false
+          tags: ochna-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@10.28.0",
   "description": "Admin UI for Ochna CMS",
   "scripts": {
     "dev": "vite dev",

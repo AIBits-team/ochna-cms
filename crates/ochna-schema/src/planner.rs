@@ -103,6 +103,12 @@ pub enum Operation {
     DropTable {
         table: String,
     },
+    /// Change the settings of a flex collection (registry only, never DDL).
+    SetFlexOptions {
+        collection: String,
+        infer_attributes: bool,
+        max_attributes: u32,
+    },
 }
 
 impl Operation {
@@ -119,6 +125,7 @@ impl Operation {
             Operation::DropIndex { .. } => "drop_index",
             Operation::DropColumn { .. } => "drop_column",
             Operation::DropTable { .. } => "drop_table",
+            Operation::SetFlexOptions { .. } => "set_flex_options",
         }
     }
 
@@ -174,6 +181,14 @@ impl Operation {
             ),
             Operation::DropColumn { table, column } => format!("drop column {table}.{column}"),
             Operation::DropTable { table } => format!("drop table {table}"),
+            Operation::SetFlexOptions {
+                collection,
+                infer_attributes,
+                max_attributes,
+            } => format!(
+                "set flex options of {collection}: infer_attributes={infer_attributes}, \
+                 max_attributes={max_attributes}"
+            ),
         }
     }
 }
@@ -184,6 +199,10 @@ pub struct PlannedOp {
     #[serde(flatten)]
     pub operation: Operation,
     pub class: OpClass,
+    /// The operation changes a flex collection: it only edits the registry and
+    /// the flex attributes, there is no SQL for it in the main database.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flex: bool,
 }
 
 /// An ordered list of operations produced by one diff.
@@ -216,18 +235,38 @@ impl Plan {
         self.operations
             .iter()
             .map(|p| {
+                let (description, sql) = if p.flex {
+                    (
+                        format!("flex, no DDL: {}", p.operation.description()),
+                        Vec::new(),
+                    )
+                } else {
+                    (p.operation.description(), ddl::compile(&p.operation)?)
+                };
                 Ok(CompiledOp {
                     kind: p.operation.kind().to_string(),
                     class: p.class,
-                    description: p.operation.description(),
-                    sql: ddl::compile(&p.operation)?,
+                    description,
+                    sql,
                 })
             })
             .collect()
     }
 
     pub fn push(&mut self, operation: Operation, class: OpClass) {
-        self.operations.push(PlannedOp { operation, class });
+        self.operations.push(PlannedOp {
+            operation,
+            class,
+            flex: false,
+        });
+    }
+
+    /// Mark every operation as flex (registry only, no DDL).
+    fn into_flex(mut self) -> Plan {
+        for op in &mut self.operations {
+            op.flex = true;
+        }
+        self
     }
 }
 
@@ -247,6 +286,36 @@ pub struct CompiledOp {
 /// matched by name. A matched field whose name differs is a rename, not a
 /// drop + add — that is what keeps the data.
 pub fn diff(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Result<Plan> {
+    if let (Some(o), Some(n)) = (old, new)
+        && o.mode != n.mode
+    {
+        return Err(Error::validation(format!(
+            "cannot change the mode of '{}' from {} to {}: moving data between storage modes is not supported yet",
+            o.name, o.mode, n.mode
+        )));
+    }
+    let flex = new.or(old).is_some_and(CollectionDef::is_flex);
+    let mut plan = diff_typed(old, new)?;
+    if flex {
+        plan = plan.into_flex();
+        if let (Some(o), Some(n)) = (old, new)
+            && o.flex != n.flex
+        {
+            plan.operations.push(PlannedOp {
+                operation: Operation::SetFlexOptions {
+                    collection: n.name.clone(),
+                    infer_attributes: n.flex.infer_attributes,
+                    max_attributes: n.flex.max_attributes,
+                },
+                class: OpClass::Instant,
+                flex: true,
+            });
+        }
+    }
+    Ok(plan)
+}
+
+fn diff_typed(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Result<Plan> {
     let mut plan = Plan::default();
     match (old, new) {
         (None, None) => {}

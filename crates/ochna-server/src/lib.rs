@@ -9,6 +9,7 @@ pub mod config;
 pub mod enforce;
 pub mod error;
 pub mod extract;
+pub mod flex;
 pub mod graphql;
 pub mod openapi;
 pub mod routes;
@@ -118,9 +119,22 @@ impl Node {
             }))
         };
 
-        let service = SchemaService::start(pool, node_id).await?;
+        // The flex database is opened only when configured.
+        let flex = match &opts.flex {
+            Some(cfg) => Some(flex::FlexRuntime::connect(cfg).await?),
+            None => None,
+        };
+        let mut service = SchemaService::start(pool, node_id).await?;
+        if let Some(flex) = &flex {
+            // Create what a previous, interrupted mirror left out.
+            if let Err(e) = flex.reconcile(&service.snapshot()).await {
+                tracing::error!(error = %e, "reconciling flex collections failed");
+            }
+            service = service.with_flex_hook(flex.clone());
+        }
         let sync = sync::spawn(service.clone(), sync_cfg);
         let state = AppState::new(service.clone(), auth.clone())
+            .with_flex(flex)
             .with_graphql(opts.graphql.clone())
             .with_soap(opts.soap.clone());
         let router = routes::router(state, &opts.cors, opts.body_limit);

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use arc_swap::ArcSwap;
 use ochna_core::{Error, Result};
-use serde::{Serialize, Serializer, ser::SerializeStruct};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use uuid::Uuid;
 
 use crate::{field::FieldDef, ident};
@@ -13,12 +13,97 @@ use crate::{field::FieldDef, ident};
 /// far below to keep rows and registry sane).
 pub const MAX_FIELDS: usize = 256;
 
+/// Upper bound a flex collection's `max_attributes` can be set to.
+pub const FLEX_MAX_ATTRIBUTES_LIMIT: u32 = 1000;
+
+/// Attributes a flex collection may have unless `max_attributes` says otherwise
+/// (declared and inferred ones together; same as [`MAX_FIELDS`] for typed).
+pub const DEFAULT_FLEX_MAX_ATTRIBUTES: u32 = 256;
+
+/// How a collection stores its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CollectionMode {
+    /// One physical table `c_<name>` per collection (ADR-001).
+    #[default]
+    Typed,
+    /// Schema-flexible: entity-attribute-value rows in the flex database
+    /// (ADR-008). No DDL; fields are mirrored as flex attributes.
+    Flex,
+}
+
+impl CollectionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CollectionMode::Typed => "typed",
+            CollectionMode::Flex => "flex",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "typed" => Ok(CollectionMode::Typed),
+            "flex" => Ok(CollectionMode::Flex),
+            other => Err(Error::validation(format!(
+                "unknown collection mode '{other}' (expected 'typed' or 'flex')"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for CollectionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Settings that only exist on flex collections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlexSettings {
+    /// A write that names an unknown attribute defines it from the value
+    /// (otherwise unknown fields are rejected like in a typed collection).
+    pub infer_attributes: bool,
+    /// Most attributes (declared + inferred) the collection may have.
+    pub max_attributes: u32,
+}
+
+impl Default for FlexSettings {
+    fn default() -> Self {
+        FlexSettings {
+            infer_attributes: false,
+            max_attributes: DEFAULT_FLEX_MAX_ATTRIBUTES,
+        }
+    }
+}
+
 /// A user-defined collection (data model).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+///
+/// Serialised as `{id, name, mode, fields}`; a flex collection also carries
+/// `infer_attributes` and `max_attributes`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CollectionDef {
     pub id: Uuid,
     pub name: String,
+    pub mode: CollectionMode,
+    /// Only meaningful (and only serialised) when `mode` is `Flex`.
+    pub flex: FlexSettings,
     pub fields: Vec<FieldDef>,
+}
+
+impl Serialize for CollectionDef {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let flex = self.mode == CollectionMode::Flex;
+        let mut st = s.serialize_struct("CollectionDef", if flex { 6 } else { 4 })?;
+        st.serialize_field("id", &self.id)?;
+        st.serialize_field("name", &self.name)?;
+        st.serialize_field("mode", &self.mode)?;
+        if flex {
+            st.serialize_field("infer_attributes", &self.flex.infer_attributes)?;
+            st.serialize_field("max_attributes", &self.flex.max_attributes)?;
+        }
+        st.serialize_field("fields", &self.fields)?;
+        st.end()
+    }
 }
 
 impl CollectionDef {
@@ -26,7 +111,30 @@ impl CollectionDef {
         CollectionDef {
             id: Uuid::nil(),
             name: name.into(),
+            mode: CollectionMode::Typed,
+            flex: FlexSettings::default(),
             fields,
+        }
+    }
+
+    /// A flex collection (no table; stored in the EAV engine, ADR-008).
+    pub fn new_flex(name: impl Into<String>, fields: Vec<FieldDef>, flex: FlexSettings) -> Self {
+        CollectionDef {
+            mode: CollectionMode::Flex,
+            flex,
+            ..CollectionDef::new(name, fields)
+        }
+    }
+
+    pub fn is_flex(&self) -> bool {
+        self.mode == CollectionMode::Flex
+    }
+
+    /// Most fields (attributes) this collection may have.
+    pub fn max_fields(&self) -> usize {
+        match self.mode {
+            CollectionMode::Typed => MAX_FIELDS,
+            CollectionMode::Flex => self.flex.max_attributes as usize,
         }
     }
 
@@ -42,10 +150,31 @@ impl CollectionDef {
     /// Validate the whole definition: names, defaults, duplicates.
     pub fn validate(&self) -> Result<()> {
         ident::validate_collection_name(&self.name)?;
-        if self.fields.len() > MAX_FIELDS {
-            return Err(Error::validation(format!(
-                "a collection can have at most {MAX_FIELDS} fields"
-            )));
+        if self.mode == CollectionMode::Flex {
+            if self.flex.max_attributes == 0 || self.flex.max_attributes > FLEX_MAX_ATTRIBUTES_LIMIT
+            {
+                return Err(Error::validation(format!(
+                    "max_attributes must be between 1 and {FLEX_MAX_ATTRIBUTES_LIMIT}"
+                )));
+            }
+            if let Some(f) = self.fields.iter().find(|f| f.unique) {
+                return Err(Error::validation(format!(
+                    "field '{}': flex collections do not support unique fields",
+                    f.name
+                )));
+            }
+        }
+        if self.fields.len() > self.max_fields() {
+            return Err(Error::validation(match self.mode {
+                CollectionMode::Typed => {
+                    format!("a collection can have at most {MAX_FIELDS} fields")
+                }
+                CollectionMode::Flex => format!(
+                    "a flex collection with max_attributes {} cannot declare {} fields",
+                    self.flex.max_attributes,
+                    self.fields.len()
+                ),
+            }));
         }
         let mut seen = std::collections::HashSet::new();
         for f in &self.fields {

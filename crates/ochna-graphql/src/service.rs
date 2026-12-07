@@ -8,6 +8,7 @@ use ochna_auth::Accountability;
 use crate::{
     backend::{Backend, GqlError},
     error::{ensure_codes, server_error},
+    limits,
     loader::RelLoader,
     options::GraphqlOptions,
     schema,
@@ -76,6 +77,22 @@ impl GraphqlService {
             Ok(s) => s,
             Err(e) => return Response::from_errors(vec![server_error(e)]),
         };
+        // Parse once, check the limits on the document, and hand the parsed
+        // document to the engine (which would otherwise walk it unchecked).
+        let mut request = request;
+        let variables = request.variables.clone();
+        match request.parsed_query() {
+            Ok(doc) => {
+                if let Err(e) = limits::check(doc, &variables, &self.options, &who) {
+                    return Response::from_errors(vec![server_error(e)]);
+                }
+            }
+            Err(e) => {
+                let mut errors = vec![e];
+                ensure_codes(&mut errors);
+                return Response::from_errors(errors);
+            }
+        }
         let loader = schema::new_loader(RelLoader {
             backend: self.backend.clone(),
             who: who.clone(),

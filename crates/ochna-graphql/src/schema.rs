@@ -39,7 +39,6 @@ use serde_json::Value as Json;
 use crate::{
     backend::{GqlError, ReadParams},
     input::{self, filter_arg, filter_json_arg, item_from, page_args, sort_arg, uuid_arg},
-    limits::Limits,
     loader::{ListShape, Page, RelKey, RelLoader, RelValue},
     names::{CollectionNames, Names},
     options::{GraphqlOptions, Introspection},
@@ -126,11 +125,7 @@ pub fn build(
     if has_collections {
         b = b.register(mutation);
     }
-    b = b
-        .extension(Limits {
-            options: options.clone(),
-        })
-        .extension(crate::error::FieldErrors);
+    b = b.extension(crate::error::FieldErrors);
     if options.introspection == Introspection::Off {
         b = b.disable_introspection();
     }

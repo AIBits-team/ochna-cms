@@ -205,6 +205,9 @@ async fn graphql(
             .await;
         }
     };
+    if request.query.trim().is_empty() {
+        return error_response(ApiError::BadRequest("the request has no query".into())).await;
+    }
     let response = st.graphql.execute(who, request).await;
     Json(response).into_response()
 }

@@ -295,7 +295,97 @@ fn item_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
     );
 }
 
+/// `GET /items/{name}/{id}/revisions`.
+fn revision_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
+    let name = &c.name;
+    paths.insert(
+        format!("/items/{name}/{{id}}/revisions"),
+        json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+            "get": {
+                "operationId": format!("revisions_{name}"),
+                "summary": format!("Revisions of one {name} item, newest first"),
+                "description": "Needs read permission on the item (administrators also see revisions of deleted items). Data and delta are limited to the fields the caller may read.",
+                "tags": [name],
+                "parameters": paging_params(),
+                "responses": {
+                    "200": { "description": "revisions", "content": json_content(list_of(schema_ref("Revision"))) },
+                    "400": error_response("invalid query"),
+                    "401": error_response("authentication required"),
+                    "403": error_response("forbidden"),
+                    "404": error_response("item not found or not visible"),
+                },
+            },
+        }),
+    );
+}
+
+fn paging_params() -> Value {
+    json!([
+        { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 100 } },
+        { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+        { "name": "meta", "in": "query", "description": "`total_count` adds meta.total_count", "schema": { "type": "string" } },
+    ])
+}
+
+fn list_of(item: Value) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "data": { "type": "array", "items": item },
+            "meta": { "type": "object", "properties": { "total_count": { "type": "integer" } } },
+        },
+        "required": ["data"],
+    })
+}
+
+/// `/activity` and `/revisions/{id}` (administrators).
+fn audit_paths(paths: &mut Map<String, Value>) {
+    let mut params = vec![
+        json!({ "name": "collection", "in": "query", "description": "collection name; `$schema` for schema changes", "schema": { "type": "string" } }),
+        json!({ "name": "item", "in": "query", "description": "item key (with `collection`)", "schema": { "type": "string" } }),
+        json!({ "name": "actor", "in": "query", "description": "actor id", "schema": { "type": "string", "format": "uuid" } }),
+        json!({ "name": "actor_kind", "in": "query", "schema": { "type": "string", "enum": ["user", "agent", "token", "anonymous", "system"] } }),
+        json!({ "name": "action", "in": "query", "description": "exact action (`item.update`) or a prefix ending in `.*` (`item.*`)", "schema": { "type": "string" } }),
+        json!({ "name": "change_set", "in": "query", "schema": { "type": "string", "format": "uuid" } }),
+        json!({ "name": "since", "in": "query", "description": "RFC 3339, inclusive", "schema": { "type": "string", "format": "date-time" } }),
+        json!({ "name": "until", "in": "query", "description": "RFC 3339, exclusive", "schema": { "type": "string", "format": "date-time" } }),
+    ];
+    if let Value::Array(p) = paging_params() {
+        params.extend(p);
+    }
+    paths.insert(
+        "/activity".into(),
+        json!({ "get": {
+            "operationId": "list_activity", "summary": "The activity log, newest first (administrators)", "tags": ["audit"],
+            "parameters": params,
+            "responses": {
+                "200": { "description": "activities", "content": json_content(list_of(schema_ref("Activity"))) },
+                "400": error_response("invalid query"),
+                "401": error_response("authentication required"),
+                "403": error_response("administrator access is required"),
+            },
+        } }),
+    );
+    paths.insert(
+        "/revisions/{id}".into(),
+        json!({ "get": {
+            "operationId": "get_revision", "summary": "One revision (administrators)", "tags": ["audit"],
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "format": "int64" } }],
+            "responses": {
+                "200": { "description": "the revision", "content": json_content(json!({
+                    "type": "object", "properties": { "data": schema_ref("Revision") }, "required": ["data"],
+                })) },
+                "401": error_response("authentication required"),
+                "403": error_response("administrator access is required"),
+                "404": error_response("not found"),
+            },
+        } }),
+    );
+}
+
 fn fixed_paths(paths: &mut Map<String, Value>) {
+    audit_paths(paths);
     let token_pair_ok = json!({ "description": "tokens", "content": json_content(json!({
         "type": "object",
         "properties": { "data": schema_ref("TokenPair") },
@@ -376,6 +466,53 @@ fn fixed_paths(paths: &mut Map<String, Value>) {
 }
 
 fn fixed_schemas(schemas: &mut Map<String, Value>) {
+    let actor = json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string", "enum": ["user", "agent", "token", "anonymous", "system"] },
+            "id": { "type": "string", "format": "uuid" },
+            "on_behalf_of": { "type": ["string", "null"], "format": "uuid" },
+        },
+        "required": ["kind", "id", "on_behalf_of"],
+    });
+    schemas.insert(
+        "Activity".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer", "format": "int64" },
+                "at": { "type": "string", "format": "date-time" },
+                "actor": actor,
+                "action": { "type": "string", "examples": ["item.update"] },
+                "collection": { "type": ["string", "null"] },
+                "item": { "type": ["string", "null"] },
+                "change_set_id": { "type": ["string", "null"], "format": "uuid" },
+                "ip": { "type": ["string", "null"] },
+                "summary": { "type": "object" },
+                "revision_id": { "type": ["integer", "null"], "format": "int64" },
+            },
+            "required": ["id", "at", "actor", "action", "summary"],
+        }),
+    );
+    schemas.insert(
+        "Revision".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer", "format": "int64" },
+                "activity_id": { "type": "integer", "format": "int64" },
+                "collection": { "type": "string" },
+                "item": { "type": "string" },
+                "version": { "type": "integer", "minimum": 1 },
+                "data": { "type": ["object", "null"], "description": "the item after the write; null for a delete" },
+                "delta": { "type": ["object", "null"], "description": "the fields that changed" },
+                "at": { "type": "string", "format": "date-time" },
+                "action": { "type": "string" },
+                "actor": actor,
+            },
+            "required": ["id", "activity_id", "collection", "item", "version", "at", "action", "actor"],
+        }),
+    );
     schemas.insert(
         "Error".into(),
         json!({
@@ -433,6 +570,7 @@ pub fn build(snapshot: &SchemaSnapshot) -> Value {
     fixed_schemas(&mut schemas);
     for c in snapshot.collections.values() {
         item_paths(c, &mut paths);
+        revision_paths(c, &mut paths);
         for (name, schema) in collection_schemas(c) {
             schemas.insert(name, schema);
         }
@@ -529,6 +667,10 @@ mod tests {
             json!(["id", "created_at", "updated_at"])
         );
         assert!(s["Error"].is_object());
+        assert!(s["Activity"].is_object() && s["Revision"].is_object());
+        assert!(doc["paths"]["/activity"]["get"].is_object());
+        assert!(doc["paths"]["/revisions/{id}"]["get"].is_object());
+        assert!(doc["paths"]["/items/article/{id}/revisions"]["get"].is_object());
         assert!(doc["components"]["securitySchemes"]["bearerAuth"].is_object());
     }
 

@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use axum::http::StatusCode;
+use ochna_audit::AuditService;
 use ochna_auth::{Accountability, Action, AuthService, PolicySnapshot, ResolvedPermission};
 use ochna_query::{
     CreateOp, DeleteOp, FieldSelector, Filter, Operation, Output, QueryError, ReadOp, Record,
@@ -21,7 +22,10 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::error::ApiError;
+use crate::{
+    audit::{ItemWrite, record_items},
+    error::ApiError,
+};
 
 /// System columns a client may never set.
 pub const RESERVED_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
@@ -41,6 +45,7 @@ pub struct ReadParams {
 pub struct Enforcer {
     schema: SchemaService,
     auth: AuthService,
+    audit: AuditService,
 }
 
 /// Everything resolved for one operation.
@@ -53,7 +58,12 @@ struct Ctx {
 
 impl Enforcer {
     pub fn new(schema: SchemaService, auth: AuthService) -> Self {
-        Enforcer { schema, auth }
+        let audit = AuditService::new(schema.pool().clone());
+        Enforcer {
+            schema,
+            auth,
+            audit,
+        }
     }
 
     /// Check that the caller may attempt `action` on `collection` at all
@@ -178,6 +188,14 @@ impl Enforcer {
         op: Operation,
     ) -> Result<Output, ApiError> {
         let cx = self.prepare(who, collection, action)?;
+        // Fields this write sets, for the activity log's delta.
+        let mut touched: Vec<String> = match &op {
+            Operation::Update(u) => u.patch.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        touched.extend(cx.scope.presets.keys().cloned());
+        touched.sort();
+        touched.dedup();
         let mut tx = self.schema.pool().begin().await.map_err(db_error)?;
         let out = execute_in(&mut tx, &cx.snapshot, op, cx.scope.clone(), cx.vars.clone())
             .await
@@ -191,6 +209,23 @@ impl Enforcer {
                     CheckError::Query(q) => map_query(who, q),
                     CheckError::Api(a) => a,
                 })?;
+        }
+        if !out.rows.is_empty() {
+            let ids = row_ids(&out.rows)?;
+            record_items(
+                &self.audit,
+                &mut tx,
+                &cx.snapshot,
+                &cx.vars,
+                ItemWrite {
+                    who,
+                    collection,
+                    action,
+                    ids: &ids,
+                    touched,
+                },
+            )
+            .await?;
         }
         // Dropping `tx` on any error above rolls everything back.
         tx.commit().await.map_err(db_error)?;

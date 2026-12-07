@@ -14,4 +14,6 @@ pub mod sync;
 pub use field::{FieldDef, FieldType};
 pub use model::{CollectionDef, SchemaHandle, SchemaSnapshot};
 pub use planner::{CompiledOp, OpClass, Operation, Plan, PlannedOp};
-pub use service::{ApplyOptions, Change, ChangeReport, FieldPatch, SchemaService};
+pub use service::{
+    ApplyHook, ApplyOptions, Change, ChangeReport, FieldPatch, NoHook, SchemaService,
+};

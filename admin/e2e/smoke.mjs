@@ -321,6 +321,29 @@ await step('API tokens: secret shown once with copy, then revoke', async () => {
   await page.getByTestId('token-row').getByText('revoked').waitFor();
 });
 
+await step('agents: create, pause/resume, issue and revoke a token', async () => {
+  await page.getByRole('link', { name: 'Agents' }).click();
+  await page.getByTestId('new-agent').click();
+  await page.getByLabel('Name').fill('Newsletter bot');
+  await page.getByLabel('Autonomy level').selectOption('edit');
+  await page.getByTestId('save-agent').click();
+  const row = page.getByTestId('agent-row').filter({ hasText: 'Newsletter bot' });
+  await row.locator('.tag', { hasText: 'edit' }).waitFor();
+  await row.getByRole('button', { name: 'Pause agent Newsletter bot' }).click();
+  await row.getByText('paused').waitFor();
+  await row.getByRole('button', { name: 'Resume agent Newsletter bot' }).click();
+  await row.locator('.tag', { hasText: 'active' }).waitFor();
+  await row.getByRole('button', { name: 'Tokens of agent Newsletter bot' }).click();
+  await page.getByTestId('agent-tokens').getByLabel('Name').fill('nightly');
+  await page.getByTestId('issue-agent-token').click();
+  const secret = await page.getByTestId('agent-token-secret').innerText();
+  expect(/^ochna_agt_[a-z0-9]{40}$/.test(secret), `agent secret: ${secret}`);
+  await shot('10-agent-token');
+  await page.getByRole('button', { name: 'Revoke token nightly' }).click();
+  await page.getByRole('button', { name: 'Revoke token', exact: true }).click();
+  await page.getByTestId('agent-token-row').getByText('revoked').waitFor();
+});
+
 await step('data model page and the collection builder still work behind auth', async () => {
   await page.getByRole('link', { name: 'Data model' }).click();
   await page.getByTestId('collection').first().waitFor();

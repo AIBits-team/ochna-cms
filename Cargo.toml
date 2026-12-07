@@ -10,6 +10,7 @@ members = [
     "crates/ochna-graphql",
     "crates/ochna-soap",
     "crates/ochna-flex",
+    "conformance",
 ]
 
 [workspace.package]

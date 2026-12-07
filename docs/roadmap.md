@@ -66,6 +66,15 @@ database, with a versioned attribute registry, typed value tables, a JSONB proje
 PostgreSQL and a benchmark; collections have a `mode` (`typed` | `flex`) and flex collections are served through REST, GraphQL, SOAP and
 OpenAPI with the same permission semantics. Still to do: hybrid collections, promotion of a flex field to a typed column, entity change events and the gRPC `ochna.flex.v1` service.
 
+## Phase 2.5 - Agent foundations
+
+Groundwork for agents that work on content safely: every agent write becomes a reviewable change set with a stored inverse.
+
+- Revisions and activity log (`ochna-audit`): to do.
+- Agent accounts (done, [ADR-010](adr/010-agent-principals.md)): agents in `ochna-auth` with an owner, an optional cap role (effective permissions are owner role intersected with the cap), an autonomy level (`suggest` < `draft` < `edit` < `publish`), pause/resume and short-lived `ochna_agt_` tokens; admin REST endpoints and an Agents page in the admin. Budgets are stored but not enforced yet.
+- MCP server (`ochna-mcp`): to do.
+- Change sets (`ochna-changeset`): to do.
+
 ## Phase 3 - Content, publishing, AI panel (months 5-8)
 
 Content workflows and publishing, an AI/agent panel in the admin, and resilience work.

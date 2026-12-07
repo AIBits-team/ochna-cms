@@ -360,8 +360,17 @@ async fn admin_owned_agents_are_not_admins() {
         .await;
     let (_, secret) = token(&env, b["data"]["id"].as_str().unwrap()).await;
     let bot = Client::bearer(&env.node, &secret);
-    assert_eq!(bot.get("/roles").await.0, StatusCode::OK);
+    let (s, b) = bot.get("/items/article").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["data"][0].get("secret").is_some(), "unrestricted: {b}");
+    let (_, me) = bot.get("/users/me").await;
+    assert_eq!(me["data"]["admin"], true);
+    // ... but it cannot manage agents, identities, permissions or tokens
     let (s, b) = bot.get("/agents").await;
     assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "forbidden"));
+    assert_eq!(bot.get("/roles").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(bot.get("/users").await.0, StatusCode::FORBIDDEN);
+    let (s, _) = bot.post("/tokens", json!({"name": "escape"})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
     env.cleanup().await;
 }

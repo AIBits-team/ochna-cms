@@ -65,8 +65,11 @@ A cap of `None` on a non-admin owner adds no restriction (the owner's role only)
 
 **Never admin by accident.** An agent is an administrator (unrestricted, admin endpoints)
 only when **both** the owner's role and the cap role have `admin_access`. Its `app_access` is
-likewise the intersection. Even then an agent cannot manage agents or mint agent tokens:
-the agent endpoints refuse agent callers.
+likewise the intersection. Even then an agent is refused (`403`) on the endpoints that
+manage identities and permissions: `/agents/**`, `/roles/**` (with permissions), `/users/**`
+and `/tokens/**`. An agent therefore cannot change who may do what, mint a user API token
+that escapes its cap and its attribution, or manage agents; permission changes always need
+a person.
 
 **Administration.** Agents are managed by administrators only, over `GET/POST /agents`,
 `GET/PATCH/DELETE /agents/{id}`, `POST /agents/{id}/pause|resume`,

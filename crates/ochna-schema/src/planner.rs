@@ -525,6 +525,7 @@ fn diff_fields(plan: &mut Plan, old: &CollectionDef, new: &CollectionDef) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::FlexSettings;
     use uuid::Uuid;
 
     fn coll(fields: Vec<FieldDef>) -> CollectionDef {
@@ -723,6 +724,74 @@ mod tests {
         let c = coll(vec![FieldDef::new("a", FieldType::String)]);
         assert!(diff(Some(&c), Some(&c)).unwrap().is_empty());
         assert_eq!(Plan::default().class(), OpClass::Instant);
+    }
+
+    fn flex_coll(fields: Vec<FieldDef>) -> CollectionDef {
+        let mut c = CollectionDef::new_flex("post", fields, FlexSettings::default());
+        c.assign_ids();
+        c
+    }
+
+    #[test]
+    fn flex_collections_plan_registry_only_operations() {
+        let new = flex_coll(vec![FieldDef::new("title", FieldType::String).not_null()]);
+        let plan = diff(None, Some(&new)).unwrap();
+        assert!(!plan.is_empty());
+        assert!(plan.operations.iter().all(|o| o.flex));
+        // compiled: described as flex, no SQL anywhere
+        let compiled = plan.compile().unwrap();
+        for op in &compiled {
+            assert!(op.sql.is_empty(), "{op:?}");
+            assert!(op.description.starts_with("flex, no DDL"), "{op:?}");
+        }
+        // typed plans are untouched
+        let typed = diff(
+            None,
+            Some(&coll(vec![FieldDef::new("t", FieldType::String)])),
+        )
+        .unwrap();
+        assert!(typed.operations.iter().all(|o| !o.flex));
+        assert!(typed.compile().unwrap().iter().all(|o| !o.sql.is_empty()));
+    }
+
+    #[test]
+    fn flex_field_changes_keep_their_classes() {
+        let old = flex_coll(vec![FieldDef::new("n", FieldType::Integer)]);
+        let mut new = old.clone();
+        new.fields[0].field_type = FieldType::Bigint;
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(
+            plan.class(),
+            OpClass::Rewrite,
+            "a conversion needs confirmation"
+        );
+        let mut new = old.clone();
+        new.fields.clear();
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(plan.class(), OpClass::Destructive);
+        assert!(plan.operations.iter().all(|o| o.flex));
+    }
+
+    #[test]
+    fn flex_settings_are_a_registry_only_operation() {
+        let old = flex_coll(vec![]);
+        let mut new = old.clone();
+        new.flex.infer_attributes = true;
+        new.flex.max_attributes = 10;
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert_eq!(classes(&plan), vec![("set_flex_options", OpClass::Instant)]);
+        assert!(plan.operations[0].flex);
+        assert!(plan.compile().unwrap()[0].sql.is_empty());
+        assert!(diff(Some(&old), Some(&old)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_mode_of_a_collection_cannot_change() {
+        let typed = coll(vec![FieldDef::new("a", FieldType::String)]);
+        let mut flex = typed.clone();
+        flex.mode = crate::model::CollectionMode::Flex;
+        assert!(diff(Some(&typed), Some(&flex)).is_err());
+        assert!(diff(Some(&flex), Some(&typed)).is_err());
     }
 
     #[test]

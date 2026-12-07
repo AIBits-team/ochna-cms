@@ -1,0 +1,16 @@
+# Architecture Decision Records
+
+ADRs capture significant architectural decisions: the context, the decision, and its
+consequences. They are numbered, short, and immutable once accepted; a later ADR
+supersedes an earlier one rather than rewriting it.
+
+| ADR | Title | Status |
+| --- | ----- | ------ |
+| [001](001-storage-modes.md) | Storage modes: typed tables, Flex EAV, hybrid | Proposed |
+| [002](002-schema-registry-and-snapshots.md) | Schema registry as source of truth, immutable snapshots | Proposed |
+| [003](003-operation-ir-and-protocol-adapters.md) | Canonical Operation IR, protocol adapters, single enforcement point | Proposed |
+| [004](004-single-binary-service-roles.md) | One binary with service roles | Proposed |
+| [005](005-svelte-spa-admin.md) | Svelte 5 + SvelteKit static SPA admin embedded in the binary | Proposed |
+
+Start a new ADR by copying [template.md](template.md) to the next free number. See
+[CONTRIBUTING.md](../../CONTRIBUTING.md#adr-and-rfc-process) for the process.

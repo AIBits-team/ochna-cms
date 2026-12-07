@@ -1,0 +1,53 @@
+name: Nightly
+
+on:
+  schedule:
+    # 02:30 UTC daily.
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# This workflow is a PLACEHOLDER. Only the advisory scan is real; the benchmark and
+# fuzz jobs are stubs that document what is intended (see docs/roadmap.md).
+
+jobs:
+  advisories:
+    name: dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Advisories change independently of our code, so scan daily.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
+  benchmarks:
+    name: benchmarks (placeholder)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: TODO benchmarks
+        run: |
+          echo "TODO: benchmarks are not implemented yet."
+          echo "TODO: decide the harness (criterion / divan) and the scenarios:"
+          echo "  - Operation IR execution per protocol adapter"
+          echo "  - SchemaSnapshot swap and LISTEN/NOTIFY invalidation latency (Phase 0 gate: <1s on two nodes)"
+          echo "  - Load test targets for the Phase 4 gate"
+          echo "TODO: store results and compare against a baseline (e.g. benchmark-action) before failing builds."
+
+  fuzzing:
+    name: fuzzing (placeholder)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: TODO fuzzing
+        run: |
+          echo "TODO: fuzzing is not implemented yet."
+          echo "TODO: add cargo-fuzz targets under crates/*/fuzz and run them time-boxed here."
+          echo "TODO: candidate targets: REST/GraphQL/SOAP request parsers, schema definition parsing, permission rule evaluation."
+          echo "TODO: persist the corpus between runs (actions/cache) and upload crashing inputs as artifacts."

@@ -1,0 +1,478 @@
+//! The schema service: applies schema changes transactionally and keeps this
+//! node's [`SchemaSnapshot`] fresh.
+//!
+//! One schema change = ONE database transaction containing, in order:
+//!
+//! 1. `SET LOCAL lock_timeout = '2s'`
+//! 2. `pg_advisory_xact_lock` (single writer for DDL across all nodes)
+//! 3. re-read the affected collection from the registry (under the lock, so the
+//!    diff is computed against the true current state, not a stale snapshot)
+//! 4. plan the change; refuse (without side effects) if it needs confirmation
+//! 5. bump the global version, write version/registry/journal rows
+//! 6. execute the DDL
+//! 7. `pg_notify('ochna_schema', version)` (delivered by Postgres at commit)
+//!
+//! Any failure rolls everything back together: Postgres has transactional DDL.
+
+use ochna_core::{Error, Result, Value};
+use serde::Serialize;
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::{
+    field::{FieldDef, FieldType, validate_default},
+    model::{CollectionDef, SchemaHandle, SchemaSnapshot},
+    planner::{self, CompiledOp, OpClass, Plan},
+    store,
+};
+
+/// Postgres NOTIFY channel used to announce new schema versions.
+pub const NOTIFY_CHANNEL: &str = "ochna_schema";
+
+/// Advisory lock key serialising all DDL ("ochnaDL1"). One lock per cluster
+/// database is enough in Phase 0.
+const DDL_LOCK_KEY: i64 = 0x6f63_686e_6144_4c31;
+
+/// A requested schema change.
+#[derive(Debug, Clone)]
+pub enum Change {
+    CreateCollection(CollectionDef),
+    DropCollection {
+        collection: String,
+    },
+    AddField {
+        collection: String,
+        field: FieldDef,
+    },
+    UpdateField {
+        collection: String,
+        field: String,
+        patch: FieldPatch,
+    },
+    DropField {
+        collection: String,
+        field: String,
+    },
+}
+
+impl Change {
+    fn name(&self) -> &'static str {
+        match self {
+            Change::CreateCollection(_) => "create_collection",
+            Change::DropCollection { .. } => "drop_collection",
+            Change::AddField { .. } => "add_field",
+            Change::UpdateField { .. } => "update_field",
+            Change::DropField { .. } => "drop_field",
+        }
+    }
+}
+
+/// Partial update of a field. `default: Some(None)` clears the default,
+/// `None` leaves it alone.
+#[derive(Debug, Clone, Default)]
+pub struct FieldPatch {
+    pub name: Option<String>,
+    pub field_type: Option<FieldType>,
+    pub nullable: Option<bool>,
+    pub unique: Option<bool>,
+    pub default: Option<Option<Value>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApplyOptions {
+    /// Compute and return the plan without executing anything.
+    pub dry_run: bool,
+    /// Allow Rewrite / Destructive operations.
+    pub confirm: bool,
+}
+
+/// What happened (or would happen) for a change.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeReport {
+    /// The change was executed and committed.
+    pub applied: bool,
+    pub dry_run: bool,
+    /// The plan contains Rewrite/Destructive steps and `confirm` was not set;
+    /// nothing was executed.
+    pub confirmation_required: bool,
+    /// Schema version after the change (current version if nothing was applied).
+    pub version: i64,
+    /// Most dangerous class in the plan.
+    pub class: OpClass,
+    pub operations: Vec<CompiledOp>,
+    /// Resulting definition of the affected collection (`None` after a drop).
+    pub collection: Option<CollectionDef>,
+}
+
+/// Owns the pool and this node's snapshot handle.
+#[derive(Clone)]
+pub struct SchemaService {
+    pool: PgPool,
+    handle: SchemaHandle,
+    node_id: String,
+}
+
+impl SchemaService {
+    /// Load the initial snapshot from the registry. Migrations must have run.
+    pub async fn start(pool: PgPool, node_id: impl Into<String>) -> Result<Self> {
+        let snapshot = store::load_snapshot(&pool).await?;
+        info!(
+            version = snapshot.version,
+            collections = snapshot.collections.len(),
+            "schema snapshot loaded"
+        );
+        Ok(SchemaService {
+            pool,
+            handle: SchemaHandle::new(snapshot),
+            node_id: node_id.into(),
+        })
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub fn handle(&self) -> &SchemaHandle {
+        &self.handle
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub fn snapshot(&self) -> std::sync::Arc<SchemaSnapshot> {
+        self.handle.load()
+    }
+
+    /// Re-read the registry if the database is ahead of this node, and swap the
+    /// snapshot in. Returns true if the live snapshot changed.
+    pub async fn refresh_if_stale(&self) -> Result<bool> {
+        let db_version = store::current_version(&self.pool).await?;
+        if db_version <= self.handle.version() {
+            return Ok(false);
+        }
+        let snapshot = store::load_snapshot(&self.pool).await?;
+        let version = snapshot.version;
+        let swapped = self.handle.swap_if_newer(snapshot);
+        if swapped {
+            info!(node = %self.node_id, version, "schema snapshot swapped");
+        }
+        Ok(swapped)
+    }
+
+    /// Plan and (unless dry-run / unconfirmed) apply a change.
+    pub async fn apply(&self, change: Change, opts: ApplyOptions) -> Result<ChangeReport> {
+        let mut tx = self.pool.begin().await?;
+        let result = self.apply_in_tx(&mut tx, &change, opts).await;
+        match result {
+            Ok(report) if report.applied => {
+                tx.commit().await?;
+                info!(
+                    node = %self.node_id,
+                    change = change.name(),
+                    version = report.version,
+                    class = report.class.as_str(),
+                    "schema change committed"
+                );
+                // Make the change live on this node right away; other nodes get
+                // it through NOTIFY.
+                if let Err(e) = self.refresh_if_stale().await {
+                    warn!(error = %e, "post-commit snapshot refresh failed; sync loop will retry");
+                }
+                Ok(report)
+            }
+            Ok(report) => {
+                // Dry run, needs confirmation, or no-op: nothing to keep.
+                tx.rollback().await?;
+                Ok(report)
+            }
+            Err(e) => {
+                if let Err(rb) = tx.rollback().await {
+                    debug!(error = %rb, "rollback after failure failed (connection likely gone)");
+                }
+                warn!(change = change.name(), error = %e, "schema change failed and was rolled back");
+                Err(e)
+            }
+        }
+    }
+
+    async fn apply_in_tx(
+        &self,
+        tx: &mut PgConnection,
+        change: &Change,
+        opts: ApplyOptions,
+    ) -> Result<ChangeReport> {
+        // Cheap, DB-free validation first.
+        precheck(change)?;
+
+        // Fail fast rather than queue behind a stuck lock or long table lock.
+        sqlx::query("SET LOCAL lock_timeout = '2s'")
+            .execute(&mut *tx)
+            .await?;
+        if !opts.dry_run {
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(DDL_LOCK_KEY)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // Decide against the registry as it is now (under the lock).
+        let (old, new) = resolve(tx, change).await?;
+        let plan = planner::diff(old.as_ref(), new.as_ref())?;
+        let compiled = plan.compile()?;
+        let class = plan.class();
+        let current_version = store::current_version_conn(tx).await?;
+
+        let mut report = ChangeReport {
+            applied: false,
+            dry_run: opts.dry_run,
+            confirmation_required: false,
+            version: current_version,
+            class,
+            operations: compiled,
+            collection: new.clone(),
+        };
+        if opts.dry_run || plan.is_empty() {
+            return Ok(report);
+        }
+        if plan.requires_confirmation() && !opts.confirm {
+            report.confirmation_required = true;
+            return Ok(report);
+        }
+
+        let version = store::bump_version(tx).await?;
+        write_registry(
+            tx,
+            change,
+            old.as_ref(),
+            new.as_ref(),
+            &plan,
+            version,
+            &self.node_id,
+        )
+        .await?;
+        execute_ddl(tx, &report.operations, version, &self.node_id).await?;
+
+        // Delivered by Postgres only if/when this transaction commits.
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(NOTIFY_CHANNEL)
+            .bind(version.to_string())
+            .execute(&mut *tx)
+            .await?;
+
+        report.applied = true;
+        report.version = version;
+        Ok(report)
+    }
+}
+
+/// Validation that needs no database.
+fn precheck(change: &Change) -> Result<()> {
+    match change {
+        Change::CreateCollection(c) => c.validate(),
+        Change::AddField { collection, field } => {
+            crate::ident::validate_collection_name(collection)?;
+            field.validate()
+        }
+        Change::UpdateField {
+            collection,
+            field,
+            patch,
+        } => {
+            crate::ident::validate_collection_name(collection)?;
+            crate::ident::validate_field_name(field)?;
+            if let Some(n) = &patch.name {
+                crate::ident::validate_field_name(n)?;
+            }
+            Ok(())
+        }
+        Change::DropField { collection, field } => {
+            crate::ident::validate_collection_name(collection)?;
+            crate::ident::validate_field_name(field)
+        }
+        Change::DropCollection { collection } => crate::ident::validate_collection_name(collection),
+    }
+}
+
+/// Load the current definition from the registry and derive the desired one.
+async fn resolve(
+    tx: &mut PgConnection,
+    change: &Change,
+) -> Result<(Option<CollectionDef>, Option<CollectionDef>)> {
+    let not_found = |c: &str| Error::not_found(format!("collection '{c}' does not exist"));
+    match change {
+        Change::CreateCollection(def) => {
+            if store::load_collection(tx, &def.name).await?.is_some() {
+                return Err(Error::conflict(format!(
+                    "collection '{}' already exists",
+                    def.name
+                )));
+            }
+            let mut new = def.clone();
+            new.assign_ids();
+            Ok((None, Some(new)))
+        }
+        Change::DropCollection { collection } => {
+            let old = store::load_collection(tx, collection)
+                .await?
+                .ok_or_else(|| not_found(collection))?;
+            Ok((Some(old), None))
+        }
+        Change::AddField { collection, field } => {
+            let old = store::load_collection(tx, collection)
+                .await?
+                .ok_or_else(|| not_found(collection))?;
+            if old.field(&field.name).is_some() {
+                return Err(Error::conflict(format!(
+                    "field '{}' already exists in '{collection}'",
+                    field.name
+                )));
+            }
+            let mut new = old.clone();
+            let mut f = field.clone();
+            f.id = Uuid::new_v4();
+            new.fields.push(f);
+            new.validate()?;
+            Ok((Some(old), Some(new)))
+        }
+        Change::UpdateField {
+            collection,
+            field,
+            patch,
+        } => {
+            let old = store::load_collection(tx, collection)
+                .await?
+                .ok_or_else(|| not_found(collection))?;
+            let idx = old
+                .fields
+                .iter()
+                .position(|f| &f.name == field)
+                .ok_or_else(|| {
+                    Error::not_found(format!("field '{field}' does not exist in '{collection}'"))
+                })?;
+            let mut new = old.clone();
+            apply_patch(&mut new.fields[idx], patch);
+            new.validate()?;
+            Ok((Some(old), Some(new)))
+        }
+        Change::DropField { collection, field } => {
+            let old = store::load_collection(tx, collection)
+                .await?
+                .ok_or_else(|| not_found(collection))?;
+            if old.field(field).is_none() {
+                return Err(Error::not_found(format!(
+                    "field '{field}' does not exist in '{collection}'"
+                )));
+            }
+            let mut new = old.clone();
+            new.fields.retain(|f| &f.name != field);
+            Ok((Some(old), Some(new)))
+        }
+    }
+}
+
+/// Apply a patch to a field. When the type changes and no new default is given,
+/// the old default is kept only if it is still valid for the new type.
+fn apply_patch(f: &mut FieldDef, patch: &FieldPatch) {
+    if let Some(n) = &patch.name {
+        f.name = n.clone();
+    }
+    if let Some(t) = patch.field_type {
+        f.field_type = t;
+        if patch.default.is_none()
+            && let Some(d) = &f.default
+            && validate_default(t, d).is_err()
+        {
+            f.default = None;
+        }
+    }
+    if let Some(n) = patch.nullable {
+        f.nullable = n;
+    }
+    if let Some(u) = patch.unique {
+        f.unique = u;
+    }
+    if let Some(d) = &patch.default {
+        f.default = d.clone().filter(|v| !v.is_null());
+    }
+}
+
+async fn write_registry(
+    tx: &mut PgConnection,
+    change: &Change,
+    old: Option<&CollectionDef>,
+    new: Option<&CollectionDef>,
+    plan: &Plan,
+    version: i64,
+    node_id: &str,
+) -> Result<()> {
+    let collection = new.or(old).map(|c| c.name.clone()).unwrap_or_default();
+    let diff = serde_json::json!({
+        "change": change.name(),
+        "collection": collection,
+        "operations": plan.operations,
+    });
+    // The version row must exist before journal rows reference it.
+    store::insert_version(tx, version, &diff, node_id).await?;
+    match (old, new) {
+        (None, Some(n)) => {
+            store::insert_collection(tx, n, version).await?;
+            store::sync_fields(tx, n.id, &n.fields).await?;
+        }
+        (Some(o), None) => store::delete_collection(tx, o.id).await?,
+        (Some(_), Some(n)) => {
+            store::sync_fields(tx, n.id, &n.fields).await?;
+            store::touch_collection(tx, n.id, version).await?;
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+/// Execute compiled DDL and journal each operation with its SQL text.
+async fn execute_ddl(
+    tx: &mut PgConnection,
+    ops: &[CompiledOp],
+    version: i64,
+    node_id: &str,
+) -> Result<()> {
+    for (seq, op) in ops.iter().enumerate() {
+        for stmt in &op.sql {
+            // SAFETY of AssertSqlSafe: `stmt` was produced by `ddl::compile` from
+            // identifiers validated against [a-z][a-z0-9_]* and escaped literals.
+            if let Err(e) = sqlx::query(AssertSqlSafe(stmt.clone()))
+                .execute(&mut *tx)
+                .await
+            {
+                return Err(ddl_error(e, stmt));
+            }
+        }
+        let seq = i32::try_from(seq).map_err(|_| Error::Internal("too many operations".into()))?;
+        store::insert_journal(
+            tx,
+            version,
+            seq,
+            &op.kind,
+            op.class.as_str(),
+            &op.sql.join(";\n"),
+            node_id,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn ddl_error(e: sqlx::Error, sql: &str) -> Error {
+    match Error::from(e) {
+        Error::Busy => Error::Busy,
+        other => Error::MigrationFailed {
+            message: match other {
+                // Strip our own "database error:" prefix; the driver message is what matters.
+                Error::Database(inner) => inner.to_string(),
+                e => e.to_string(),
+            },
+            sql: Some(sql.to_string()),
+        },
+    }
+}

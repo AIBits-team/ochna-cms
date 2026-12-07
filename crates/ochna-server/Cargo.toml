@@ -1,0 +1,36 @@
+[package]
+name = "ochna-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+default-run = "ochna-server"
+
+[lib]
+name = "ochna_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ochna-server"
+path = "src/main.rs"
+
+[dependencies]
+ochna-core.workspace = true
+ochna-db.workspace = true
+ochna-schema.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

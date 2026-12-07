@@ -1,22 +1,25 @@
 # MCP server
 
 Ochna serves the [Model Context Protocol](https://modelcontextprotocol.io) at `/mcp`, so AI agents such as Claude Code,
-Claude Desktop and Cursor can explore and query your content model. It is **read-only**: an agent can describe the schema
-and read items, never change them. Agent writes will arrive as change sets that a person can review and undo (see
-[ADR-011](adr/011-mcp-server.md)).
+Claude Desktop and Cursor can explore and query your content model, and propose changes. Reading is read-only; an agent
+never writes directly: `propose_changes` submits a [change set](change-sets.md) that Ochna plans, decides by the agent's
+autonomy level and applies only when that decision allows it, otherwise a person approves it (see
+[ADR-011](adr/011-mcp-server.md) and [ADR-012](adr/012-change-sets.md)).
 
 - Transport: **Streamable HTTP**, stateless (no sessions), JSON responses. Built on the official Rust SDK `rmcp`.
 - Protocol revisions: `2026-07-28` (newest, stateless discovery) and `2025-11-25` / older clients that start with
   `initialize`.
-- Authentication: the same bearer credentials as the REST API (an API token or a JWT access token). No credential is
-  `401` unless anonymous access is turned on.
+- Authentication: the same bearer credentials as the REST API (an agent token `ochna_agt_...`, an API token or a JWT
+  access token). No credential is `401` unless anonymous access is turned on; a paused agent is `403`.
 - Permissions: exactly those of the credential, through the same enforcement point as REST. An agent sees only the
   collections and fields its role may read, and only the rows its row filter allows.
 
 ## Get a token
 
-Create an API token for the user (or, later, the agent account) whose permissions the agent should have. Prefer a
-dedicated user with a read-only role over your administrator account.
+Prefer an **agent account** (ADR-010, `POST /agents`, then `POST /agents/{id}/tokens`): its permissions are its owner's
+role intersected with its cap role, and its autonomy level decides which proposed changes apply without a person. An API
+token of a user works too (its proposals always wait for a person). Prefer a dedicated user with a read-only role over
+your administrator account.
 
 ```sh
 API=http://localhost:8080
@@ -83,7 +86,9 @@ Point it at `http://<host>:<port>/mcp` with the transport "Streamable HTTP" (som
 
 ## Tools
 
-All tools are annotated `readOnlyHint: true`. Results are JSON in `structuredContent` (and the same JSON as text). A tool
+All tools but `propose_changes` are annotated `readOnlyHint: true`; `propose_changes` is `readOnlyHint: false`,
+`destructiveHint: false` (it never applies anything the change set decision does not allow). Results are JSON in
+`structuredContent` (and the same JSON as text). A tool
 that fails returns `isError: true` with `{"error": {"code", "message", "status", "details?"}}`: the same code and status
 the REST API would answer, so `forbidden`, `not_found`, `invalid_filter`, `unknown_field` and so on mean what they mean in
 [api-phase0.md](api-phase0.md).
@@ -95,6 +100,9 @@ the REST API would answer, so `forbidden`, `not_found`, `invalid_filter`, `unkno
 | `search_items` | `collection`, `filter?` (REST filter JSON), `fields?` (list), `sort?` (list, `-` prefix for descending), `limit?` (1 to 100, default 20), `page?` (from 1) | `{items, returned, total_count, has_more, page, limit}`. |
 | `get_item` | `collection`, `id`, `fields?` | `{item}`; `not_found` if it does not exist or the caller's row filter hides it. |
 | `count_items` | `collection`, `filter?` | `{count}`. |
+| `propose_changes` | `title`, `reason?`, `ops` (change set operations, [change-sets.md](change-sets.md#operations)) | `{id, status, risk, applied, decision, next_step, plan, change_set}`; `plan.ops[]` has per operation `class`, `affected_rows`, `permission` (`allowed`, `reason`, `needs_approver`), `error`, `warnings`, `reversible` and the planner steps (without SQL). |
+| `get_change_set` | `id` | One of the caller's change sets: `{change_set, decision, plan, next_step}`; `not_found` for other people's sets. |
+| `list_change_sets` | `status?` (`proposed`, `applied`, `rejected`, `failed`, `undone`), `limit?` (1 to 100, default 20) | The caller's change sets, newest first (for a person: also their agents'). |
 
 The filter is the REST filter language, for example `{"_and": [{"status": {"_eq": "published"}}, {"views": {"_gte":
 10}}]}`. `describe_collection` lists the operators per field.
@@ -161,9 +169,29 @@ curl -s $API/mcp -H "authorization: Bearer $OCHNA_TOKEN" \
 
 Without the `authorization` header the answer is `401` with `WWW-Authenticate: Bearer realm="ochna"`.
 
+### Proposing changes
+
+`propose_changes` is `POST /change-sets` for agents. The author is the caller: an agent (with its autonomy level, acting
+for its owner) or, for any other credential, a person, whose sets always wait for an explicit approve. The result says
+what happened:
+
+- `auto_apply` and `applied: true`: within the agent's level (for example an `edit` agent adding a nullable field); the
+  change is live and a person can undo it.
+- `needs_approval`, `status: proposed`: a person approves it with `POST /change-sets/{id}/approve` (or rejects it).
+  Destructive steps (drops, item deletes), permission changes and `rewrite` schema steps always end here, and so do
+  schema operations of an agent that is not an administrator.
+- `refused`, `status: rejected`: an operation is not permitted or fails in the dry run; nothing changed.
+
+The tool description tells the model these rules, and to report a change as done only when `applied` is `true`.
+
+```json
+{"name": "propose_changes", "arguments": {
+  "title": "Add a products collection", "reason": "The shop needs a catalogue",
+  "ops": [{"kind": "schema", "action": "create_collection", "name": "products",
+           "fields": [{"name": "name", "type": "string", "nullable": false}, {"name": "price", "type": "decimal"}]}]}}
+```
+
 ## What is not there yet
 
-- Writes. `propose_changes` will create a change set (risk class, preview, undo) once change sets exist; it will never
-  write directly. Destructive steps and permission changes will always wait for a person.
 - Server-initiated notifications (`list_changed`, subscriptions): the server is stateless; clients re-list.
 - OAuth discovery for MCP clients: use a bearer token.

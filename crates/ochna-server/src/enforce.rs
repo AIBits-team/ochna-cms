@@ -125,6 +125,11 @@ impl Enforcer {
     }
 
     /// Serve flex collections from this store.
+    /// The activity log this enforcer records writes in.
+    pub fn audit(&self) -> &AuditService {
+        &self.audit
+    }
+
     pub fn with_flex(mut self, flex: Option<FlexStore>) -> Self {
         self.flex = flex;
         self
@@ -271,21 +276,7 @@ impl Enforcer {
         touched.sort();
         touched.dedup();
         let mut tx = cx.backend.begin().await?;
-        let out = cx
-            .backend
-            .run_in(&mut tx, &cx.snapshot, op, cx.scope.clone(), cx.vars.clone())
-            .await
-            .map_err(|e| map_query(who, e))?;
-
-        if matches!(action, Action::Create | Action::Update) && !out.rows.is_empty() {
-            let ids = row_ids(&out.rows)?;
-            check_written(&mut tx, &cx, collection, &ids)
-                .await
-                .map_err(|e| match e {
-                    CheckError::Query(q) => map_query(who, q),
-                    CheckError::Api(a) => a,
-                })?;
-        }
+        let out = run_write(&mut tx, &cx, who, collection, action, op).await?;
         if out.rows.is_empty() {
             tx.commit().await.map_err(db_error)?;
             return Ok(out);
@@ -315,6 +306,7 @@ impl Enforcer {
             ids: &ids,
             touched,
             full,
+            change_set: None,
         };
         match &cx.backend {
             // Typed items live in the main database: the log is written in
@@ -338,6 +330,105 @@ impl Enforcer {
         Ok(out)
     }
 
+    /// Run a write and its post-write checks on a transaction owned by the
+    /// caller, compiled against `snapshot`. Nothing is committed here. Used by
+    /// change sets, whose writes share one transaction (on the main pool) with
+    /// schema changes, so `snapshot` may hold uncommitted collections and
+    /// fields. Flex collections live in another database and cannot join that
+    /// transaction, so they are refused here. The caller's system-column check
+    /// ([`reject_reserved`]) is its own business. `change_set` is recorded
+    /// with the write in the activity log.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_in(
+        &self,
+        conn: &mut PgConnection,
+        snapshot: Arc<SchemaSnapshot>,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+        op: Operation,
+        change_set: Option<Uuid>,
+    ) -> Result<Output, ApiError> {
+        let cx = self.prepare_with(snapshot, who, collection, action)?;
+        if matches!(cx.backend, Backend::Flex(_)) {
+            return Err(ApiError::http(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_supported",
+                format!(
+                    "'{collection}' is a flex collection; change sets cannot write flex collections yet"
+                ),
+            ));
+        }
+        let mut touched: Vec<String> = match &op {
+            Operation::Update(u) => u.patch.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        touched.extend(cx.scope.presets.keys().cloned());
+        touched.sort();
+        touched.dedup();
+        let out = run_write(&mut *conn, &cx, who, collection, action, op).await?;
+        if out.rows.is_empty() {
+            return Ok(out);
+        }
+        // Record the write in the activity log (ADR-009) on the caller's
+        // transaction, so it commits or rolls back with the change set.
+        let ids = row_ids(&out.rows)?;
+        let full = if action == Action::Delete {
+            HashMap::new()
+        } else {
+            full_rows(
+                &cx.backend,
+                &mut *conn,
+                &cx.snapshot,
+                &cx.vars,
+                collection,
+                &ids,
+            )
+            .await
+            .map_err(|e| map_query(who, e))?
+        };
+        let w = ItemWrite {
+            who,
+            collection,
+            action,
+            ids: &ids,
+            touched,
+            full,
+            change_set,
+        };
+        record_items(&self.audit, &mut *conn, w).await?;
+        Ok(out)
+    }
+
+    /// Whether `who` may perform `action` on `collection` writing `fields`:
+    /// the same permission resolution and field allow-list as a write, without
+    /// running anything. `Err` carries a reason for a person to read.
+    pub fn check_fields(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+        fields: &[String],
+    ) -> Result<(), String> {
+        let policy = self.auth.policy().snapshot();
+        let perm = policy
+            .resolve(who, collection, action)
+            .ok_or_else(|| format!("no permission to {action} items of '{collection}'"))?;
+        for f in fields {
+            if RESERVED_FIELDS.contains(&f.as_str()) {
+                return Err(format!(
+                    "field '{f}' is managed by the server and cannot be set"
+                ));
+            }
+            if !perm.allows_field(f) {
+                return Err(format!(
+                    "no permission to write field '{f}' of '{collection}' ({action})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------ permissions
 
     /// Resolve the permission and build the scope. One policy snapshot per
@@ -348,7 +439,17 @@ impl Enforcer {
         collection: &str,
         action: Action,
     ) -> Result<Ctx, ApiError> {
-        let snapshot = self.schema.snapshot();
+        self.prepare_with(self.schema.snapshot(), who, collection, action)
+    }
+
+    /// [`prepare`](Self::prepare) against a given snapshot.
+    fn prepare_with(
+        &self,
+        snapshot: Arc<SchemaSnapshot>,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+    ) -> Result<Ctx, ApiError> {
         let policy = self.auth.policy().snapshot();
         let perm = policy.resolve(who, collection, action).ok_or_else(|| {
             if who.is_anonymous() {
@@ -394,6 +495,38 @@ impl Enforcer {
             _ => Ok(Backend::Typed(self.schema.pool().clone())),
         }
     }
+}
+
+/// The write itself and its post-write checks, on the caller's transaction.
+async fn run_write(
+    conn: &mut PgConnection,
+    cx: &Ctx,
+    who: &Accountability,
+    collection: &str,
+    action: Action,
+    op: Operation,
+) -> Result<Output, ApiError> {
+    let out = cx
+        .backend
+        .run_in(
+            &mut *conn,
+            &cx.snapshot,
+            op,
+            cx.scope.clone(),
+            cx.vars.clone(),
+        )
+        .await
+        .map_err(|e| map_query(who, e))?;
+    if matches!(action, Action::Create | Action::Update) && !out.rows.is_empty() {
+        let ids = row_ids(&out.rows)?;
+        check_written(conn, cx, collection, &ids)
+            .await
+            .map_err(|e| match e {
+                CheckError::Query(q) => map_query(who, q),
+                CheckError::Api(a) => a,
+            })?;
+    }
+    Ok(out)
 }
 
 fn build_scope(

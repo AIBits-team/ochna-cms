@@ -6,6 +6,7 @@
 //! requests, [`openapi`] renders the live API description.
 
 pub mod audit;
+pub mod changesets;
 pub mod config;
 pub mod enforce;
 pub mod error;
@@ -58,6 +59,9 @@ impl Drop for PurgeTask {
 pub struct Node {
     pub service: SchemaService,
     pub auth: AuthService,
+    /// The change set service of this node (tests use it directly to set an
+    /// author's autonomy level, which the REST layer takes from the account).
+    pub changesets: ochna_changeset::ChangeSetService,
     pub router: Router,
     _sync: SyncTasks,
     _policy: ListenerHandle,
@@ -97,6 +101,9 @@ impl Node {
         let auth = AuthService::init(pool.clone(), opts.auth.clone())
             .await
             .map_err(auth_err)?;
+        ochna_changeset::migrate(&pool)
+            .await
+            .map_err(|e| Error::Config(format!("change set migrations: {e}")))?;
         let policy = auth
             .policy()
             .start_listener(&pool, POLICY_FALLBACK_POLL)
@@ -144,10 +151,12 @@ impl Node {
             .with_graphql(opts.graphql.clone())
             .with_soap(opts.soap.clone())
             .with_mcp(opts.mcp.clone());
+        let changesets = state.changesets.clone();
         let router = routes::router(state, &opts.cors, opts.body_limit);
         Ok(Node {
             service,
             auth,
+            changesets,
             router,
             _sync: sync,
             _policy: policy,

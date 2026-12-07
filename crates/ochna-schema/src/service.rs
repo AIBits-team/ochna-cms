@@ -33,8 +33,10 @@ use crate::{
 pub const NOTIFY_CHANNEL: &str = "ochna_schema";
 
 /// Advisory lock key serialising all DDL ("ochnaDL1"). One lock per cluster
-/// database is enough in Phase 0.
-const DDL_LOCK_KEY: i64 = 0x6f63_686e_6144_4c31;
+/// database is enough in Phase 0. Public so that a caller composing several
+/// changes in one transaction (see [`SchemaService::apply_in`]) can take the
+/// same lock up front, before it reads the schema version.
+pub const DDL_LOCK_KEY: i64 = 0x6f63_686e_6144_4c31;
 
 /// A requested schema change.
 #[derive(Debug, Clone)]
@@ -297,6 +299,27 @@ impl SchemaService {
                 Err(e)
             }
         }
+    }
+
+    /// Plan and apply a change on a transaction owned by the caller.
+    ///
+    /// Same steps as [`apply`](Self::apply) (lock timeout, DDL advisory lock,
+    /// re-read under the lock, plan, registry + journal rows, DDL, NOTIFY), but
+    /// nothing is committed or rolled back here: the caller owns `conn` and
+    /// decides. This is what lets several schema changes and item writes share
+    /// one transaction (change sets, `ochna-changeset`).
+    ///
+    /// After the caller commits it must call
+    /// [`refresh_if_stale`](Self::refresh_if_stale) to make the change live on
+    /// this node right away (other nodes get it through NOTIFY at commit).
+    /// When the report says `applied: false`, nothing was written.
+    pub async fn apply_in(
+        &self,
+        conn: &mut PgConnection,
+        change: &Change,
+        opts: ApplyOptions,
+    ) -> Result<ChangeReport> {
+        self.apply_in_tx(conn, change, opts).await
     }
 
     async fn apply_in_tx(

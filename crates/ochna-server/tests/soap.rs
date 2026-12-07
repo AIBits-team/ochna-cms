@@ -19,8 +19,8 @@ use ochna_schema::SchemaSnapshot;
 use ochna_soap::{
     Call, Fault, ListArgs, Reply, SoapVersion,
     client::parse_response,
-    encode::{operation_document, request_envelope},
-    names::{NS_ENV11, NS_ENV12, TNS},
+    encode::operation_document,
+    names::{NS_ENV11, TNS},
     parity::{self, HttpReply, HttpRequest, Outcome, Transport},
     wsdl::{ENDPOINT_PLACEHOLDER, generate_wsdl, generate_xsd, render_endpoint},
     xml,
@@ -36,26 +36,24 @@ const BOTH: [SoapVersion; 2] = [SoapVersion::V11, SoapVersion::V12];
 struct Wire(Client);
 
 impl Transport for Wire {
-    fn send(&self, req: HttpRequest) -> impl std::future::Future<Output = HttpReply> + Send {
-        async move {
-            let headers: Vec<(&str, &str)> = req
-                .headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let r = self
-                .0
-                .request(
-                    Method::from_bytes(req.method.as_bytes()).unwrap(),
-                    &req.path,
-                    &headers,
-                    Body::from(req.body),
-                )
-                .await;
-            HttpReply {
-                status: r.status.as_u16(),
-                body: r.body,
-            }
+    async fn send(&self, req: HttpRequest) -> HttpReply {
+        let headers: Vec<(&str, &str)> = req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let r = self
+            .0
+            .request(
+                Method::from_bytes(req.method.as_bytes()).unwrap(),
+                &req.path,
+                &headers,
+                Body::from(req.body),
+            )
+            .await;
+        HttpReply {
+            status: r.status.as_u16(),
+            body: r.body,
         }
     }
 }
@@ -1219,7 +1217,7 @@ async fn author_scenario(a: &mut Actor<'_>, foil_draft: Uuid, foil_review: Uuid)
             ])),
         )
         .await;
-    let (ok1, ok2) = (ids_of(&out)[0], ids_of(&out)[1]);
+    let ok2 = ids_of(&out)[1];
 
     // visibility: only her rows, whatever the client filter says
     let out = a.step("list", article_list(None)).await;
@@ -1470,7 +1468,6 @@ async fn author_scenario(a: &mut Actor<'_>, foil_draft: Uuid, foil_review: Uuid)
         1,
         "ok2 (review) survives: outside the delete scope"
     );
-    let _ = ok1;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2132,12 +2129,10 @@ async fn soap_level_faults_and_content_types() {
     assert_eq!(r.status, StatusCode::OK);
 
     // headers: mustUnderstand and WS-Security are refused loudly
-    let ns11 = NS_ENV11;
-    let must = format!(r#"<e:Header><x:h xmlns:x="urn:x" e:mustUnderstand="1"/></e:Header>"#);
-    let r = post_raw(&admin, "text/xml", envelope(SoapVersion::V11, &must, &op)).await;
+    let must = r#"<e:Header><x:h xmlns:x="urn:x" e:mustUnderstand="1"/></e:Header>"#;
+    let r = post_raw(&admin, "text/xml", envelope(SoapVersion::V11, must, &op)).await;
     assert_eq!(r.fault().code, "must_understand");
     assert!(r.text.contains("soap:MustUnderstand"));
-    let _ = ns11;
     let must12 = r#"<e:Header><x:h xmlns:x="urn:x" e:mustUnderstand="true"/></e:Header>"#;
     let r = post_raw(
         &admin,
@@ -2217,4 +2212,363 @@ async fn authentication_uses_the_authorization_header() {
     let r = post_raw(&env.anon, "text/xml", envelope(SoapVersion::V11, "", &op)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     env.cleanup().await;
+}
+
+// ------------------------------------------------------------ hostile input
+
+#[tokio::test(flavor = "multi_thread")]
+async fn xxe_entities_dtds_and_oversized_input_are_refused() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let admin = env.admin.clone();
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let secret_marker = passwd.lines().next().unwrap_or("root:").to_string();
+
+    for v in BOTH {
+        let ns = v.envelope_ns();
+        let stored = env.article_count().await;
+        // external entity, in text and in an attribute
+        let xxe = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+<e:Envelope xmlns:e="{ns}"><e:Body><create_article xmlns="{TNS}"><item><title>&xxe;</title></item></create_article></e:Body></e:Envelope>"#
+        );
+        let r = post_raw(&admin, content_type(v), xxe).await;
+        assert_eq!(r.fault().code, "invalid_request", "{}", r.text);
+        assert!(
+            !r.text.contains(&secret_marker),
+            "no file content in the answer"
+        );
+        assert_eq!(env.article_count().await, stored, "nothing was stored");
+        // parameter entities and external DTDs
+        for dtd in [
+            r#"<!DOCTYPE e SYSTEM "http://127.0.0.1:9/evil.dtd">"#,
+            r#"<!DOCTYPE e [<!ENTITY % p SYSTEM "file:///etc/passwd"> %p;]>"#,
+            r#"<!DOCTYPE e [<!ELEMENT e ANY>]>"#,
+        ] {
+            let doc = format!(
+                r#"<?xml version="1.0"?>{dtd}<e:Envelope xmlns:e="{ns}"><e:Body><list_article xmlns="{TNS}"/></e:Body></e:Envelope>"#
+            );
+            let r = post_raw(&admin, content_type(v), doc).await;
+            assert_eq!(r.fault().code, "invalid_request", "{dtd}: {}", r.text);
+        }
+        // billion laughs: refused at the DOCTYPE, instantly and cheaply
+        let mut bomb = String::from(r#"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">"#);
+        let mut prev = "lol".to_string();
+        for i in 1..=9 {
+            let name = format!("lol{i}");
+            bomb.push_str(&format!(
+                r#"<!ENTITY {name} "{}">"#,
+                format!("&{prev};").repeat(10)
+            ));
+            prev = name;
+        }
+        bomb.push_str(&format!(r#"]><e:Envelope xmlns:e="{ns}"><e:Body><create_article xmlns="{TNS}"><item><title>&{prev};</title></item></create_article></e:Body></e:Envelope>"#));
+        let started = std::time::Instant::now();
+        let r = post_raw(&admin, content_type(v), bomb).await;
+        assert_eq!(r.fault().code, "invalid_request");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(r.text.len() < 2000, "no expansion in the answer");
+        // undeclared entity references and processing instructions
+        for body in [
+            format!(
+                r#"<create_article xmlns="{TNS}"><item><title>&nbsp;</title></item></create_article>"#
+            ),
+            format!(r#"<?xml-stylesheet href="x"?><list_article xmlns="{TNS}"/>"#),
+            format!(r#"<list_article xmlns="{TNS}"><?pi x?></list_article>"#),
+        ] {
+            let r = post_raw(&admin, content_type(v), envelope(v, "", &body)).await;
+            assert_eq!(r.fault().code, "invalid_request", "{body}");
+        }
+        // the predefined entities and character references are fine
+        let ok = format!(
+            r#"<create_article xmlns="{TNS}"><item><title>a &amp; b &lt;c&gt; &#x41;&#66; &quot;q&quot; &apos;</title></item></create_article>"#
+        );
+        let r = post_raw(&admin, content_type(v), envelope(v, "", &ok)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert!(r.text.contains("a &amp; b &lt;c&gt; AB"), "{}", r.text);
+        // other encodings
+        let latin = r#"<?xml version="1.0" encoding="ISO-8859-1"?><e/>"#;
+        assert_eq!(
+            post_raw(&admin, content_type(v), latin).await.fault().code,
+            "invalid_request"
+        );
+        // CDATA is fine, control characters are not
+        let cdata = format!(
+            r#"<create_article xmlns="{TNS}"><item><title><![CDATA[<raw & text>]]></title></item></create_article>"#
+        );
+        let r = post_raw(&admin, content_type(v), envelope(v, "", &cdata)).await;
+        assert!(r.text.contains("&lt;raw &amp; text&gt;"), "{}", r.text);
+        let ctl = format!(
+            r#"<create_article xmlns="{TNS}"><item><title>a&#1;b</title></item></create_article>"#
+        );
+        assert_eq!(
+            post_raw(&admin, content_type(v), envelope(v, "", &ctl))
+                .await
+                .fault()
+                .code,
+            "invalid_request"
+        );
+    }
+
+    // size, depth, element and attribute limits
+    let big = envelope(
+        SoapVersion::V11,
+        "",
+        &format!(
+            r#"<create_article xmlns="{TNS}"><item><title>{}</title></item></create_article>"#,
+            "x".repeat(2 << 20)
+        ),
+    );
+    let r = post_raw(&admin, "text/xml", big).await;
+    assert_eq!(
+        (r.status, r.fault().status, r.fault().code),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            413,
+            "payload_too_large".into()
+        )
+    );
+    let deep = format!("{}{}", "<a>".repeat(200), "</a>".repeat(200));
+    let r = post_raw(&admin, "text/xml", envelope(SoapVersion::V11, "", &deep)).await;
+    assert_eq!(r.fault().status, 413, "{}", r.text);
+    let wide = format!(
+        "<list_article xmlns=\"{TNS}\"><filter>{}</filter></list_article>",
+        "<_and/>".repeat(60_000)
+    );
+    assert_eq!(
+        post_raw(&admin, "text/xml", envelope(SoapVersion::V11, "", &wide))
+            .await
+            .fault()
+            .status,
+        413
+    );
+    let attrs: String = (0..100).map(|i| format!(" a{i}=\"1\"")).collect();
+    let r = post_raw(
+        &admin,
+        "text/xml",
+        envelope(
+            SoapVersion::V11,
+            "",
+            &format!("<list_article xmlns=\"{TNS}\"{attrs}/>"),
+        ),
+    )
+    .await;
+    assert_eq!(r.fault().status, 413);
+    // a filter nested deeper than the filter language allows
+    let nested = format!("{}{}", "<_not>".repeat(30), "</_not>".repeat(30));
+    let r = post_raw(
+        &admin,
+        "text/xml",
+        envelope(
+            SoapVersion::V11,
+            "",
+            &format!("<list_article xmlns=\"{TNS}\"><filter>{nested}</filter></list_article>"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (r.fault().status, r.fault().code),
+        (400, "filter_too_deep".into()),
+        "{}",
+        r.text
+    );
+    // too many values in an _in list
+    let values: String = (0..1001).map(|i| format!("<value>{i}</value>")).collect();
+    let r = post_raw(&admin, "text/xml", envelope(SoapVersion::V11, "", &format!("<list_article xmlns=\"{TNS}\"><filter><views><_in>{values}</_in></views></filter></list_article>"))).await;
+    assert_eq!(r.fault().code, "limit_exceeded", "{}", r.text);
+    // the body is not read for a caller that failed authentication
+    let bad = Client::bearer(&env.node, "nope");
+    let r = post_raw(&bad, "text/xml", vec![b'x'; 8 << 20]).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_and_switches_come_from_the_configuration() {
+    let mut opts = test_options();
+    opts.soap.limits.max_body_bytes = 1500;
+    opts.soap.limits.max_depth = 6;
+    opts.soap.endpoint_url = Some("https://cms.example.com/api/soap".into());
+    let env = Env::with_options(opts).await;
+    env.article_collection().await;
+    let op = format!(r#"<list_article xmlns="{TNS}"/>"#);
+    let r = post_raw(&env.admin, "text/xml", envelope(SoapVersion::V11, "", &op)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let long = format!(
+        r#"<create_article xmlns="{TNS}"><item><title>{}</title></item></create_article>"#,
+        "x".repeat(2000)
+    );
+    let r = post_raw(
+        &env.admin,
+        "text/xml",
+        envelope(SoapVersion::V11, "", &long),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let deep = format!(
+        "<list_article xmlns=\"{TNS}\"><filter><_not><_not><_not/></_not></_not></filter></list_article>"
+    );
+    let r = post_raw(
+        &env.admin,
+        "text/xml",
+        envelope(SoapVersion::V11, "", &deep),
+    )
+    .await;
+    assert_eq!(r.fault().status, 413, "{}", r.text);
+    // the WSDL advertises the configured address whatever Host says
+    let w = env
+        .admin
+        .request(
+            Method::GET,
+            "/soap?wsdl",
+            &[("host", "internal:8080")],
+            Body::empty(),
+        )
+        .await;
+    let text = String::from_utf8(w.body).unwrap();
+    assert!(text.contains(r#"location="https://cms.example.com/api/soap""#));
+    assert!(!text.contains("internal:8080"));
+    env.cleanup().await;
+
+    // switched off: the endpoint does not exist
+    let mut opts = test_options();
+    opts.soap.enabled = false;
+    let env = Env::with_options(opts).await;
+    let r = post_raw(&env.admin, "text/xml", envelope(SoapVersion::V11, "", &op)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let (s, b) = env.admin.get("/soap?wsdl").await;
+    assert_eq!(
+        (s, b["error"]["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("not_found"))
+    );
+    // REST is unaffected
+    assert_eq!(env.admin.get("/health").await.0, StatusCode::OK);
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_change_shows_up_in_the_wsdl_and_the_operations_without_a_restart() {
+    let env = Env::new().await;
+    env.collection(
+        "note",
+        json!([{"name": "title", "type": "string", "nullable": false}]),
+    )
+    .await;
+    let wsdl = || async {
+        let r = env
+            .admin
+            .request(Method::GET, "/soap?wsdl", &[("host", "h")], Body::empty())
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        String::from_utf8(r.body).unwrap()
+    };
+    let before = wsdl().await;
+    assert!(before.contains("name=\"list_note\"") && !before.contains("name=\"list_memo\""));
+    assert!(!before.contains("name=\"rating\""));
+    assert_eq!(before, wsdl().await, "stable within a version");
+    let v_before = snapshot(&env).version;
+
+    // a new field
+    let (s, b) = env
+        .admin
+        .post(
+            "/schema/collections/note/fields",
+            json!({"name": "rating", "type": "integer"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let after = wsdl().await;
+    assert_ne!(before, after);
+    assert!(after.contains("name=\"rating\""));
+    assert!(after.contains(&format!("schema version {}", snapshot(&env).version)));
+    assert!(snapshot(&env).version > v_before);
+    let call = Call::Create {
+        collection: "note".into(),
+        items: vec![rec(json!({"title": "t", "rating": 4}))],
+    };
+    let Reply::Rows { rows: made, .. } = soap(&env, &env.admin, &call, SoapVersion::V11)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(made[0]["rating"], json!(4));
+    // ... filterable at once
+    let f = list(
+        "note",
+        ListArgs {
+            filter: Some(filter(json!({"rating": {"_gte": 4}}))),
+            ..Default::default()
+        },
+    );
+    assert_eq!(rows(&agree(&env, &env.admin, &f).await).len(), 1);
+
+    // a new collection gets its operations
+    env.collection("memo", json!([{"name": "text", "type": "text"}]))
+        .await;
+    let after = wsdl().await;
+    assert!(after.contains("name=\"list_memo\"") && after.contains("name=\"bulkDelete_memo\""));
+    let memo = Call::Create {
+        collection: "memo".into(),
+        items: vec![rec(json!({"text": "hi"}))],
+    };
+    soap(&env, &env.admin, &memo, SoapVersion::V12)
+        .await
+        .unwrap();
+
+    // a dropped field disappears from the schema and the operation refuses it
+    let (s, _) = env
+        .admin
+        .delete("/schema/collections/note/fields/rating?confirm=true")
+        .await;
+    assert!(s.is_success(), "{s}");
+    assert!(!wsdl().await.contains("name=\"rating\""));
+    let err = soap(&env, &env.admin, &call, SoapVersion::V11)
+        .await
+        .unwrap_err();
+    assert_eq!((err.status, err.code.as_str()), (422, "unknown_field"));
+    // a dropped collection disappears
+    let (s, _) = env
+        .admin
+        .delete("/schema/collections/memo?confirm=true")
+        .await;
+    assert!(s.is_success(), "{s}");
+    assert!(!wsdl().await.contains("name=\"list_memo\""));
+    let err = soap(&env, &env.admin, &memo, SoapVersion::V11)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "unknown_collection");
+    env.cleanup().await;
+}
+
+/// A schema change on one node reaches another node's WSDL without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_node_serves_the_new_wsdl_after_a_schema_change() {
+    let db = TestDb::create().await;
+    let n1 = db.node("n1").await;
+    let n2 = db.node("n2").await;
+    let a1 = Client::admin(&n1).await;
+    let a2 = Client::login(&n2, ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let wsdl = |c: Client| async move {
+        let r = c
+            .request(Method::GET, "/soap?wsdl", &[], Body::empty())
+            .await;
+        String::from_utf8(r.body).unwrap()
+    };
+    assert!(!wsdl(a2.clone()).await.contains("list_gadget"));
+    let (s, b) = a1
+        .post(
+            "/schema/collections",
+            json!({"name": "gadget", "fields": [{"name": "model", "type": "string"}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let seen = wait_until(std::time::Duration::from_secs(5), || {
+        let a2 = a2.clone();
+        async move { wsdl(a2).await.contains("list_gadget") }
+    })
+    .await;
+    assert!(seen.is_some(), "node 2 never served the new operation");
+    drop((n1, n2));
+    db.cleanup().await;
 }

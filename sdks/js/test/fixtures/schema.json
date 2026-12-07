@@ -1,0 +1,30 @@
+{
+  "version": 7,
+  "node_id": "node-a",
+  "collections": [
+    {
+      "id": "8e14e003-f64a-434e-a9e5-a653593ab38a",
+      "name": "articles",
+      "fields": [
+        { "id": "f1", "name": "title", "type": "string", "nullable": false, "unique": false, "default": null },
+        { "id": "f2", "name": "slug", "type": "string", "nullable": true, "unique": true, "default": null },
+        { "id": "f3", "name": "body", "type": "text", "nullable": true, "unique": false, "default": null },
+        { "id": "f4", "name": "views", "type": "integer", "nullable": false, "unique": false, "default": 0 },
+        { "id": "f5", "name": "rating", "type": "decimal", "nullable": true, "unique": false, "default": null },
+        { "id": "f6", "name": "word_count", "type": "bigint", "nullable": false, "unique": false, "default": null },
+        { "id": "f7", "name": "published", "type": "boolean", "nullable": false, "unique": false, "default": false },
+        { "id": "f8", "name": "published_at", "type": "timestamp", "nullable": true, "unique": false, "default": null },
+        { "id": "f9", "name": "author_id", "type": "uuid", "nullable": true, "unique": false, "default": null },
+        { "id": "f10", "name": "meta", "type": "json", "nullable": true, "unique": false, "default": null },
+        { "id": "f11", "name": "status", "type": "string", "nullable": false, "unique": false, "default": "draft" }
+      ]
+    },
+    {
+      "id": "2b6d0c0e-0000-4000-8000-000000000001",
+      "name": "categories",
+      "fields": [
+        { "id": "g1", "name": "name", "type": "string", "nullable": false, "unique": true, "default": null }
+      ]
+    }
+  ]
+}

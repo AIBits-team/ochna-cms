@@ -1,6 +1,7 @@
 node_modules
 .svelte-kit
 build
+build-mock
 .env
 .env.*
 !.env.example

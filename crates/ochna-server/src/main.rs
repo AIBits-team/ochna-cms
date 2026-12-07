@@ -1,8 +1,10 @@
 //! `ochna-server` binary. Configuration is entirely environment based, see
-//! `ochna_core::config`.
+//! `ochna_core::config` and `ochna_server::config`.
+
+use std::net::SocketAddr;
 
 use ochna_core::Config;
-use ochna_server::Node;
+use ochna_server::{Node, ServerOptions};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -15,7 +17,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = Config::from_env()?;
-    let node = Node::start(&cfg).await?;
+    let opts = ServerOptions::from_env()?;
+    let node = Node::start(&cfg, opts).await?;
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     info!(
@@ -24,9 +27,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         version = node.service.handle().version(),
         "ochna-server listening"
     );
-    axum::serve(listener, node.router.clone())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        node.router
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     info!("shut down");
     Ok(())
 }

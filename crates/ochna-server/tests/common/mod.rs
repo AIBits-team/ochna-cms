@@ -10,15 +10,30 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use http_body_util::BodyExt;
+use ochna_auth::{AuthConfig, PasswordParams};
 use ochna_schema::sync::SyncConfig;
-use ochna_server::Node;
-use serde_json::Value;
+use ochna_server::{CorsPolicy, Node, ServerOptions};
+use serde_json::{Value, json};
 use sqlx::{
     AssertSqlSafe, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+
+pub const JWT_SECRET: &str = "integration-test-secret-0123456789abcdef";
+pub const ADMIN_EMAIL: &str = "admin@example.com";
+pub const ADMIN_PASSWORD: &str = "correct horse battery staple";
+
+/// Server options for tests: fast password hashing (never use outside tests)
+/// and permissive CORS.
+pub fn test_options() -> ServerOptions {
+    let mut auth = AuthConfig::new(JWT_SECRET);
+    auth.password = PasswordParams::insecure_fast_for_tests();
+    let mut opts = ServerOptions::new(auth);
+    opts.cors = CorsPolicy::Permissive;
+    opts
+}
 
 /// Where tests find PostgreSQL. `crates/scripts/test-pg.sh start` sets up this default.
 const DEFAULT_TEST_URL: &str = "postgres://postgres@127.0.0.1:5433/ochna_test";
@@ -76,7 +91,11 @@ impl TestDb {
     }
 
     pub async fn node_with(&self, node_id: &str, sync: SyncConfig) -> Node {
-        Node::start_with_pool(self.pool(5).await, node_id.to_string(), sync)
+        self.node_opts(node_id, sync, test_options()).await
+    }
+
+    pub async fn node_opts(&self, node_id: &str, sync: SyncConfig, opts: ServerOptions) -> Node {
+        Node::start_with_pool(self.pool(5).await, node_id.to_string(), sync, opts)
             .await
             .expect("start node")
     }
@@ -93,15 +112,104 @@ impl TestDb {
     }
 }
 
-/// Minimal HTTP client calling the router in-process.
+/// Full response of [`Client::request`].
+pub struct Reply {
+    pub status: StatusCode,
+    pub headers: axum::http::HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+/// Minimal HTTP client calling the router in-process. Anonymous unless it
+/// carries a bearer token.
+#[derive(Clone)]
 pub struct Client {
     router: axum::Router,
+    token: Option<String>,
 }
 
 impl Client {
+    /// An anonymous client.
     pub fn new(node: &Node) -> Self {
         Client {
             router: node.router.clone(),
+            token: None,
+        }
+    }
+
+    /// A client sending `Authorization: Bearer <token>`.
+    pub fn bearer(node: &Node, token: impl Into<String>) -> Self {
+        Client {
+            router: node.router.clone(),
+            token: Some(token.into()),
+        }
+    }
+
+    /// The first administrator (created on first use), logged in.
+    pub async fn admin(node: &Node) -> Self {
+        node.auth
+            .bootstrap_admin(ADMIN_EMAIL, ADMIN_PASSWORD)
+            .await
+            .expect("bootstrap admin");
+        Client::login(node, ADMIN_EMAIL, ADMIN_PASSWORD).await
+    }
+
+    /// Log in through the API and return a client carrying the access token.
+    pub async fn login(node: &Node, email: &str, password: &str) -> Self {
+        let anon = Client::new(node);
+        let (status, body) = anon
+            .post("/auth/login", json!({"email": email, "password": password}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "login of {email} failed: {body}");
+        Client::bearer(node, body["data"]["access_token"].as_str().unwrap())
+    }
+
+    pub fn with_token(&self, token: impl Into<String>) -> Self {
+        Client {
+            router: self.router.clone(),
+            token: Some(token.into()),
+        }
+    }
+
+    /// Lowest level: raw body, extra headers, no JSON assumptions.
+    pub async fn request(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Body,
+    ) -> Reply {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = &self.token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = self
+            .router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        Reply {
+            status,
+            headers,
+            body,
         }
     }
 
@@ -111,24 +219,19 @@ impl Client {
         uri: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut req = Request::builder().method(method).uri(uri);
-        let body = match body {
+        let r = match body {
             Some(v) => {
-                req = req.header("content-type", "application/json");
-                Body::from(v.to_string())
+                self.request(
+                    method,
+                    uri,
+                    &[("content-type", "application/json")],
+                    Body::from(v.to_string()),
+                )
+                .await
             }
-            None => Body::empty(),
+            None => self.request(method, uri, &[], Body::empty()).await,
         };
-        let resp = self
-            .router
-            .clone()
-            .oneshot(req.body(body).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, json)
+        (r.status, r.json())
     }
 
     pub async fn get(&self, uri: &str) -> (StatusCode, Value) {
@@ -137,11 +240,18 @@ impl Client {
     pub async fn post(&self, uri: &str, body: Value) -> (StatusCode, Value) {
         self.send(Method::POST, uri, Some(body)).await
     }
+    pub async fn put(&self, uri: &str, body: Value) -> (StatusCode, Value) {
+        self.send(Method::PUT, uri, Some(body)).await
+    }
     pub async fn patch(&self, uri: &str, body: Value) -> (StatusCode, Value) {
         self.send(Method::PATCH, uri, Some(body)).await
     }
     pub async fn delete(&self, uri: &str) -> (StatusCode, Value) {
         self.send(Method::DELETE, uri, None).await
+    }
+    /// DELETE with a JSON body (bulk delete).
+    pub async fn delete_with(&self, uri: &str, body: Value) -> (StatusCode, Value) {
+        self.send(Method::DELETE, uri, Some(body)).await
     }
 }
 
@@ -223,4 +333,155 @@ pub async fn index_exists(pool: &PgPool, name: &str) -> bool {
     .fetch_one(pool)
     .await
     .unwrap()
+}
+
+// ----- higher level helpers shared by the API tests -----
+
+/// Percent-encode a query string component.
+pub fn enc(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// `GET /items/{collection}?filter=<json>&<extra>` path.
+pub fn list_uri(collection: &str, filter: &Value, extra: &str) -> String {
+    format!(
+        "/items/{collection}?filter={}{}{extra}",
+        enc(&filter.to_string()),
+        if extra.is_empty() { "" } else { "&" }
+    )
+}
+
+/// One database, one node, an administrator client and helpers to set up
+/// collections, roles and users through the public API.
+pub struct Env {
+    pub db: TestDb,
+    pub node: Node,
+    pub admin: Client,
+    pub anon: Client,
+    counter: std::sync::atomic::AtomicUsize,
+}
+
+impl Env {
+    pub async fn new() -> Env {
+        let db = TestDb::create().await;
+        let node = db.node("n1").await;
+        Env::from_parts(db, node).await
+    }
+
+    pub async fn with_options(opts: ServerOptions) -> Env {
+        let db = TestDb::create().await;
+        let node = db.node_opts("n1", SyncConfig::default(), opts).await;
+        Env::from_parts(db, node).await
+    }
+
+    async fn from_parts(db: TestDb, node: Node) -> Env {
+        let admin = Client::admin(&node).await;
+        let anon = Client::new(&node);
+        Env {
+            db,
+            node,
+            admin,
+            anon,
+            counter: Default::default(),
+        }
+    }
+
+    pub async fn cleanup(self) {
+        let Env { db, node, .. } = self;
+        drop(node);
+        db.cleanup().await;
+    }
+
+    fn next(&self) -> usize {
+        self.counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Create a collection through `/schema` (admin).
+    pub async fn collection(&self, name: &str, fields: Value) {
+        let (s, b) = self
+            .admin
+            .post(
+                "/schema/collections",
+                json!({"name": name, "fields": fields}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "create collection {name}: {b}");
+    }
+
+    /// The `article` collection used by most tests.
+    pub async fn article_collection(&self) {
+        self.collection(
+            "article",
+            json!([
+                {"name": "title", "type": "string", "nullable": false},
+                {"name": "body", "type": "text"},
+                {"name": "views", "type": "integer", "nullable": false, "default": 0},
+                {"name": "owner", "type": "uuid"},
+                {"name": "status", "type": "string"},
+                {"name": "secret", "type": "string"},
+                {"name": "slug", "type": "string", "unique": true},
+            ]),
+        )
+        .await;
+    }
+
+    /// Create a role, return its id.
+    pub async fn role(&self, name: &str) -> String {
+        let (s, b) = self
+            .admin
+            .post("/roles", json!({"name": name, "app_access": false}))
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "create role {name}: {b}");
+        b["data"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// Replace the permissions of a role (`"public"` allowed).
+    pub async fn permissions(&self, role_id: &str, perms: Value) {
+        let (s, b) = self
+            .admin
+            .put(&format!("/roles/{role_id}/permissions"), perms)
+            .await;
+        assert_eq!(s, StatusCode::OK, "set permissions: {b}");
+    }
+
+    /// Create a user with a role (or none) and return (id, logged-in client).
+    pub async fn user(&self, label: &str, role_id: Option<&str>) -> (String, Client) {
+        let email = format!("{label}{}@example.com", self.next());
+        let mut body = json!({"email": email, "password": ADMIN_PASSWORD});
+        if let Some(r) = role_id {
+            body["role_id"] = json!(r);
+        }
+        let (s, b) = self.admin.post("/users", body).await;
+        assert_eq!(s, StatusCode::CREATED, "create user: {b}");
+        let id = b["data"]["id"].as_str().unwrap().to_string();
+        let client = Client::login(&self.node, &email, ADMIN_PASSWORD).await;
+        (id, client)
+    }
+
+    /// Insert an article as the administrator, return its id.
+    pub async fn article(&self, data: Value) -> String {
+        let (s, b) = self.admin.post("/items/article", data).await;
+        assert_eq!(s, StatusCode::CREATED, "create article: {b}");
+        b["data"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// Number of rows in `article` (administrator's view).
+    pub async fn article_count(&self) -> u64 {
+        let (s, b) = self
+            .admin
+            .get("/items/article?limit=0&meta=total_count")
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        b["meta"]["total_count"].as_u64().unwrap()
+    }
 }

@@ -664,13 +664,15 @@ mod tests {
             (400, "invalid_value".into())
         );
         assert_eq!(
-            f(&format!("<title><_nin><value>a</value>{nil}</_nin></title>")),
+            f(&format!(
+                "<title><_nin><value>a</value>{nil}</_nin></title>"
+            )),
             (400, "invalid_value".into())
         );
         assert_eq!(
-            f(&format!(
+            f(
                 "<views><_between><from xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" i:nil=\"true\"/><to>3</to></_between></views>"
-            )),
+            ),
             (400, "invalid_value".into())
         );
         let deep = format!("{}{}", "<_not>".repeat(20), "</_not>".repeat(20));

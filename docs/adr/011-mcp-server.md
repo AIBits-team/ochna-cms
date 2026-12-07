@@ -67,6 +67,9 @@ and `transport-streamable-http-server`), mounted by `ochna-server` at `/mcp` on 
   the agent's autonomy level (`suggest` | `draft` | `edit` | `publish`, default `draft`); destructive steps and permission
   changes always wait for a person. The tool will be annotated `readOnlyHint: false, destructiveHint: false`, because it
   only proposes. Nothing else in the adapter changes: the `Backend` seam is where the server plugs it in.
+  *Update (Phase 2.5 integration):* done as `propose_changes` (content and schema operations), `get_change_set` and
+  `list_change_sets`, through `Backend::propose_changes` / `get_change_set` / `list_change_sets` (default
+  `not_supported`); see the amendment in [ADR-012](012-change-sets.md#amendment-phase-25-integration).
 
 ## Consequences
 

@@ -90,10 +90,53 @@ transaction-accepting variant in `ochna-auth`.
 - New internal API in shared crates that siblings may touch: `SchemaService::apply_in`,
   `ochna_schema::service::DDL_LOCK_KEY` (now public), `store::load_snapshot_in`,
   `Enforcer::write_in` and `Enforcer::check_fields`.
-- Follow-ups: unify `Level` with `ochna_auth::AutonomyLevel` once agent accounts merge (the
-  strings are the same), take the autonomy level from the account in the REST layer, record
-  change sets in the activity log, apply permission operations, an approval rule wider than
-  "administrators" (a person with every needed permission), draft storage.
+- Follow-ups: apply permission operations, an approval rule wider than "administrators" (a person
+  with every needed permission), draft storage. (Unifying the level type, taking the level from
+  agent accounts and recording change sets in the activity log were done; see the amendment.)
+
+## Amendment: Phase 2.5 integration
+
+- **Date:** 2026-12-07
+
+Once agent accounts (ADR-010), the activity log (ADR-009) and the MCP server (ADR-011) were merged with change sets, the
+open follow-ups were closed as follows.
+
+1. **One autonomy type.** `ochna_changeset::Level` is gone; the crate uses and re-exports `ochna_auth::AutonomyLevel`
+   (same strings, same order). The level is never taken from a request: the REST layer and MCP take it from the
+   caller's `Accountability::autonomy`, which only agent tokens set. `AppState`'s autonomy resolver was removed.
+2. **Agents are authors.** A set proposed with an `ochna_agt_` token is stored with `author_kind = 'agent'`,
+   `author_id` = the agent, `on_behalf_of` = its owner (whatever the request body says) and the agent's level. At plan
+   and apply time the author's accountability is rebuilt with `AuthService::agent_accountability(agent_id)`, the same
+   resolution as the agent token (owner's role intersected with the cap role, admin only when both roles are admin
+   roles). A paused agent or an inactive owner is refused: a pending set of a paused agent fails on approve instead of
+   running with the owner's full rights. Auto-applied sets (an agent within its level) apply right away. API tokens
+   still count as automation without a level (they never auto-apply); callers over MCP without an agent token count as
+   people.
+3. **Agents never approve.** `approve` needs a human administrator (an agent whose owner and cap role are both admin
+   roles is refused, as for identity management). Rejecting and undoing stay open to the author; for an agent's set,
+   the owner counts as an author too (they can see, reject and undo it), and lists show a user their agents' sets.
+4. **Who applies schema operations (rule decision).** Schema operations need administrator rights. An author that has
+   them (a person or an agent whose owner and cap role are admin roles) proposes and, within its level, auto-applies
+   them as before. An **agent without administrator rights may propose schema operations**; their plan verdict is
+   `allowed` with `needs_approver: true`, which the fixed rule treats like a destructive step: a person must approve,
+   at every level. On approval by a **human administrator**, those schema operations run with the approver's
+   administrator rights; every item operation of the same set still runs with the author's own scope, and the approver
+   is recorded. Without such an approver (auto-apply, or an approver that is not a human administrator) the apply is
+   refused. People and API tokens without administrator rights are still refused schema operations. Rationale: schema
+   operations have no per-collection scope to intersect, the approving administrator could make the same change
+   directly, and they see the exact planned steps before approving; item writes, where scopes do differ, keep the
+   "author's scope, never the approver's" rule.
+5. **Activity log.** Item writes of a set are recorded by the enforcement point with the set's `change_set_id`; schema
+   operations applied by a set are recorded as `schema.apply` (with a `$schema` revision) through the same hook as
+   `/schema` routes, on the set's transaction, with the author as actor. Lifecycle steps are recorded as
+   `change_set.propose`, `change_set.approve` (actor: the approver), `change_set.reject`, `change_set.apply` (actor:
+   the author; summary says `auto` and `approved_by`) and `change_set.undo` (on the original set, naming the undo set),
+   keyed under the pseudo collection `$change_sets`. The seam is `ItemGate::schema_applied` / `ItemGate::event`
+   (default no-ops) so `ochna-changeset` does not depend on `ochna-audit`.
+6. **MCP.** `propose_changes`, `get_change_set`, `list_change_sets` (ADR-011 update).
+7. **Annotations.** `update_field` patches take `description` / `agent_hint` (`null` clears), `create_collection`
+   takes them for the collection, and a new `update_collection` action changes collection annotations (metadata only,
+   `instant`; flex settings stay out of change sets). Inverses restore the previous annotations.
 
 ## Alternatives considered
 

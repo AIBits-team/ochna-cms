@@ -33,7 +33,10 @@ impl From<GqlError> for Error {
 
 /// A request-level error (no resolver involved) with a code.
 pub(crate) fn server_error(e: GqlError) -> ServerError {
-    Error::from(e).into_server_error(Default::default())
+    let mut e = Error::from(e).into_server_error(Default::default());
+    // No source position: the error is about the request, not a token of it.
+    e.locations.clear();
+    e
 }
 
 /// The code of a GraphQL error, if it has one.

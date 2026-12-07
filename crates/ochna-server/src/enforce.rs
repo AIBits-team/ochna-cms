@@ -268,7 +268,9 @@ impl Enforcer {
             return Err(ApiError::http(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_supported",
-                format!("'{collection}' is a flex collection; change sets cannot write flex collections yet"),
+                format!(
+                    "'{collection}' is a flex collection; change sets cannot write flex collections yet"
+                ),
             ));
         }
         run_write(conn, &cx, who, collection, action, op).await

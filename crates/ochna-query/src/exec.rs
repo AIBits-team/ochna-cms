@@ -1,7 +1,7 @@
 //! Execution of compiled statements.
 
 use ochna_schema::SchemaSnapshot;
-use sqlx::{AssertSqlSafe, PgPool, Row, postgres::PgRow};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row, postgres::PgRow};
 
 use crate::{
     coerce::Bind,
@@ -27,6 +27,41 @@ pub async fn execute(
 ) -> Result<Output> {
     let compiled = compile(schema, &op, &scope, &vars)?;
     run(pool, &compiled).await
+}
+
+/// Like [`execute`], but on an existing connection or transaction
+/// (`&mut *tx`). Nothing is committed here: the caller owns the transaction,
+/// so it can run follow-up checks on the written rows (for example the
+/// enforcement point's post-write scope and validation checks) and roll
+/// everything back if one fails.
+pub async fn execute_in(
+    conn: &mut PgConnection,
+    schema: &SchemaSnapshot,
+    op: Operation,
+    scope: Scope,
+    vars: VarContext,
+) -> Result<Output> {
+    let compiled = compile(schema, &op, &scope, &vars)?;
+    run_in(conn, &compiled).await
+}
+
+/// Run an already compiled statement on an existing connection or
+/// transaction. A read with `total_count` runs its two statements one after
+/// the other on `conn`; they see one snapshot when `conn` is inside a
+/// `REPEATABLE READ` (or stricter) transaction.
+pub async fn run_in(conn: &mut PgConnection, c: &Compiled) -> Result<Output> {
+    let rows = decode(bind_all(&c.sql, &c.binds).fetch_all(&mut *conn).await?)?;
+    let total_count = match (c.kind, &c.count) {
+        (OpKind::Read, Some(count)) => {
+            let total: i64 = bind_all(&count.sql, &count.binds)
+                .fetch_one(&mut *conn)
+                .await?
+                .try_get(0)?;
+            Some(u64::try_from(total).unwrap_or(0))
+        }
+        _ => None,
+    };
+    Ok(Output { rows, total_count })
 }
 
 /// Run an already compiled statement.

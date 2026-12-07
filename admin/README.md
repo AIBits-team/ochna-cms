@@ -1,25 +1,42 @@
 # Ochna admin
 
-Admin UI scaffold for Ochna CMS: Svelte 5 (runes) + SvelteKit, built as a static
-SPA with `adapter-static` (SSR disabled, `index.html` fallback). TypeScript, Vite,
-Vitest, plain CSS with a small token file (light/dark via `prefers-color-scheme`).
-No UI framework. The package is private and carries no licence yet.
+Admin UI for Ochna CMS: Svelte 5 (runes) + SvelteKit 3, built as a static SPA with
+`adapter-static` (SSR disabled, `index.html` fallback). TypeScript, Vite, Vitest,
+plain CSS with a small token file (light/dark via `prefers-color-scheme`). No UI
+framework. The package is private and carries no licence yet.
+
+The API contract it is built against is `docs/api-phase1.md` (and `docs/api-phase0.md`
+for the schema endpoints).
 
 ## What is in it
 
-- **Data model** (`/`): lists collections and fields from `GET /schema`. The header
-  shows the live schema version and node id, polled every 3 s. A toast-style banner
-  appears when the version changes between polls.
-- **New collection** (`/collections/new`): build field rows (name, type, nullable,
-  unique), run a `dry_run` to get the migration plan, review each step's SQL with a
-  coloured class badge (instant / rewrite / destructive), then apply. Plans with
-  rewrite or destructive steps need an explicit confirm button, which sends
-  `confirm: true`. If the server answers 409 with a plan at apply time, the new
-  plan is shown and confirmation is requested again.
-- **Connection indicator**: polls `GET /health` every 3 s.
-- **Typed API client** (`src/lib/api`): fetch based; `NetworkError`, `ApiError`,
-  `ProtocolError`, and `ConfirmationRequiredError` (HTTP 409 carrying a plan).
-- **Mock mode**: an in-memory fake backend behind the same client.
+| Route                         | What it does                                                                                                   |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `/login`                      | Email and password sign in. Shows the `Retry-After` countdown after a 429 `too_many_attempts`.                 |
+| `/content`                    | Content studio home. The sidebar lists every collection from `GET /schema`.                                    |
+| `/content/{collection}`       | Items table: server-side pagination, sort, column selection (`fields=`), `total_count`, search, filter builder, bulk delete. |
+| `/content/{collection}/new`   | Create form generated from the field definitions (all Phase 1 types). 4xx/422 errors are mapped onto fields.   |
+| `/content/{collection}/{id}`  | Edit form (only changed fields are sent) and delete with confirmation.                                         |
+| `/roles`, `/roles/{id}`       | Roles list/create, and the permission matrix per collection and action (read, create, update, delete) with field restrictions, filter (same builder), presets and validation. Includes the `public` role. Saved with `PUT /roles/{id}/permissions`. |
+| `/users`                      | Users: list, create, suspend/activate, change role.                                                            |
+| `/tokens`                     | API tokens: create (the secret is shown once, with a copy button) and revoke.                                  |
+| `/`                           | Data model (the Phase 0 schema view). Admin only for changes.                                                  |
+| `/collections/new`            | Collection builder with dry-run plan review and destructive-change confirmation. Admin only.                   |
+
+Roles, users, tokens and the collection builder need the `admin` role; other users see
+an explanatory notice. Everything except `/login` requires a session.
+
+### Filter builder
+
+`FilterBuilder.svelte` produces the Ochna filter JSON and always shows it. It has a
+Builder tab (conditions plus `_and` / `_or` groups with a NOT switch, nested up to 5
+levels) and a JSON tab for anything the builder cannot show. Operators offered depend on the
+field type (same rules as the server's `check_operator`): `_eq _neq _lt _lte _gt _gte
+_in _nin _null _nnull _empty _contains _icontains _starts_with _istarts_with
+_ends_with _between`. "Not empty" is sent as `{"_empty": false}`. Values may be the
+variables `$CURRENT_USER`, `$CURRENT_ROLE` and `$NOW`. The server limits (depth 16,
+500 conditions, 1000 `_in` values) are checked before a filter is applied. The same
+component edits the filter of a permission.
 
 ## Requirements
 
@@ -33,8 +50,10 @@ pnpm dev           # dev server against a real backend
 pnpm dev:mock      # dev server against the in-memory mock backend
 pnpm check         # svelte-check (types)
 pnpm lint          # eslint (typescript-eslint + eslint-plugin-svelte)
-pnpm test          # vitest
+pnpm test          # vitest (unit and jsdom component tests)
 pnpm build         # static site into build/
+pnpm build:mock    # same, with the mock backend baked in
+pnpm smoke         # build the mock site into build-mock/ and drive it in headless Chrome
 pnpm preview       # serve build/ locally
 ```
 
@@ -45,56 +64,103 @@ at build time.
 
 ## Configuration
 
-| Variable           | Default                 | Meaning                                        |
-| ------------------ | ----------------------- | ---------------------------------------------- |
-| `VITE_OCHNA_URL`   | `http://localhost:8080` | Backend base URL                               |
-| `VITE_OCHNA_MOCK`  | unset                   | `1` uses the in-memory mock; no server needed  |
+| Variable           | Default                 | Meaning                                                              |
+| ------------------ | ----------------------- | -------------------------------------------------------------------- |
+| `VITE_OCHNA_URL`   | `http://localhost:8080` | Backend base URL                                                     |
+| `VITE_OCHNA_MOCK`  | unset                   | `1` uses the in-memory mock (build time); no server needed          |
+| `OCHNA_BUILD_DIR`  | `build`                 | Output directory of `vite build` (the smoke test uses `build-mock`)  |
 
-See `.env.example`. A build without `VITE_OCHNA_MOCK=1` does not include the mock code.
+See `.env.example`. A plain production build does not contain the mock code or the
+demo credentials (checked by grepping `build/`).
 
 The backend must allow cross-origin requests from wherever the admin is served
 (CORS), unless a reverse proxy puts both on one origin.
 
 ## Mock mode
 
-`pnpm dev:mock` (or `VITE_OCHNA_MOCK=1 pnpm build`) replaces `fetch` with
-`src/lib/mock/backend.ts`, which implements the phase 0 contract: `/health`,
-`/schema`, `POST /schema/collections` (with `?dry_run=true` and `confirm`),
-`POST /schema/collections/{name}/fields`, and `DELETE /schema/collections/{name}`.
-State resets on page reload.
+Mock mode replaces `fetch` with `src/lib/mock/backend.ts`, an in-memory backend that
+implements the Phase 0 and Phase 1 contract, including errors: login with throttling
+(429 plus `Retry-After`), refresh-token rotation and reuse revocation, 401
+`token_expired`, items with the full filter language, sort, `fields`, `total_count`,
+the permission engine (field allow-list, filter, validation, presets, `public` role),
+roles, users, API tokens and the schema/migration endpoints. State lives in memory and
+resets on page reload.
 
-Dev helpers:
+Ways to turn it on:
 
-- A "Simulate remote change" button (mock bar under the header) bumps the schema
-  version, so you can see the change banner.
-- Collection names starting with `demo_rewrite_` or `demo_destructive_` get an extra
-  rewrite or destructive plan step, to try the confirmation flow.
-- Adding a NOT NULL field without a default (client API only) is classed `rewrite`.
+- `pnpm dev:mock`, or `VITE_OCHNA_MOCK=1 pnpm build` (`pnpm build:mock`): always on.
+- Dev server only: add `?mock=1` to any URL. It sticks for the browser session
+  (sessionStorage); `?mock=0` turns it off. Plain production builds ignore the flag.
+
+Demo accounts (also shown on the login page in mock mode):
+
+| Email                 | Password       | Role          |
+| --------------------- | -------------- | ------------- |
+| `admin@example.com`   | `ochna-admin`  | Administrator |
+| `editor@example.com`  | `ochna-editor` | Editor (restricted fields and filter) |
+
+Seed data: `articles` (57 items), `tags` (5 items), two roles, a `public` role with read
+access to published articles.
+
+Dev helpers in the mock bar under the header: "Simulate remote change" (bumps the schema
+version to see the change banner) and "Expire access token" (the next request gets
+401 `token_expired`, to watch the silent refresh). Collection names starting with
+`demo_rewrite_` or `demo_destructive_` get an extra rewrite or destructive plan step.
+
+### Smoke test
+
+`pnpm smoke` builds the mock site and drives it with `playwright-core` and the system
+Chrome (`/usr/bin/google-chrome`, or set `CHROME_PATH`) through login, throttling,
+paging, sort, filter builder and JSON, search, create with server error mapping,
+edit/delete, bulk delete, permission matrix save, users, tokens, refresh after
+expiry, the mobile menu, dark scheme and sign out. It fails on any console error.
+Screenshots go to `/tmp/ochna-admin-shots`.
+
+## Authentication
+
+- The access token (JWT) is kept **in memory only**.
+- The refresh token is kept in `localStorage` so that a reload does not sign the user
+  out; if storage is unavailable it falls back to memory. Trade-off: an XSS bug could
+  read it, which is why the server rotates refresh tokens on every use and revokes the
+  whole session when one is reused. Storage wins over memory when both exist, because
+  another tab may have rotated the token.
+- On 401 `token_expired` the client refreshes once (single flight, shared by parallel
+  requests) and retries. A rejected refresh clears the session and returns the user to
+  `/login?next=...`.
+- At start the app calls `GET /users/me` to restore the session.
 
 ## Layout
 
 ```
-src/lib/api/         typed client, wire types, errors
-src/lib/mock/        in-memory fake backend (fetch-compatible)
-src/lib/plan.ts      plan-class display and confirmation logic
-src/lib/collection-form.ts  form validation and request building
-src/lib/stores/      polling state (runes)
-src/lib/components/  ClassBadge, PlanView, ConnectionStatus, VersionBanner
-src/lib/styles/      design tokens and base CSS
-src/routes/          pages
+src/lib/api/          typed client (auth, refresh, 429), wire types, errors, token store
+src/lib/mock/         in-memory backend: query language, schema planner, seed, permission engine
+src/lib/filter/       filter tree model: JSON <-> tree, operators per type, limits
+src/lib/items/        form generation and validation, list query state
+src/lib/permissions.ts permission matrix model (field/filter/preset helpers)
+src/lib/nav.ts        safe `next` redirects, active-path logic
+src/lib/stores/       auth, live schema/health polling (runes)
+src/lib/components/   FilterBuilder, ItemForm, FieldInput, PermissionEditor, ConfirmDialog, ...
+src/lib/styles/       design tokens and base CSS
+src/routes/           pages
+e2e/smoke.mjs         headless browser smoke test against the mock build
 ```
 
 Note: SvelteKit 3 removed the `$lib` alias, so internal imports use the `#lib/*`
 subpath import declared in `package.json` (with explicit file extensions).
 Config lives in `vite.config.ts`; there is no `svelte.config.js`.
 
-## API assumptions
+## Accessibility and layout
 
-The final contract (`docs/api-phase0.md`) was not available when this was written.
-The client follows the contract in the task brief, plus these guesses to verify:
+Skip link, landmarks, labelled controls, `aria-invalid` plus described-by on field
+errors, focus moved to the first invalid field, native `<dialog>` for confirmations,
+visible focus, and tables that scroll inside their wrapper. The sidebar collapses to a
+menu button on narrow screens. Colours follow `prefers-color-scheme`.
 
-- `POST /schema/collections/{name}/fields` takes one flat field object
-  (`{name, type, nullable?, unique?, default?, confirm?}`).
-- A confirmation-required 409 carries the plan as `plan` (or `error.plan`).
-- Errors expose a message as `error` (string), `error.message`, or `message`.
-- `DELETE` sends `{confirm: boolean}` in the request body.
+## Deviations from `docs/api-phase1.md`
+
+- "Not empty" is a UI-only operator sent as `{"_empty": false}`.
+- Bulk delete uses `DELETE /items/{collection}` with `{"keys": [...]}`.
+- When a role may not read some columns, the list page retries with `fields=*` after a
+  `field_not_allowed` response and hides the unreadable columns.
+- The mock mirrors the documented errors, but it is not the real engine; filter
+  semantics for edge cases (collation, timestamp precision) can differ from Postgres.

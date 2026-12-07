@@ -5,9 +5,9 @@ Implemented in `crates/ochna-server/src/api.rs`; behaviour is covered by the int
 `crates/ochna-server/tests/`.
 
 - Default listen address: `127.0.0.1:8080` (`OCHNA_BIND`). In a container use `0.0.0.0:8080`.
-- CORS is fully permissive in Phase 0 (any origin, method and header; preflight handled).
+- CORS was fully permissive in Phase 0; Phase 1 makes it configurable (see `api-phase1.md`).
 - Request bodies must be `Content-Type: application/json`. Unknown keys in bodies are rejected (422).
-- There is no authentication yet.
+- Phase 0 had no authentication. Since Phase 1 every endpoint here requires auth: see [`api-phase1.md`](api-phase1.md).
 
 ## Concepts
 

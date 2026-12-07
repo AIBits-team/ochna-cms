@@ -1,11 +1,10 @@
-//! HTTP API (Phase 0). The wire contract is documented in `docs/api-phase0.md`.
+//! Phase 0 schema endpoints (shapes in `docs/api-phase0.md`), now behind
+//! authentication: reading needs app access, changing needs an administrator.
 
 use axum::{
     Json, Router,
-    extract::{
-        FromRequest, FromRequestParts, Path, Query, Request, State, rejection::JsonRejection,
-    },
-    http::{StatusCode, request::Parts},
+    extract::{Path, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
@@ -14,16 +13,17 @@ use ochna_schema::{
     ApplyOptions, Change, ChangeReport, CollectionDef, FieldDef, FieldPatch, FieldType,
     SchemaService, SchemaSnapshot,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
-use crate::error::ApiError;
+use crate::{
+    error::ApiError,
+    extract::{Admin, ApiJson, ApiQuery, AppAccess},
+    state::AppState,
+};
 
-pub fn router(service: SchemaService) -> Router {
+pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
         .route("/schema", get(get_schema))
         .route("/schema/collections", post(create_collection))
         .route(
@@ -35,36 +35,6 @@ pub fn router(service: SchemaService) -> Router {
             "/schema/collections/{name}/fields/{field}",
             patch(update_field).delete(drop_field),
         )
-        .layer(TraceLayer::new_for_http())
-        // Dev-permissive CORS: the admin UI is served from another origin.
-        .layer(CorsLayer::permissive())
-        .with_state(service)
-}
-
-// ---------- extractors ----------
-
-/// JSON body extractor that reports malformed input in our error shape.
-struct ApiJson<T>(T);
-
-impl<S, T> FromRequest<S> for ApiJson<T>
-where
-    S: Send + Sync,
-    T: DeserializeOwned,
-{
-    type Rejection = ApiError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(v)) => Ok(ApiJson(v)),
-            Err(rej) => Err(match rej {
-                // Well-formed JSON of the wrong shape (unknown field, bad type name, ...)
-                JsonRejection::JsonDataError(e) => {
-                    ApiError::Domain(Error::Validation(e.body_text()))
-                }
-                other => ApiError::BadRequest(other.body_text()),
-            }),
-        }
-    }
 }
 
 /// Query string flags shared by all mutating endpoints.
@@ -75,25 +45,6 @@ struct FlagsQuery {
     #[serde(default)]
     confirm: bool,
 }
-
-struct ApiQuery<T>(T);
-
-impl<S, T> FromRequestParts<S> for ApiQuery<T>
-where
-    S: Send + Sync,
-    T: DeserializeOwned,
-{
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        Query::<T>::from_request_parts(parts, state)
-            .await
-            .map(|Query(v)| ApiQuery(v))
-            .map_err(|e| ApiError::BadRequest(e.body_text()))
-    }
-}
-
-// ---------- responses ----------
 
 #[derive(Serialize)]
 struct SchemaResponse<'a> {
@@ -143,35 +94,10 @@ fn respond(service: &SchemaService, report: ChangeReport, ok_status: StatusCode)
     (status, Json(body)).into_response()
 }
 
-// ---------- handlers ----------
-
-async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
-}
-
-async fn ready(State(svc): State<SchemaService>) -> Response {
-    match sqlx::query("SELECT 1").execute(svc.pool()).await {
-        Ok(_) => Json(json!({
-            "status": "ready",
-            "node_id": svc.node_id(),
-            "version": svc.handle().version(),
-        }))
-        .into_response(),
-        Err(e) => {
-            tracing::warn!(error = %e, "readiness check failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "status": "unavailable", "node_id": svc.node_id() })),
-            )
-                .into_response()
-        }
-    }
-}
-
-async fn get_schema(State(svc): State<SchemaService>) -> Response {
-    let snapshot = svc.snapshot();
+async fn get_schema(_who: AppAccess, State(st): State<AppState>) -> Response {
+    let snapshot = st.schema.snapshot();
     let body = SchemaResponse {
-        node_id: svc.node_id(),
+        node_id: st.schema.node_id(),
         snapshot: &snapshot,
     };
     Json(body).into_response()
@@ -188,7 +114,8 @@ struct CreateCollectionBody {
 }
 
 async fn create_collection(
-    State(svc): State<SchemaService>,
+    _who: Admin,
+    State(st): State<AppState>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
     ApiJson(body): ApiJson<CreateCollectionBody>,
 ) -> Result<Response, ApiError> {
@@ -197,12 +124,13 @@ async fn create_collection(
         confirm: q.confirm || body.confirm,
     };
     let def = CollectionDef::new(body.name, body.fields);
-    let report = svc.apply(Change::CreateCollection(def), opts).await?;
-    Ok(respond(&svc, report, StatusCode::CREATED))
+    let report = st.schema.apply(Change::CreateCollection(def), opts).await?;
+    Ok(respond(&st.schema, report, StatusCode::CREATED))
 }
 
 async fn drop_collection(
-    State(svc): State<SchemaService>,
+    _who: Admin,
+    State(st): State<AppState>,
     Path(name): Path<String>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
 ) -> Result<Response, ApiError> {
@@ -210,15 +138,17 @@ async fn drop_collection(
         dry_run: q.dry_run,
         confirm: q.confirm,
     };
-    let report = svc
+    let report = st
+        .schema
         .apply(Change::DropCollection { collection: name }, opts)
         .await?;
-    Ok(respond(&svc, report, StatusCode::OK))
+    Ok(respond(&st.schema, report, StatusCode::OK))
 }
 
 /// `POST .../fields` takes a field definition plus an optional `confirm`.
 async fn add_field(
-    State(svc): State<SchemaService>,
+    _who: Admin,
+    State(st): State<AppState>,
     Path(name): Path<String>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
     ApiJson(mut body): ApiJson<serde_json::Map<String, serde_json::Value>>,
@@ -234,7 +164,8 @@ async fn add_field(
         dry_run: q.dry_run,
         confirm: q.confirm || confirm_in_body,
     };
-    let report = svc
+    let report = st
+        .schema
         .apply(
             Change::AddField {
                 collection: name,
@@ -243,7 +174,7 @@ async fn add_field(
             opts,
         )
         .await?;
-    Ok(respond(&svc, report, StatusCode::CREATED))
+    Ok(respond(&st.schema, report, StatusCode::CREATED))
 }
 
 /// Distinguishes an absent key from an explicit `null` (clear the default).
@@ -270,7 +201,8 @@ struct PatchFieldBody {
 }
 
 async fn update_field(
-    State(svc): State<SchemaService>,
+    _who: Admin,
+    State(st): State<AppState>,
     Path((name, field)): Path<(String, String)>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
     ApiJson(body): ApiJson<PatchFieldBody>,
@@ -286,7 +218,8 @@ async fn update_field(
         unique: body.unique,
         default: body.default,
     };
-    let report = svc
+    let report = st
+        .schema
         .apply(
             Change::UpdateField {
                 collection: name,
@@ -296,11 +229,12 @@ async fn update_field(
             opts,
         )
         .await?;
-    Ok(respond(&svc, report, StatusCode::OK))
+    Ok(respond(&st.schema, report, StatusCode::OK))
 }
 
 async fn drop_field(
-    State(svc): State<SchemaService>,
+    _who: Admin,
+    State(st): State<AppState>,
     Path((name, field)): Path<(String, String)>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
 ) -> Result<Response, ApiError> {
@@ -308,7 +242,8 @@ async fn drop_field(
         dry_run: q.dry_run,
         confirm: q.confirm,
     };
-    let report = svc
+    let report = st
+        .schema
         .apply(
             Change::DropField {
                 collection: name,
@@ -317,5 +252,5 @@ async fn drop_field(
             opts,
         )
         .await?;
-    Ok(respond(&svc, report, StatusCode::OK))
+    Ok(respond(&st.schema, report, StatusCode::OK))
 }

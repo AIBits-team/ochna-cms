@@ -6,6 +6,7 @@
     FIELD_TYPES,
     type PlanStep
   } from '#lib/api/index.ts';
+  import AdminOnly from '#lib/components/AdminOnly.svelte';
   import PlanView from '#lib/components/PlanView.svelte';
   import { isValid, newRow, toRequest, validateForm, type FieldRow } from '#lib/collection-form.ts';
   import { applyLabel, requiresConfirmation, risky } from '#lib/plan.ts';
@@ -108,6 +109,8 @@
 </svelte:head>
 
 <h1>New collection</h1>
+
+<AdminOnly>
 
 {#if step === 'done'}
   <div class="card ok" role="status" data-testid="applied">
@@ -219,6 +222,7 @@
     </section>
   {/if}
 {/if}
+</AdminOnly>
 
 <style>
   form {

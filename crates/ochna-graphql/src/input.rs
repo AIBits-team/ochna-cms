@@ -107,10 +107,7 @@ pub(crate) fn page_args(a: &ObjectAccessor<'_>) -> Result<(Option<u32>, u64), Gq
 /// are absent stay absent; an explicit `null` is sent as `null`. A `BigInt`
 /// given as a numeric string is turned into a number, because the IR (like
 /// REST) wants JSON numbers for integers.
-pub(crate) fn item_from(
-    coll: &CollectionDef,
-    v: ValueAccessor<'_>,
-) -> Result<Record, GqlError> {
+pub(crate) fn item_from(coll: &CollectionDef, v: ValueAccessor<'_>) -> Result<Record, GqlError> {
     let Json::Object(mut map) = to_json(v.as_value())? else {
         return Err(GqlError::invalid_request("item data must be an object"));
     };
@@ -119,9 +116,10 @@ pub(crate) fn item_from(
             continue;
         }
         if let Some(Json::String(s)) = map.get(&f.name) {
-            let n: i64 = s.trim().parse().map_err(|_| {
-                GqlError::invalid_value(&f.name, "expected an integer")
-            })?;
+            let n: i64 = s
+                .trim()
+                .parse()
+                .map_err(|_| GqlError::invalid_value(&f.name, "expected an integer"))?;
             map.insert(f.name.clone(), Json::from(n));
         }
     }
@@ -144,7 +142,10 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        assert_eq!(to_json(&v).unwrap(), serde_json::json!({"a": "ASC", "b": 3}));
+        assert_eq!(
+            to_json(&v).unwrap(),
+            serde_json::json!({"a": "ASC", "b": 3})
+        );
     }
 
     #[test]

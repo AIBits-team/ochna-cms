@@ -72,7 +72,6 @@ impl GqlError {
 // No `Display` / `std::error::Error`: that would make `?` convert a `GqlError` through
 // async-graphql's blanket `From<impl Display>` and silently drop `extensions.code`.
 
-
 /// Parameters of a list request, already parsed (same shape as the REST
 /// adapter's).
 #[derive(Debug, Default, Clone)]

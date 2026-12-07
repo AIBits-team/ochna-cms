@@ -63,20 +63,35 @@ pub fn measure(doc: &ExecutableDocument, variables: &Variables) -> (usize, u64) 
 struct Measure<'a> {
     fragments: &'a HashMap<Name, Positioned<FragmentDefinition>>,
     variables: &'a Variables,
-    /// Fragment name -> (depth, complexity); a fragment costs the same wherever it is spread.
-    memo: HashMap<&'a Name, (usize, u64)>,
+    /// (fragment name, enclosing list limit) -> (depth, complexity).
+    memo: HashMap<(&'a Name, Option<u64>), (usize, u64)>,
     /// Fragments being measured (a cycle is a validation error later, not a loop here).
     active: HashSet<&'a Name>,
 }
 
 impl<'a> Measure<'a> {
     fn set(&mut self, set: &'a SelectionSet) -> (usize, u64) {
+        self.child_set(set, None)
+    }
+
+    /// `limit` is the limit of the list field whose children these are: its
+    /// `items` field is paid per row.
+    fn child_set(&mut self, set: &'a SelectionSet, limit: Option<u64>) -> (usize, u64) {
         let (mut depth, mut cost) = (0, 0u64);
         for sel in &set.items {
             let (d, c) = match &sel.node {
-                Selection::Field(f) => self.field(&f.node),
-                Selection::InlineFragment(i) => self.set(&i.node.selection_set.node),
-                Selection::FragmentSpread(s) => self.fragment(&s.node.fragment_name.node),
+                Selection::Field(f) => {
+                    let (d, c) = self.field(&f.node);
+                    match (limit, f.node.name.node.as_str()) {
+                        // A page's `items` (an object selection, not a scalar field named items).
+                        (Some(l), "items") if !f.node.selection_set.node.items.is_empty() => {
+                            (d, c.saturating_mul(l.max(1)))
+                        }
+                        _ => (d, c),
+                    }
+                }
+                Selection::InlineFragment(i) => self.child_set(&i.node.selection_set.node, limit),
+                Selection::FragmentSpread(s) => self.fragment(&s.node.fragment_name.node, limit),
             };
             depth = depth.max(d);
             cost = cost.saturating_add(c);
@@ -84,8 +99,8 @@ impl<'a> Measure<'a> {
         (depth, cost)
     }
 
-    fn fragment(&mut self, name: &'a Name) -> (usize, u64) {
-        if let Some(r) = self.memo.get(name) {
+    fn fragment(&mut self, name: &'a Name, limit: Option<u64>) -> (usize, u64) {
+        if let Some(r) = self.memo.get(&(name, limit)) {
             return *r;
         }
         let Some(def) = self.fragments.get(name) else {
@@ -94,9 +109,9 @@ impl<'a> Measure<'a> {
         if !self.active.insert(name) {
             return (0, 0);
         }
-        let r = self.set(&def.node.selection_set.node);
+        let r = self.child_set(&def.node.selection_set.node, limit);
         self.active.remove(name);
-        self.memo.insert(name, r);
+        self.memo.insert((name, limit), r);
         r
     }
 
@@ -105,65 +120,27 @@ impl<'a> Measure<'a> {
             // `__typename` is free, introspection roots cost one.
             return (0, u64::from(f.name.node != "__typename"));
         }
+        // Every field's children are measured as if it were a list: only an
+        // `items` child with a selection set is ever multiplied.
         let limit = f
             .arguments
             .iter()
             .find(|(name, _)| name.node == "limit")
-            .map(|(_, v)| {
+            .map_or(Some(u64::from(DEFAULT_LIMIT)), |(_, v)| {
                 let resolved = v
                     .node
                     .clone()
                     .into_const_with(|name| self.variables.get(&name).cloned().ok_or(()));
-                match resolved {
-                    Ok(async_graphql::Value::Number(n)) => n.as_u64(),
-                    _ => None,
-                }
-                .unwrap_or(u64::from(DEFAULT_LIMIT))
-            });
-        // Children of a list field: `items` is paid per row, the rest once.
-        let mut depth = 0;
-        let mut cost = 0u64;
-        for sel in &f.selection_set.node.items {
-            let (d, c) = self.child(sel, limit);
-            depth = depth.max(d);
-            cost = cost.saturating_add(c);
-        }
-        (depth + 1, cost.saturating_add(1))
-    }
-
-    fn child(&mut self, sel: &'a Positioned<Selection>, limit: Option<u64>) -> (usize, u64) {
-        match &sel.node {
-            Selection::Field(f) => {
-                let (d, c) = self.field(&f.node);
-                match (limit, f.node.name.node.as_str()) {
-                    (Some(l), "items") => (d, c.saturating_mul(l.max(1))),
-                    _ => (d, c),
-                }
-            }
-            Selection::InlineFragment(i) => self.child_set(&i.node.selection_set.node, limit),
-            Selection::FragmentSpread(s) => {
-                // A spread directly under a list field: measure it with the same multiplier.
-                let name = &s.node.fragment_name.node;
-                match self.fragments.get(name) {
-                    Some(def) if self.active.insert(name) => {
-                        let r = self.child_set(&def.node.selection_set.node, limit);
-                        self.active.remove(name);
-                        r
+                Some(
+                    match resolved {
+                        Ok(async_graphql::Value::Number(n)) => n.as_u64(),
+                        _ => None,
                     }
-                    _ => (0, 0),
-                }
-            }
-        }
-    }
-
-    fn child_set(&mut self, set: &'a SelectionSet, limit: Option<u64>) -> (usize, u64) {
-        let (mut depth, mut cost) = (0, 0u64);
-        for sel in &set.items {
-            let (d, c) = self.child(sel, limit);
-            depth = depth.max(d);
-            cost = cost.saturating_add(c);
-        }
-        (depth, cost)
+                    .unwrap_or(u64::from(DEFAULT_LIMIT)),
+                )
+            });
+        let (depth, cost) = self.child_set(&f.selection_set.node, limit);
+        (depth + 1, cost.saturating_add(1))
     }
 }
 
@@ -196,7 +173,12 @@ fn root_fields(doc: &ExecutableDocument) -> Vec<&str> {
         DocumentOperations::Multiple(map) => map.values().collect(),
     };
     for op in ops {
-        walk(doc, &op.node.selection_set.node, &mut HashSet::new(), &mut out);
+        walk(
+            doc,
+            &op.node.selection_set.node,
+            &mut HashSet::new(),
+            &mut out,
+        );
     }
     out
 }
@@ -270,7 +252,9 @@ impl Extension for LimitsExt {
                         self.options.max_depth
                     ),
                 )
-                .with_details(serde_json::json!({ "depth": depth, "max_depth": self.options.max_depth })),
+                .with_details(
+                    serde_json::json!({ "depth": depth, "max_depth": self.options.max_depth }),
+                ),
             ));
         }
         if cost > self.options.max_complexity as u64 {
@@ -308,9 +292,20 @@ mod tests {
     #[test]
     fn depth_counts_fields_not_introspection() {
         assert_eq!(m("{ a { b { c } } }", serde_json::json!({})).0, 3);
-        assert_eq!(m("{ a { ...F } } fragment F on T { b { c } }", serde_json::json!({})).0, 3);
         assert_eq!(
-            m("{ __schema { types { fields { type { ofType { name } } } } } }", serde_json::json!({})).0,
+            m(
+                "{ a { ...F } } fragment F on T { b { c } }",
+                serde_json::json!({})
+            )
+            .0,
+            3
+        );
+        assert_eq!(
+            m(
+                "{ __schema { types { fields { type { ofType { name } } } } } }",
+                serde_json::json!({})
+            )
+            .0,
             0
         );
         assert_eq!(m("{ __typename a }", serde_json::json!({})).0, 1);
@@ -319,7 +314,10 @@ mod tests {
     #[test]
     fn lists_multiply_by_their_limit() {
         // one list of 10 items, 2 fields each: 1 (list) + 10 * (1 + 2) = ... items(1) + id + title
-        let (_, c) = m("{ x_list(limit: 10) { items { id title } total_count } }", serde_json::json!({}));
+        let (_, c) = m(
+            "{ x_list(limit: 10) { items { id title } total_count } }",
+            serde_json::json!({}),
+        );
         // x_list 1 + items 10 * (1 + 2) + total_count 1
         assert_eq!(c, 1 + 10 * 3 + 1);
         // default limit 100
@@ -356,7 +354,10 @@ mod tests {
         assert!(d >= 40);
         assert!(c > 1_000_000, "doubles at every level: {c}");
         // a cycle does not loop
-        let (d, _) = m("{ ...A } fragment A on T { a { ...A } }", serde_json::json!({}));
+        let (d, _) = m(
+            "{ ...A } fragment A on T { a { ...A } }",
+            serde_json::json!({}),
+        );
         assert!(d <= 2);
     }
 }

@@ -48,6 +48,19 @@ For a first run you only need `DATABASE_URL` and either `OCHNA_JWT_SECRET` or
 | `OCHNA_CORS_ORIGINS` | empty (no CORS headers); in `OCHNA_DEV_INSECURE` mode: any origin | Browser origins allowed to call the API: a comma separated list such as `https://admin.example.com,http://localhost:5173` (scheme, host and port only, a trailing `/` is ignored), or `*` for any origin. `*` cannot be combined with other entries. With no CORS headers a browser app on another origin cannot call the API (curl and servers are unaffected), which is right when the admin and the API share one origin behind a reverse proxy. |
 | `OCHNA_BODY_LIMIT_BYTES` | `2097152` (2 MiB) | Largest accepted request body; bigger ones get `413 payload_too_large`. Must be a positive number. |
 
+### GraphQL
+
+`POST /graphql` is always mounted; see [graphql.md](graphql.md). Invalid values are a `configuration error` at startup.
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `OCHNA_GRAPHQL_MAX_DEPTH` | `10` | Deepest selection a query may have (introspection excluded); deeper is `query_too_deep`. |
+| `OCHNA_GRAPHQL_MAX_COMPLEXITY` | `100000` | One point per selected field times the `limit` (default 100) of each enclosing list; more is `query_too_complex`. |
+| `OCHNA_GRAPHQL_MAX_RELATION_ROWS` | `10000` | Most rows one batched one-to-many relation load may read before it fails with `limit_exceeded`. |
+| `OCHNA_GRAPHQL_INTROSPECTION` | `app_access` | Who may use `__schema` / `__type`: `app_access` (authenticated roles with app access, and admins: those who may read `GET /schema`), `on` (everyone, anonymous included) or `off` (nobody). |
+| `OCHNA_GRAPHQL_PLAYGROUND` | `false` | `1`, `true`, `yes` or `on` (any case) serves a GraphiQL page at `GET /graphql` (loaded from a CDN; for development). Otherwise `GET /graphql` is 404. |
+| `OCHNA_GRAPHQL_INFER_RELATIONS` | `true` | Derive relation fields from `<collection>_id` uuid fields; `0`, `false`, `no` or `off` turns the derivation off. |
+
 ### Logging
 
 | Variable | Default | Meaning |

@@ -11,6 +11,7 @@ supersedes an earlier one rather than rewriting it.
 | [003](003-operation-ir-and-protocol-adapters.md) | Canonical Operation IR, protocol adapters, single enforcement point | Proposed |
 | [004](004-single-binary-service-roles.md) | One binary with service roles | Proposed |
 | [005](005-svelte-spa-admin.md) | Svelte 5 + SvelteKit static SPA admin embedded in the binary | Proposed |
+| [006](006-graphql-adapter.md) | GraphQL adapter on a dynamic schema | Proposed |
 
 Start a new ADR by copying [template.md](template.md) to the next free number. See
 [CONTRIBUTING.md](../../CONTRIBUTING.md#adr-and-rfc-process) for the process.

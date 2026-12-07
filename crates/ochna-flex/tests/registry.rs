@@ -567,3 +567,71 @@ async fn a_stale_node_cannot_write_with_an_old_definition() {
     assert_eq!(db.count("flex_v_integer").await, 1);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn the_attribute_cap_counts_declared_and_inferred_attributes() {
+    let db = TestDb::create().await;
+    db.collection(
+        "c",
+        CollectionOptions {
+            infer_attributes: true,
+            projection: true,
+        },
+    )
+    .await;
+    db.store
+        .update_collection("c", None, Some(3))
+        .await
+        .unwrap();
+    db.attrs("c", &[("a", FieldType::String)]).await;
+    // an inferred attribute counts, up to the cap
+    db.ok(json!({"op": "create", "collection": "c", "items": [{"a": "x", "b": 1, "c": true}]}))
+        .await;
+    let e = db
+        .run(json!({"op": "create", "collection": "c", "items": [{"d": 1}]}))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "limit_exceeded", "{e}");
+    assert_eq!(db.count("flex_entities").await, 1, "nothing was written");
+    let e = db
+        .store
+        .define_attribute("c", AttributeSpec::new("e", FieldType::String))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "limit_exceeded");
+    // a retired attribute frees its slot
+    db.store.retire_attribute("c", "b").await.unwrap();
+    db.store
+        .define_attribute("c", AttributeSpec::new("e", FieldType::String))
+        .await
+        .unwrap();
+    // the cap cannot go below what exists, nor outside 1..=1000
+    let e = db
+        .store
+        .update_collection("c", None, Some(2))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "conflict");
+    for bad in [0, 1001] {
+        let e = db
+            .store
+            .update_collection("c", None, Some(bad))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "invalid_operation", "{bad}");
+    }
+    db.store
+        .update_collection("c", None, Some(1000))
+        .await
+        .unwrap();
+    assert_eq!(db.store.registry("c").await.unwrap().max_attributes, 1000);
+    // turning inference off and on changes the registry version
+    let v = schema_version(&db, "c").await;
+    db.store
+        .update_collection("c", Some(false), None)
+        .await
+        .unwrap();
+    assert!(schema_version(&db, "c").await > v);
+    assert!(!db.store.registry("c").await.unwrap().infer_attributes);
+    db.cleanup().await;
+}

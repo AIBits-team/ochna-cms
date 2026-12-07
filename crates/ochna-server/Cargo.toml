@@ -18,6 +18,7 @@ path = "src/main.rs"
 ochna-core.workspace = true
 ochna-db.workspace = true
 ochna-schema.workspace = true
+ochna-flex.workspace = true
 ochna-query.workspace = true
 ochna-auth.workspace = true
 ochna-changeset.workspace = true

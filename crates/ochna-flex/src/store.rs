@@ -187,6 +187,13 @@ impl FlexStore {
         self.load_meta(&mut conn, collection).await
     }
 
+    /// The collection's registry read from the database, bypassing (and
+    /// refreshing) the cache.
+    pub async fn fresh_registry(&self, collection: &str) -> Result<Arc<CollectionMeta>> {
+        let mut conn = self.inner.pool.acquire().await?;
+        self.load_meta(&mut conn, collection).await
+    }
+
     async fn load_meta(&self, conn: &mut PgConnection, name: &str) -> Result<Arc<CollectionMeta>> {
         let meta = load(conn, name)
             .await?
@@ -277,6 +284,50 @@ impl FlexStore {
         }
         self.inner.cache.invalidate(name);
         self.registry(name).await
+    }
+
+    /// Change whether writes infer unknown attributes and the attribute cap of
+    /// an existing collection. `None` leaves a setting alone. Lowering the cap
+    /// below the number of live attributes is a `Conflict`.
+    pub async fn update_collection(
+        &self,
+        name: &str,
+        infer_attributes: Option<bool>,
+        max_attributes: Option<u32>,
+    ) -> Result<()> {
+        if max_attributes.is_some_and(|m| m == 0 || m > 1000) {
+            return Err(invalid_op("max_attributes must be between 1 and 1000"));
+        }
+        let mut tx = self.inner.pool.begin().await?;
+        let meta = self.lock_collection(&mut tx, name).await?;
+        if let Some(m) = max_attributes
+            && (m as usize) < meta.attributes.len()
+        {
+            return Err(QueryError::Conflict {
+                constraint: None,
+                message: format!(
+                    "'{name}' has {} attributes, more than the requested limit {m}",
+                    meta.attributes.len()
+                ),
+            });
+        }
+        let infer = infer_attributes.unwrap_or(meta.infer_attributes);
+        let max = max_attributes.unwrap_or(meta.max_attributes);
+        if infer == meta.infer_attributes && max == meta.max_attributes {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE flex_collections SET infer_attributes = $2, max_attributes = $3 WHERE name = $1",
+        )
+        .bind(name)
+        .bind(infer)
+        .bind(i32::try_from(max).unwrap_or(i32::MAX))
+        .execute(&mut *tx)
+        .await?;
+        self.bump(&mut tx, name).await?;
+        tx.commit().await?;
+        self.inner.cache.invalidate(name);
+        Ok(())
     }
 
     /// Delete the collection, its attributes and every entity (irreversible).
@@ -557,6 +608,19 @@ impl FlexStore {
         }
         if let Some(d) = spec.default.as_ref().filter(|d| !d.is_null()) {
             coerce(spec.value_type, &spec.name, d, Mode::Write)?;
+        }
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM flex_attributes WHERE collection = $1 AND retired_at IS NULL",
+        )
+        .bind(&meta.name)
+        .fetch_one(&mut *conn)
+        .await?;
+        if live >= i64::from(meta.max_attributes) {
+            return Err(QueryError::LimitExceeded(format!(
+                "collection '{}' already has {live} attributes, its limit is {} (max_attributes); \
+                 cannot define '{}'",
+                meta.name, meta.max_attributes, spec.name
+            )));
         }
         let default = spec.default.clone().filter(|d| !d.is_null());
         let id: i32 = sqlx::query_scalar(
@@ -1142,6 +1206,15 @@ async fn load_rows(conn: &mut PgConnection, cx: &Cx<'_>, ids: &[Uuid]) -> Result
 fn merged<'a>(cx: &Cx<'a>, client: &Record) -> Result<Vec<(&'a AttributeDef, Json)>> {
     let mut out: Vec<(&'a AttributeDef, Json)> = Vec::new();
     for (k, v) in client {
+        // Like the typed path: a name the collection does not know is
+        // `unknown_field` whatever the caller may write. (With inference on an
+        // unknown name is judged by `writable_fields`, as it defines an attribute.)
+        if cx.meta.attribute(k).is_none() && !cx.meta.infer_attributes {
+            return Err(QueryError::UnknownField {
+                collection: cx.meta.name.clone(),
+                field: k.clone(),
+            });
+        }
         cx.writable(k)?;
         match cx.meta.attribute(k) {
             Some(a) => out.push((a, v.clone())),

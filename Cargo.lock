@@ -1579,6 +1579,7 @@ dependencies = [
  "ochna-changeset",
  "ochna-core",
  "ochna-db",
+ "ochna-flex",
  "ochna-graphql",
  "ochna-query",
  "ochna-schema",

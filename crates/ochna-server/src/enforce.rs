@@ -7,18 +7,26 @@
 //! row filter and its `validation` expression) **inside the same transaction**
 //! as the write, rolling everything back when a check fails. Adapters never
 //! talk to `ochna-query` directly.
+//!
+//! Each collection has a storage backend chosen by its mode: typed collections
+//! run through `ochna_query` on the main pool, flex collections through
+//! `ochna_flex::FlexStore` on the flex pool. Both take the same [`Operation`],
+//! [`Scope`] and [`VarContext`] and return the same [`Output`] and
+//! [`QueryError`] codes, so everything else here (permission resolution, the
+//! post-write checks, error mapping) is shared and identical for both.
 
 use std::sync::Arc;
 
 use axum::http::StatusCode;
 use ochna_auth::{Accountability, Action, AuthService, PolicySnapshot, ResolvedPermission};
+use ochna_flex::FlexStore;
 use ochna_query::{
     CreateOp, DeleteOp, FieldSelector, Filter, Operation, Output, QueryError, ReadOp, Record,
-    Scope, SortSpec, Target, UpdateOp, VarContext, execute, execute_in,
+    Scope, SortSpec, Target, UpdateOp, VarContext,
 };
-use ochna_schema::{SchemaService, SchemaSnapshot};
+use ochna_schema::{CollectionMode, SchemaService, SchemaSnapshot};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -41,11 +49,60 @@ pub struct ReadParams {
 pub struct Enforcer {
     schema: SchemaService,
     auth: AuthService,
+    /// The flex store, when the server has a flex database configured.
+    flex: Option<FlexStore>,
+}
+
+/// Where a collection's items live.
+#[derive(Clone)]
+enum Backend {
+    Typed(PgPool),
+    Flex(FlexStore),
+}
+
+impl Backend {
+    async fn begin(&self) -> Result<Transaction<'static, Postgres>, ApiError> {
+        let pool = match self {
+            Backend::Typed(p) => p,
+            Backend::Flex(f) => f.pool(),
+        };
+        pool.begin().await.map_err(db_error)
+    }
+
+    /// Run `op` in its own statement(s) (reads).
+    async fn run(
+        &self,
+        snapshot: &SchemaSnapshot,
+        op: Operation,
+        scope: Scope,
+        vars: VarContext,
+    ) -> Result<Output, QueryError> {
+        match self {
+            Backend::Typed(pool) => ochna_query::execute(pool, snapshot, op, scope, vars).await,
+            Backend::Flex(flex) => flex.execute(op, scope, vars).await,
+        }
+    }
+
+    /// Run `op` on the caller's connection or transaction.
+    async fn run_in(
+        &self,
+        conn: &mut PgConnection,
+        snapshot: &SchemaSnapshot,
+        op: Operation,
+        scope: Scope,
+        vars: VarContext,
+    ) -> Result<Output, QueryError> {
+        match self {
+            Backend::Typed(_) => ochna_query::execute_in(conn, snapshot, op, scope, vars).await,
+            Backend::Flex(flex) => flex.execute_in(conn, op, scope, vars).await,
+        }
+    }
 }
 
 /// Everything resolved for one operation.
 struct Ctx {
     snapshot: Arc<SchemaSnapshot>,
+    backend: Backend,
     perm: ResolvedPermission,
     scope: Scope,
     vars: VarContext,
@@ -53,7 +110,17 @@ struct Ctx {
 
 impl Enforcer {
     pub fn new(schema: SchemaService, auth: AuthService) -> Self {
-        Enforcer { schema, auth }
+        Enforcer {
+            schema,
+            auth,
+            flex: None,
+        }
+    }
+
+    /// Serve flex collections from this store.
+    pub fn with_flex(mut self, flex: Option<FlexStore>) -> Self {
+        self.flex = flex;
+        self
     }
 
     /// Check that the caller may attempt `action` on `collection` at all
@@ -87,15 +154,10 @@ impl Enforcer {
         }
         op.offset = p.offset;
         op.total_count = p.total_count;
-        execute(
-            self.schema.pool(),
-            &cx.snapshot,
-            Operation::Read(op),
-            cx.scope,
-            cx.vars,
-        )
-        .await
-        .map_err(|e| map_query(who, e))
+        cx.backend
+            .run(&cx.snapshot, Operation::Read(op), cx.scope, cx.vars)
+            .await
+            .map_err(|e| map_query(who, e))
     }
 
     /// One item; `404` when missing or not visible.
@@ -177,10 +239,9 @@ impl Enforcer {
         action: Action,
         op: Operation,
     ) -> Result<Output, ApiError> {
-        let mut tx = self.schema.pool().begin().await.map_err(db_error)?;
-        let out = self
-            .write_in(&mut tx, self.schema.snapshot(), who, collection, action, op)
-            .await?;
+        let cx = self.prepare(who, collection, action)?;
+        let mut tx = cx.backend.begin().await?;
+        let out = run_write(&mut tx, &cx, who, collection, action, op).await?;
         // Dropping `tx` on any error above rolls everything back.
         tx.commit().await.map_err(db_error)?;
         Ok(out)
@@ -188,9 +249,11 @@ impl Enforcer {
 
     /// Run a write and its post-write checks on a transaction owned by the
     /// caller, compiled against `snapshot`. Nothing is committed here. Used by
-    /// change sets, whose writes share one transaction with schema changes
-    /// (so `snapshot` may hold uncommitted collections and fields). The
-    /// caller's system-column check ([`reject_reserved`]) is its own business.
+    /// change sets, whose writes share one transaction (on the main pool) with
+    /// schema changes, so `snapshot` may hold uncommitted collections and
+    /// fields. Flex collections live in another database and cannot join that
+    /// transaction, so they are refused here. The caller's system-column check
+    /// ([`reject_reserved`]) is its own business.
     pub async fn write_in(
         &self,
         conn: &mut PgConnection,
@@ -201,26 +264,14 @@ impl Enforcer {
         op: Operation,
     ) -> Result<Output, ApiError> {
         let cx = self.prepare_with(snapshot, who, collection, action)?;
-        let out = execute_in(
-            &mut *conn,
-            &cx.snapshot,
-            op,
-            cx.scope.clone(),
-            cx.vars.clone(),
-        )
-        .await
-        .map_err(|e| map_query(who, e))?;
-
-        if matches!(action, Action::Create | Action::Update) && !out.rows.is_empty() {
-            let ids = row_ids(&out.rows)?;
-            check_written(conn, &cx, collection, &ids)
-                .await
-                .map_err(|e| match e {
-                    CheckError::Query(q) => map_query(who, q),
-                    CheckError::Api(a) => a,
-                })?;
+        if matches!(cx.backend, Backend::Flex(_)) {
+            return Err(ApiError::http(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_supported",
+                format!("'{collection}' is a flex collection; change sets cannot write flex collections yet"),
+            ));
         }
-        Ok(out)
+        run_write(conn, &cx, who, collection, action, op).await
     }
 
     /// Whether `who` may perform `action` on `collection` writing `fields`:
@@ -289,13 +340,67 @@ impl Enforcer {
         } else {
             VarContext::for_user(who.user_id, who.role_id)
         };
+        let backend = self.backend(&snapshot, collection)?;
         Ok(Ctx {
             snapshot,
+            backend,
             perm,
             scope,
             vars,
         })
     }
+}
+
+impl Enforcer {
+    /// The backend of `collection`. An unknown collection is served by the
+    /// typed backend, which answers `404 unknown_collection` as it always did.
+    fn backend(&self, snapshot: &SchemaSnapshot, collection: &str) -> Result<Backend, ApiError> {
+        match snapshot.collection(collection).map(|c| c.mode) {
+            Some(CollectionMode::Flex) => match &self.flex {
+                Some(f) => Ok(Backend::Flex(f.clone())),
+                None => Err(ApiError::http(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "flex_unavailable",
+                    format!(
+                        "'{collection}' is a flex collection but this server has no flex database (OCHNA_FLEX_DATABASE_URL)"
+                    ),
+                )),
+            },
+            _ => Ok(Backend::Typed(self.schema.pool().clone())),
+        }
+    }
+}
+
+/// The write itself and its post-write checks, on the caller's transaction.
+async fn run_write(
+    conn: &mut PgConnection,
+    cx: &Ctx,
+    who: &Accountability,
+    collection: &str,
+    action: Action,
+    op: Operation,
+) -> Result<Output, ApiError> {
+    let out = cx
+        .backend
+        .run_in(
+            &mut *conn,
+            &cx.snapshot,
+            op,
+            cx.scope.clone(),
+            cx.vars.clone(),
+        )
+        .await
+        .map_err(|e| map_query(who, e))?;
+    if matches!(action, Action::Create | Action::Update) && !out.rows.is_empty() {
+        let ids = row_ids(&out.rows)?;
+        check_written(conn, cx, collection, &ids)
+            .await
+            .map_err(|e| match e {
+                CheckError::Query(q) => map_query(who, q),
+                CheckError::Api(a) => a,
+            })?;
+    }
+    Ok(out)
 }
 
 fn build_scope(
@@ -412,14 +517,16 @@ async fn count(
         filter: scope_filter,
         ..Scope::default()
     };
-    let out = execute_in(
-        conn,
-        &cx.snapshot,
-        Operation::Read(op),
-        scope,
-        cx.vars.clone(),
-    )
-    .await?;
+    let out = cx
+        .backend
+        .run_in(
+            conn,
+            &cx.snapshot,
+            Operation::Read(op),
+            scope,
+            cx.vars.clone(),
+        )
+        .await?;
     Ok(out.total_count.unwrap_or(0))
 }
 

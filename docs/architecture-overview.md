@@ -114,8 +114,8 @@ Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-pha
 
 | ADR | Decision | State in code |
 | --- | -------- | ------------- |
-| [001](adr/001-storage-modes.md) Storage modes | Real PostgreSQL tables by default; Flex (EAV) and hybrid collections later. | Typed tables are implemented (`c_<name>`). The Flex storage engine exists as the library crate `ochna-flex` ([ADR-008](adr/008-flex-eav-service.md)) with its own database; it is **not wired into the server** (no `mode` on collections, no REST routes), and hybrid collections do not exist. |
-| [008](adr/008-flex-eav-service.md) Flex EAV service | Typed value tables per type plus a JSONB projection in a separate database, same Operation IR and `Scope` as typed collections, Unix socket or TCP. | Library + tests + benchmark; gRPC service, server integration, hybrid and promotion are not built. |
+| [001](adr/001-storage-modes.md) Storage modes | Real PostgreSQL tables by default; Flex (EAV) and hybrid collections later. | Typed tables are implemented (`c_<name>`). Flex collections (`mode: flex`, [flex.md](flex.md)) are implemented: the EAV engine `ochna-flex` ([ADR-008](adr/008-flex-eav-service.md)) with its own database, wired into the schema registry and the enforcement point; hybrid collections do not exist. |
+| [008](adr/008-flex-eav-service.md) Flex EAV service | Typed value tables per type plus a JSONB projection in a separate database, same Operation IR and `Scope` as typed collections, Unix socket or TCP. | Engine + server integration (modes, REST, GraphQL, SOAP, OpenAPI) + tests + benchmark; the gRPC service, hybrid collections and promotion are not built. |
 | [002](adr/002-schema-registry-and-snapshots.md) Registry and snapshots | The registry in PostgreSQL is the source of truth; nodes serve from an immutable snapshot rebuilt on `NOTIFY`. | Implemented. |
 | [003](adr/003-operation-ir-and-protocol-adapters.md) Operation IR | Every protocol converts to one IR; one enforcement point. | IR, enforcement point and the REST, GraphQL (`POST /graphql`, [ADR-006](adr/006-graphql-adapter.md)) and SOAP ([ADR-007](adr/007-soap-adapter.md)) adapters are implemented. |
 | [004](adr/004-single-binary-service-roles.md) One binary, service roles | All-in-one by default; split deployment later behind a gateway, with NATS. | One all-in-one process. No role selection, gateway or bus. |
@@ -125,7 +125,7 @@ Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-pha
 ## Not built yet
 
 - gRPC and OData adapters. REST, GraphQL ([graphql.md](graphql.md)) and SOAP ([soap.md](soap.md)) exist.
-- Flex (EAV) in the server (the engine exists as a library, see ADR-008), hybrid collections and promotion of a flex field to a typed column.
+- Hybrid collections, relations on flex collections and promotion of a flex field to a typed column (Flex collections themselves exist, see [flex.md](flex.md)).
 - Service roles, the split deployment and the Pingora gateway.
 - NATS JetStream and Valkey: the compose file can start them (`--profile bus`), but the server
   does not connect to them, and the all-in-one server needs only PostgreSQL.

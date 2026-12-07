@@ -1206,6 +1206,15 @@ async fn load_rows(conn: &mut PgConnection, cx: &Cx<'_>, ids: &[Uuid]) -> Result
 fn merged<'a>(cx: &Cx<'a>, client: &Record) -> Result<Vec<(&'a AttributeDef, Json)>> {
     let mut out: Vec<(&'a AttributeDef, Json)> = Vec::new();
     for (k, v) in client {
+        // Like the typed path: a name the collection does not know is
+        // `unknown_field` whatever the caller may write. (With inference on an
+        // unknown name is judged by `writable_fields`, as it defines an attribute.)
+        if cx.meta.attribute(k).is_none() && !cx.meta.infer_attributes {
+            return Err(QueryError::UnknownField {
+                collection: cx.meta.name.clone(),
+                field: k.clone(),
+            });
+        }
         cx.writable(k)?;
         match cx.meta.attribute(k) {
             Some(a) => out.push((a, v.clone())),

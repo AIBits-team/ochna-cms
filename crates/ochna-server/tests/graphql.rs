@@ -17,8 +17,6 @@ use ochna_graphql::{
         Transport,
     },
 };
-use ochna_query::SortSpec;
-use ochna_schema::sync::SyncConfig;
 use serde_json::{Value, json};
 
 // ------------------------------------------------------------------ helpers

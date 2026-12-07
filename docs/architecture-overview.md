@@ -102,13 +102,13 @@ Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-pha
 | --- | -------- | ------------- |
 | [001](adr/001-storage-modes.md) Storage modes | Real PostgreSQL tables by default; Flex (EAV) and hybrid collections later. | Typed tables are implemented (`c_<name>`). Flex and hybrid do not exist. |
 | [002](adr/002-schema-registry-and-snapshots.md) Registry and snapshots | The registry in PostgreSQL is the source of truth; nodes serve from an immutable snapshot rebuilt on `NOTIFY`. | Implemented. |
-| [003](adr/003-operation-ir-and-protocol-adapters.md) Operation IR | Every protocol converts to one IR; one enforcement point. | IR, enforcement point and the REST adapter are implemented. No other adapter. |
+| [003](adr/003-operation-ir-and-protocol-adapters.md) Operation IR | Every protocol converts to one IR; one enforcement point. | IR, enforcement point, the REST adapter and the GraphQL adapter (`POST /graphql`, [ADR-006](adr/006-graphql-adapter.md)) are implemented. |
 | [004](adr/004-single-binary-service-roles.md) One binary, service roles | All-in-one by default; split deployment later behind a gateway, with NATS. | One all-in-one process. No role selection, gateway or bus. |
 | [005](adr/005-svelte-spa-admin.md) Svelte SPA admin | Static Svelte 5 + SvelteKit SPA embedded in the binary. | The SPA exists and works against the real API (and an in-memory mock). It is **not** embedded or served by the binary; it is a separate static site. |
 
 ## Not built yet
 
-- GraphQL, SOAP (and gRPC, OData) adapters; only REST exists.
+- SOAP (and gRPC, OData) adapters; REST and GraphQL exist.
 - Flex (EAV) storage and hybrid collections.
 - Service roles, the split deployment and the Pingora gateway.
 - NATS JetStream and Valkey: the compose file can start them (`--profile bus`), but the server

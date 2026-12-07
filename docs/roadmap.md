@@ -9,6 +9,7 @@
 | 0 | Foundations | 0-1 | A collection created on one node is live on a second node in under 1 second |
 | 1 | Core MVP | 1-3 | Install to working API in 15 minutes, and permission matrix tests pass |
 | 2 | Mesh API and Flex | 3-5 | Three protocols agree on a conformance suite |
+| 2.5 | Agent foundations | - | Claude Code adds a collection via MCP, a person approves, and undo restores the schema (**met**: `crates/ochna-server/tests/phase25_exit_gate.rs`) |
 | 3 | Content, publishing, AI panel | 5-8 | Chaos test passes; a three-platform post is published; a non-developer adds a field via the agent panel |
 | 4 | Ecosystem and 1.0 | 8-12 | A third-party WASM plugin runs; load test passes; security audit completed |
 
@@ -78,10 +79,18 @@ changes always need a person.
 
 | Item | State |
 | ---- | ----- |
-| Revisions and activity log (`ochna-audit`, [ADR-009](adr/009-revisions-and-activity-log.md)) | Done: `crates/ochna-audit`, append-only activity log and per-item revisions recorded in the write's transaction for every protocol and every schema change, `/activity` and revision routes ([ADR-009](adr/009-revisions-and-activity-log.md)) - in review. |
+| Revisions and activity log (`ochna-audit`, [ADR-009](adr/009-revisions-and-activity-log.md)) | Done: `crates/ochna-audit`, append-only activity log and per-item revisions recorded in the write's transaction for every protocol and every schema change, `/activity` and revision routes; change set writes, schema changes and lifecycle steps (`change_set.propose/approve/reject/apply/undo`) carry the change set id. |
 | Agent accounts with autonomy levels (`ochna-auth`, [ADR-010](adr/010-agent-principals.md)) | Done: agents in `ochna-auth` with an owner, an optional cap role (effective permissions are owner role intersected with the cap), an autonomy level (`suggest` < `draft` < `edit` < `publish`), pause/resume and short-lived `ochna_agt_` tokens; admin REST endpoints and an Agents page in the admin. Budgets are stored but not enforced yet. |
-| MCP server with read tools and schema annotations (`ochna-mcp`, [ADR-011](adr/011-mcp-server.md), [mcp.md](mcp.md)) | Done: stateless Streamable HTTP at `/mcp`, read-only tools and resources through the enforcement point, `description` / `agent_hint` annotations; `propose_changes` waits for change sets |
-| Change sets: plan, decide by autonomy level, apply in one transaction, undo ([ADR-012](adr/012-change-sets.md), [change-sets.md](change-sets.md)) | Done (`ochna-changeset`, `/change-sets`); applying permission and publish operations, and reading the level from agent accounts, are follow-ups |
+| MCP server with read tools and schema annotations (`ochna-mcp`, [ADR-011](adr/011-mcp-server.md), [mcp.md](mcp.md)) | Done: stateless Streamable HTTP at `/mcp`, read-only tools and resources through the enforcement point, `description` / `agent_hint` annotations, and `propose_changes` / `get_change_set` / `list_change_sets` over change sets |
+| Change sets: plan, decide by autonomy level, apply in one transaction, undo ([ADR-012](adr/012-change-sets.md), [change-sets.md](change-sets.md)) | Done (`ochna-changeset`, `/change-sets`): agent authors decided by their account's autonomy level, re-checked at apply time; applying permission and publish operations is a follow-up |
+
+**Exit gate:** Claude Code adds a collection via MCP, a person approves, and undo restores the schema. **Met** by
+`crates/ochna-server/tests/phase25_exit_gate.rs`: an agent token calls `propose_changes` over `/mcp` to create a collection; the
+change set waits (`needs_approval`); an administrator approves it over REST; the collection serves REST and shows in MCP
+`describe_schema`; `/activity?change_set=<id>` lists the `schema.apply` with the agent as actor acting for its owner; undo drops
+the collection again (REST 404). The same file covers the autonomy rules around it: an `edit` agent's instant schema step
+auto-applies, a destructive step always waits, a non-administrator agent's schema change needs a human administrator, and a
+paused agent can neither propose nor have its pending sets applied.
 
 ## Phase 3 - Content, publishing, AI panel (months 5-8)
 

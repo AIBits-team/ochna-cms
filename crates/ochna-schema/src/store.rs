@@ -180,12 +180,14 @@ pub async fn touch_collection(conn: &mut PgConnection, id: Uuid, version: i64) -
 
 /// Store the flex settings of a collection.
 pub async fn update_flex_settings(conn: &mut PgConnection, def: &CollectionDef) -> Result<()> {
-    sqlx::query("UPDATE ochna_collections SET infer_attributes = $2, max_attributes = $3 WHERE id = $1")
-        .bind(def.id)
-        .bind(def.flex.infer_attributes)
-        .bind(i32::try_from(def.flex.max_attributes).unwrap_or(i32::MAX))
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "UPDATE ochna_collections SET infer_attributes = $2, max_attributes = $3 WHERE id = $1",
+    )
+    .bind(def.id)
+    .bind(def.flex.infer_attributes)
+    .bind(i32::try_from(def.flex.max_attributes).unwrap_or(i32::MAX))
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

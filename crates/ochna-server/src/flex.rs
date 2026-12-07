@@ -59,7 +59,10 @@ impl FlexRuntime {
         Ok(())
     }
 
-    async fn reconcile_collection(&self, def: &CollectionDef) -> std::result::Result<(), QueryError> {
+    async fn reconcile_collection(
+        &self,
+        def: &CollectionDef,
+    ) -> std::result::Result<(), QueryError> {
         let meta = match self.store.fresh_registry(&def.name).await {
             Ok(m) => m,
             Err(QueryError::UnknownCollection(_)) => {

@@ -5,14 +5,16 @@
 //!   caller's permissions and reports denials per operation (the set is then
 //!   stored as `rejected`) instead of failing the request.
 //! * A set proposed by a person is only applied by an explicit approve. A
-//!   set from automation (an API token today, agent accounts later) whose
-//!   decision is `auto_apply` is applied right away. Nobody has an autonomy
-//!   level until agent accounts are merged, so in practice everything waits
-//!   for approval.
-//! * Approving needs an administrator (the minimal rule). The set is applied
-//!   with the AUTHOR's permissions, not the approver's.
-//! * Administrators see every set; other callers see their own. Inverses
-//!   (which hold the before-state of rows) are shown to administrators only.
+//!   set from an agent (`ochna_agt_` token) is decided by the agent's
+//!   autonomy level and applied right away when the decision is
+//!   `auto_apply`. API tokens have no level, so their sets wait too.
+//! * Approving needs a human administrator (the minimal rule; agents never
+//!   approve). The set is applied with the AUTHOR's permissions, not the
+//!   approver's; only schema operations proposed by a non-administrator agent
+//!   run with the approver's rights (ADR-012 amendment).
+//! * Administrators see every set; other callers see their own (a user also
+//!   sees the sets their agents proposed). Inverses (which hold the
+//!   before-state of rows) are shown to administrators only.
 
 use axum::{
     Router,
@@ -23,7 +25,9 @@ use axum::{
     routing::{get, post},
 };
 use ochna_auth::{API_TOKEN_PREFIX, Accountability};
-use ochna_changeset::{Author, AuthorKind, ChangeOp, ChangeSet, ListFilter, Proposal, Status};
+use ochna_changeset::{
+    Author, AuthorKind, ChangeOp, ChangeSet, ListFilter, Proposal, Status, is_author,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -31,7 +35,7 @@ use uuid::Uuid;
 use super::{data, parse_uuid};
 use crate::{
     error::ApiError,
-    extract::{Admin, ApiJson, ApiQuery, Authed},
+    extract::{ApiJson, ApiQuery, Authed, HumanAdmin},
     state::AppState,
 };
 
@@ -58,8 +62,18 @@ struct ProposeBody {
     on_behalf_of: Option<Uuid>,
 }
 
-/// How the caller authenticated: a static API token counts as automation.
-fn author_of(st: &AppState, who: &Accountability, headers: &HeaderMap) -> Author {
+/// The change set author behind a request: an agent (with its autonomy
+/// level, acting for its owner), an API token (automation without a level)
+/// or a person.
+pub fn author_of(who: &Accountability, headers: &HeaderMap) -> Author {
+    if let Some(agent) = who.agent_id {
+        return Author {
+            kind: AuthorKind::Agent,
+            id: agent,
+            on_behalf_of: Some(who.on_behalf_of.unwrap_or(who.user_id)),
+            autonomy: who.autonomy,
+        };
+    }
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -74,12 +88,12 @@ fn author_of(st: &AppState, who: &Accountability, headers: &HeaderMap) -> Author
         kind,
         id: who.user_id,
         on_behalf_of: None,
-        autonomy: (st.autonomy)(who),
+        autonomy: None,
     }
 }
 
 fn is_admin(who: &Accountability) -> bool {
-    who.admin && !who.is_anonymous()
+    who.is_effective_admin()
 }
 
 /// The JSON view of a set for `who`: inverses and restored rows only for
@@ -105,7 +119,7 @@ fn view(set: &ChangeSet, who: &Accountability) -> Result<Value, ApiError> {
 }
 
 fn visible(set: &ChangeSet, who: &Accountability) -> Result<(), ApiError> {
-    if is_admin(who) || set.author.id == who.user_id {
+    if is_admin(who) || is_author(set, who) {
         Ok(())
     } else {
         // Do not reveal that the set exists.
@@ -119,8 +133,11 @@ async fn propose(
     headers: HeaderMap,
     ApiJson(body): ApiJson<ProposeBody>,
 ) -> Result<Response, ApiError> {
-    let mut author = author_of(&st, &who, &headers);
-    author.on_behalf_of = body.on_behalf_of;
+    let mut author = author_of(&who, &headers);
+    // Informational for people; an agent always acts for its owner.
+    if author.kind != AuthorKind::Agent {
+        author.on_behalf_of = body.on_behalf_of;
+    }
     let proposed = st
         .changesets
         .propose(
@@ -164,7 +181,8 @@ async fn list(
         .changesets
         .list(ListFilter {
             status,
-            author_id: (!is_admin(&who)).then_some(who.user_id),
+            author_id: if is_admin(&who) { None } else { who.agent_id },
+            mine: (!is_admin(&who) && !who.is_agent()).then_some(who.user_id),
             limit: q.limit,
             offset: q.offset.unwrap_or(0),
         })
@@ -199,7 +217,7 @@ async fn replan(
 }
 
 async fn approve(
-    Admin(who): Admin,
+    HumanAdmin(who): HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
@@ -241,7 +259,7 @@ async fn undo(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&id, "change set")?;
     visible(&st.changesets.get(id).await?, &who)?;
-    let author = author_of(&st, &who, &headers);
+    let author = author_of(&who, &headers);
     let proposed = st.changesets.undo(id, &who, author).await?;
     let body = json!({
         "change_set": view(&proposed.change_set, &who)?,

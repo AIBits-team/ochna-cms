@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use ochna_auth::{Accountability, AuthService, UserStatus};
+use ochna_auth::{Accountability, AuthService, AutonomyLevel, UserStatus};
 use ochna_schema::{OpClass, SchemaService, service::DDL_LOCK_KEY, store};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 use tracing::{info, warn};
@@ -12,9 +12,8 @@ use uuid::Uuid;
 
 use crate::{
     error::{ChangeSetError, Result},
-    exec::{Executor, Mode},
-    gate::ItemGate,
-    level::Level,
+    exec::{Executor, Mode, is_human_admin},
+    gate::{Event, ItemGate},
     model::{Author, AuthorKind, ChangeSet, Proposal, Proposed, Status, StoredOp},
     op::{ChangeOp, OpKind},
     plan::{Decision, PlanReport, decide},
@@ -31,8 +30,11 @@ pub const MAX_REASON_CHARS: usize = 4000;
 #[derive(Debug, Clone, Default)]
 pub struct ListFilter {
     pub status: Option<Status>,
-    /// Only sets of this author.
+    /// Only sets of this author (a user, token owner or agent id).
     pub author_id: Option<Uuid>,
+    /// Only sets this user authored or one of their agents authored on their
+    /// behalf.
+    pub mine: Option<Uuid>,
     /// 1..=200, default 50.
     pub limit: Option<u32>,
     pub offset: u64,
@@ -109,7 +111,7 @@ impl ChangeSetService {
         author: Author,
         undo_of: Option<Uuid>,
     ) -> Result<(ChangeSet, PlanReport, Decision)> {
-        let who = self.accountability(author.id).await?;
+        let who = self.accountability(&author).await?;
         let (plan, _) = self.trial(&who, &ops).await?;
         let decision = decide(&plan, author.autonomy);
         let id = Uuid::new_v4();
@@ -137,7 +139,7 @@ impl ChangeSetService {
         .bind(author.kind.as_str())
         .bind(author.id)
         .bind(author.on_behalf_of)
-        .bind(author.autonomy.map(Level::as_str))
+        .bind(author.autonomy.map(AutonomyLevel::as_str))
         .bind(plan.base_schema_version)
         .bind(serde_json::to_value(&plan)?)
         .bind(serde_json::to_value(&decision)?)
@@ -158,6 +160,16 @@ impl ChangeSetService {
             .execute(&mut *tx)
             .await?;
         }
+        let summary = serde_json::json!({
+            "title": title,
+            "status": status.as_str(),
+            "risk": plan.risk.as_str(),
+            "decision": decision_outcome(&decision),
+            "ops": ops.len(),
+            "undo_of": undo_of,
+        });
+        self.event(&mut tx, &who, id, Event::Propose, summary)
+            .await?;
         tx.commit().await?;
         info!(change_set = %id, status = %status, risk = plan.risk.as_str(), ops = ops.len(), "change set proposed");
         let set = self.get(id).await?;
@@ -176,7 +188,7 @@ impl ChangeSetService {
                 set.status
             )));
         }
-        let who = self.accountability(set.author.id).await?;
+        let who = self.accountability(&set.author).await?;
         let ops: Vec<ChangeOp> = set.ops.iter().map(|o| o.payload.clone()).collect();
         let (plan, _) = self.trial(&who, &ops).await?;
         let decision = decide(&plan, set.author.autonomy);
@@ -205,7 +217,10 @@ impl ChangeSetService {
             .execute(&mut *tx)
             .await?;
         let base = store::current_version_conn(&mut tx).await?;
-        let outcomes = self.executor(who).run(&mut tx, ops, Mode::Trial).await;
+        let outcomes = self
+            .executor(who, None, None)
+            .run(&mut tx, ops, Mode::Trial)
+            .await;
         // Never keep anything from a dry run.
         tx.rollback().await?;
         let outcomes = outcomes?;
@@ -214,12 +229,34 @@ impl ChangeSetService {
         Ok((plan, inverses))
     }
 
-    fn executor<'a>(&'a self, who: &'a Accountability) -> Executor<'a> {
+    fn executor<'a>(
+        &'a self,
+        who: &'a Accountability,
+        approver: Option<&'a Accountability>,
+        change_set: Option<Uuid>,
+    ) -> Executor<'a> {
         Executor {
             schema: &self.schema,
             gate: self.gate.as_ref(),
             who,
+            approver,
+            change_set,
         }
+    }
+
+    /// Record a lifecycle step through the gate (the activity log).
+    async fn event(
+        &self,
+        conn: &mut PgConnection,
+        who: &Accountability,
+        id: Uuid,
+        event: Event,
+        summary: serde_json::Value,
+    ) -> Result<()> {
+        self.gate
+            .event(conn, who, id, event, summary)
+            .await
+            .map_err(|e| ChangeSetError::Internal(format!("activity log: {e}")))
     }
 
     async fn store_plan(
@@ -259,15 +296,22 @@ impl ChangeSetService {
     // ----------------------------------------------------------- decide
 
     /// A person approves: the set is applied now, with the AUTHOR's
-    /// permissions (not the approver's). Minimal rule: only administrators
-    /// approve.
+    /// permissions (not the approver's), except operations the author may
+    /// only propose (schema operations of a non-administrator agent), which
+    /// run with the approver's administrator rights. Minimal rule: only
+    /// administrators approve, and never an agent.
     pub async fn approve(&self, id: Uuid, approver: &Accountability) -> Result<ChangeSet> {
-        if !(approver.admin && !approver.is_anonymous()) {
+        if approver.is_agent() {
+            return Err(ChangeSetError::Forbidden(
+                "agents cannot approve change sets: a person approves".into(),
+            ));
+        }
+        if !is_human_admin(approver) {
             return Err(ChangeSetError::Forbidden(
                 "only an administrator can approve change sets".into(),
             ));
         }
-        self.apply_inner(id, Some(approver.user_id)).await
+        self.apply_inner(id, Some(approver)).await
     }
 
     /// Reject a proposed set: an administrator, or the author withdrawing it.
@@ -278,20 +322,20 @@ impl ChangeSetService {
         note: Option<String>,
     ) -> Result<ChangeSet> {
         let set = self.get(id).await?;
-        let admin = by.admin && !by.is_anonymous();
-        if !admin && by.user_id != set.author.id {
+        if !by.is_effective_admin() && !is_author(&set, by) {
             return Err(ChangeSetError::Forbidden(
                 "only an administrator or the author can reject a change set".into(),
             ));
         }
+        let mut tx = self.pool.begin().await?;
         let n = sqlx::query(
             "UPDATE ochna_change_sets SET status = 'rejected', decided_by = $2, \
              decided_at = now(), error = $3 WHERE id = $1 AND status = 'proposed'",
         )
         .bind(id)
         .bind(by.user_id)
-        .bind(note.map(|n| truncate(&n, MAX_REASON_CHARS)))
-        .execute(&self.pool)
+        .bind(note.as_ref().map(|n| truncate(n, MAX_REASON_CHARS)))
+        .execute(&mut *tx)
         .await?
         .rows_affected();
         if n == 0 {
@@ -300,6 +344,11 @@ impl ChangeSetService {
                 set.status
             )));
         }
+        let summary = serde_json::json!({
+            "note": note.map(|n| truncate(&n, MAX_REASON_CHARS)),
+        });
+        self.event(&mut tx, by, id, Event::Reject, summary).await?;
+        tx.commit().await?;
         info!(change_set = %id, by = %by.user_id, "change set rejected");
         self.get(id).await
     }
@@ -318,7 +367,8 @@ impl ChangeSetService {
     /// conflict and the set goes back to `proposed`), run every operation
     /// with the author's permissions, store the inverses, mark the set
     /// applied (and the set it undoes as undone), commit.
-    async fn apply_inner(&self, id: Uuid, decided_by: Option<Uuid>) -> Result<ChangeSet> {
+    async fn apply_inner(&self, id: Uuid, approver: Option<&Accountability>) -> Result<ChangeSet> {
+        let decided_by = approver.map(|a| a.user_id);
         let mut tx = self.pool.begin().await?;
         let set = load_set(&mut tx, id, true)
             .await?
@@ -351,7 +401,7 @@ impl ChangeSetService {
             .execute(&mut *tx)
             .await?;
 
-        let who = match self.accountability(set.author.id).await {
+        let who = match self.accountability(&set.author).await {
             Ok(w) => w,
             Err(e) => {
                 drop(tx);
@@ -365,7 +415,10 @@ impl ChangeSetService {
             sqlx::query("SAVEPOINT ochna_change_replan")
                 .execute(&mut *tx)
                 .await?;
-            let outcomes = self.executor(&who).run(&mut tx, &ops, Mode::Trial).await?;
+            let outcomes = self
+                .executor(&who, approver, None)
+                .run(&mut tx, &ops, Mode::Trial)
+                .await?;
             sqlx::query("ROLLBACK TO SAVEPOINT ochna_change_replan")
                 .execute(&mut *tx)
                 .await?;
@@ -389,7 +442,11 @@ impl ChangeSetService {
             }
         }
 
-        let outcomes = match self.executor(&who).run(&mut tx, &ops, Mode::Apply).await {
+        let outcomes = match self
+            .executor(&who, approver, Some(id))
+            .run(&mut tx, &ops, Mode::Apply)
+            .await
+        {
             Ok(o) => o,
             Err(e) => {
                 drop(tx); // rolls everything back
@@ -441,6 +498,19 @@ impl ChangeSetService {
                     )));
                 }
             }
+            if let Some(a) = approver {
+                let summary = serde_json::json!({ "title": set.title, "risk": risk.as_str() });
+                self.event(&mut tx, a, id, Event::Approve, summary).await?;
+            }
+            let summary = serde_json::json!({
+                "title": set.title,
+                "risk": risk.as_str(),
+                "ops": outcomes.len(),
+                "auto": approver.is_none(),
+                "approved_by": decided_by,
+                "undo_of": set.undo_of,
+            });
+            self.event(&mut tx, &who, id, Event::Apply, summary).await?;
             Ok::<_, ChangeSetError>(())
         };
         if let Err(e) = finish.await {
@@ -486,8 +556,8 @@ impl ChangeSetService {
     /// returned as proposed and waits for approval like any other set.
     pub async fn undo(&self, id: Uuid, by: &Accountability, requester: Author) -> Result<Proposed> {
         let original = self.get(id).await?;
-        let admin = by.admin && !by.is_anonymous();
-        if !admin && by.user_id != original.author.id {
+        let admin = is_human_admin(by);
+        if !by.is_effective_admin() && !is_author(&original, by) {
             return Err(ChangeSetError::Forbidden(
                 "only an administrator or the author can undo a change set".into(),
             ));
@@ -526,8 +596,12 @@ impl ChangeSetService {
         let reason = format!("undo of change set {id}");
         let human_admin = requester.kind.is_human() && admin;
         let (set, plan, decision) = self.create(title, reason, ops, requester, Some(id)).await?;
+        let mut tx = self.pool.begin().await?;
+        let summary = serde_json::json!({ "undo_set": set.id, "status": set.status.as_str() });
+        self.event(&mut tx, by, id, Event::Undo, summary).await?;
+        tx.commit().await?;
         if human_admin && set.status == Status::Proposed {
-            let applied = self.apply_inner(set.id, Some(by.user_id)).await?;
+            let applied = self.apply_inner(set.id, Some(by)).await?;
             return Ok(Proposed {
                 change_set: applied,
                 plan,
@@ -559,6 +633,8 @@ impl ChangeSetService {
         let sql = format!(
             "SELECT {SET_COLUMNS} FROM ochna_change_sets \
              WHERE ($1::text IS NULL OR status = $1) AND ($2::uuid IS NULL OR author_id = $2) \
+             AND ($5::uuid IS NULL OR author_id = $5 \
+                  OR (author_kind = 'agent' AND on_behalf_of = $5)) \
              ORDER BY created_at DESC, id LIMIT $3 OFFSET $4"
         );
         let mut conn = self.pool.acquire().await?;
@@ -567,6 +643,7 @@ impl ChangeSetService {
             .bind(f.author_id)
             .bind(limit)
             .bind(offset)
+            .bind(f.mine)
             .fetch_all(&mut *conn)
             .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -579,8 +656,21 @@ impl ChangeSetService {
     }
 
     /// The author's permissions as they are NOW (role and status re-read), so
-    /// a revoked permission or a suspended account stops a pending set.
-    async fn accountability(&self, user_id: Uuid) -> Result<Accountability> {
+    /// a revoked permission or a suspended account stops a pending set. For
+    /// an agent: the same resolution as its token (owner's role intersected
+    /// with the cap role, current autonomy level); a paused agent or an
+    /// inactive owner is refused.
+    async fn accountability(&self, author: &Author) -> Result<Accountability> {
+        if author.kind == AuthorKind::Agent {
+            return match self.auth.agent_accountability(author.id).await {
+                Ok(who) => Ok(who),
+                Err(ochna_auth::AuthError::Forbidden) => Err(ChangeSetError::Forbidden(
+                    "the agent is paused or its owner's account is not active".into(),
+                )),
+                Err(e) => Err(e.into()),
+            };
+        }
+        let user_id = author.id;
         let user = self.auth.get_user(user_id).await?;
         if user.status != UserStatus::Active {
             return Err(ChangeSetError::Forbidden(
@@ -594,7 +684,35 @@ impl ChangeSetService {
             }
             None => (false, false),
         };
-        Ok(Accountability::user(user_id, user.role_id, admin, app_access))
+        Ok(Accountability::user(
+            user_id,
+            user.role_id,
+            admin,
+            app_access,
+        ))
+    }
+}
+
+/// Whether `who` authored `set`: the agent itself for an agent's set (and
+/// the owner it acted for), the user for a user's or token's set.
+pub fn is_author(set: &ChangeSet, who: &Accountability) -> bool {
+    if who.is_anonymous() {
+        return false;
+    }
+    match who.agent_id {
+        Some(agent) => set.author.kind == AuthorKind::Agent && set.author.id == agent,
+        None => match set.author.kind {
+            AuthorKind::Agent => set.author.on_behalf_of == Some(who.user_id),
+            _ => set.author.id == who.user_id,
+        },
+    }
+}
+
+fn decision_outcome(d: &Decision) -> &'static str {
+    match d {
+        Decision::AutoApply => "auto_apply",
+        Decision::NeedsApproval { .. } => "needs_approval",
+        Decision::Refused { .. } => "refused",
     }
 }
 
@@ -708,7 +826,9 @@ fn set_from_row(r: &PgRow) -> Result<ChangeSet> {
                 .map_err(ChangeSetError::Internal)?,
             id: r.try_get("author_id")?,
             on_behalf_of: r.try_get("on_behalf_of")?,
-            autonomy: autonomy.as_deref().and_then(Level::parse),
+            autonomy: autonomy
+                .as_deref()
+                .and_then(|s| s.parse::<AutonomyLevel>().ok()),
         },
         base_schema_version: r.try_get("base_schema_version")?,
         plan,

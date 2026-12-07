@@ -5,7 +5,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{Client, Env, table_exists};
-use ochna_changeset::{Author, ChangeOp, Decision, Level, Proposal, Status};
+use ochna_changeset::{Author, AutonomyLevel, ChangeOp, Decision, Proposal, Status};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -585,7 +585,7 @@ async fn autonomy_levels_decide_auto_apply_for_automation_only() {
     let p = svc
         .propose(
             proposal(vec![create.clone()]),
-            Author::api_token(bot, Some(Level::Edit)),
+            Author::api_token(bot, Some(AutonomyLevel::Edit)),
         )
         .await
         .unwrap();
@@ -599,7 +599,7 @@ async fn autonomy_levels_decide_auto_apply_for_automation_only() {
     let p = svc
         .propose(
             proposal(vec![delete.clone()]),
-            Author::api_token(bot, Some(Level::Publish)),
+            Author::api_token(bot, Some(AutonomyLevel::Publish)),
         )
         .await
         .unwrap();
@@ -613,7 +613,7 @@ async fn autonomy_levels_decide_auto_apply_for_automation_only() {
     let p = svc
         .propose(
             proposal(vec![create.clone()]),
-            Author::api_token(bot, Some(Level::Draft)),
+            Author::api_token(bot, Some(AutonomyLevel::Draft)),
         )
         .await
         .unwrap();
@@ -621,14 +621,14 @@ async fn autonomy_levels_decide_auto_apply_for_automation_only() {
     let p = svc
         .propose(
             proposal(vec![draft]),
-            Author::api_token(bot, Some(Level::Draft)),
+            Author::api_token(bot, Some(AutonomyLevel::Draft)),
         )
         .await
         .unwrap();
     assert!(p.applied);
 
     // suggest / no level: nothing applies
-    for level in [Some(Level::Suggest), None] {
+    for level in [Some(AutonomyLevel::Suggest), None] {
         let p = svc
             .propose(
                 proposal(vec![create.clone()]),
@@ -641,7 +641,7 @@ async fn autonomy_levels_decide_auto_apply_for_automation_only() {
 
     // a person never auto-applies, whatever the level
     let mut human = Author::user(bot);
-    human.autonomy = Some(Level::Edit);
+    human.autonomy = Some(AutonomyLevel::Edit);
     let p = svc.propose(proposal(vec![create]), human).await.unwrap();
     assert_eq!(p.decision, Decision::AutoApply);
     assert!(!p.applied);

@@ -3,12 +3,12 @@
 use std::{fmt, str::FromStr};
 
 use chrono::{DateTime, Utc};
+use ochna_auth::AutonomyLevel;
 use ochna_schema::OpClass;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    level::Level,
     op::{ChangeOp, OpKind},
     plan::{Decision, PlanReport},
 };
@@ -120,7 +120,7 @@ pub struct Author {
     /// The author's autonomy level, if it has one. Set by the server from the
     /// account, never from the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autonomy: Option<Level>,
+    pub autonomy: Option<AutonomyLevel>,
 }
 
 impl Author {
@@ -133,7 +133,7 @@ impl Author {
         }
     }
 
-    pub fn api_token(id: Uuid, autonomy: Option<Level>) -> Self {
+    pub fn api_token(id: Uuid, autonomy: Option<AutonomyLevel>) -> Self {
         Author {
             kind: AuthorKind::ApiToken,
             id,

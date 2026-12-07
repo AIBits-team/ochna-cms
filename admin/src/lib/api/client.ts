@@ -11,8 +11,12 @@ import { TokenStore } from './tokens';
 import {
   FIELD_TYPES,
   PLAN_CLASSES,
+  type Agent,
+  type AgentInput,
+  type AgentToken,
   type ApiToken,
   type CreateCollectionInput,
+  type CreatedAgentToken,
   type CreatedToken,
   type CurrentUser,
   type FieldInput,
@@ -458,6 +462,51 @@ export class OchnaClient {
 
   async revokeToken(id: string): Promise<void> {
     await this.request('DELETE', `/tokens/${enc(id)}`);
+  }
+
+  /* -------------------------------------------------------- agents */
+
+  async listAgents(): Promise<Agent[]> {
+    return data<Agent[]>((await this.request('GET', '/agents')).body);
+  }
+
+  async createAgent(input: AgentInput & { name: string }): Promise<Agent> {
+    return data<Agent>((await this.request('POST', '/agents', { body: input })).body);
+  }
+
+  async updateAgent(id: string, input: AgentInput): Promise<Agent> {
+    return data<Agent>((await this.request('PATCH', `/agents/${enc(id)}`, { body: input })).body);
+  }
+
+  async deleteAgent(id: string): Promise<void> {
+    await this.request('DELETE', `/agents/${enc(id)}`);
+  }
+
+  async pauseAgent(id: string): Promise<Agent> {
+    return data<Agent>((await this.request('POST', `/agents/${enc(id)}/pause`)).body);
+  }
+
+  async resumeAgent(id: string): Promise<Agent> {
+    return data<Agent>((await this.request('POST', `/agents/${enc(id)}/resume`)).body);
+  }
+
+  async listAgentTokens(agentId: string): Promise<AgentToken[]> {
+    return data<AgentToken[]>((await this.request('GET', `/agents/${enc(agentId)}/tokens`)).body);
+  }
+
+  /** The secret (`token`) is only returned here. Without `expires_at` the server applies its default (24 h). */
+  async createAgentToken(agentId: string, input: { name: string; expires_at?: string }): Promise<CreatedAgentToken> {
+    const raw = data<CreatedAgentToken>(
+      (await this.request('POST', `/agents/${enc(agentId)}/tokens`, { body: input })).body
+    );
+    if (!isRecord(raw) || typeof raw.token !== 'string') {
+      throw new ProtocolError('Token response carries no secret');
+    }
+    return raw;
+  }
+
+  async revokeAgentToken(agentId: string, tokenId: string): Promise<void> {
+    await this.request('DELETE', `/agents/${enc(agentId)}/tokens/${enc(tokenId)}`);
   }
 
   /* ------------------------------------------------------- transport */

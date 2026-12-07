@@ -19,6 +19,7 @@ use crate::{config::CorsPolicy, enforce::Enforcer, error::ApiError, state::AppSt
 
 pub mod activity;
 pub mod admin;
+pub mod agents;
 pub mod auth;
 pub mod items;
 pub mod schema;
@@ -56,6 +57,7 @@ pub fn router(state: AppState, cors: &CorsPolicy, body_limit: usize) -> Router {
         .merge(items::routes())
         .merge(admin::routes())
         .merge(activity::routes())
+        .merge(agents::routes())
         .merge(crate::graphql::routes())
         .merge(soap::routes())
         .fallback(no_such_route)

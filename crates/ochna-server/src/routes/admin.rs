@@ -1,5 +1,5 @@
 //! Administration endpoints: roles, permissions, users and API tokens. All of
-//! them need an administrator (the [`Admin`] extractor comes first in every
+//! them need a human administrator (the [`HumanAdmin`] extractor comes first in every
 //! handler, so 401/403 win over any body or path problem).
 
 use axum::{
@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::{data, parse_uuid};
 use crate::{
     error::ApiError,
-    extract::{Admin, ApiJson, ApiQuery},
+    extract::{ApiJson, ApiQuery, HumanAdmin},
     state::AppState,
 };
 
@@ -77,7 +77,7 @@ fn role_ref(raw: &str) -> Result<Option<Uuid>, ApiError> {
     parse_uuid(raw, "role").map(Some)
 }
 
-async fn list_roles(_a: Admin, State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+async fn list_roles(_a: HumanAdmin, State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
     let roles = st.auth.list_roles().await?;
     Ok(data(roles.iter().map(role_json).collect::<Vec<_>>()))
 }
@@ -95,7 +95,7 @@ struct CreateRoleBody {
 }
 
 async fn create_role(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     ApiJson(b): ApiJson<CreateRoleBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
@@ -112,7 +112,7 @@ async fn create_role(
 }
 
 async fn get_role(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
@@ -133,7 +133,7 @@ struct UpdateRoleBody {
 }
 
 async fn update_role(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
     ApiJson(b): ApiJson<UpdateRoleBody>,
@@ -166,7 +166,7 @@ async fn update_role(
 }
 
 async fn delete_role(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -225,7 +225,7 @@ impl PermissionBody {
 }
 
 async fn get_permissions(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
@@ -237,7 +237,7 @@ async fn get_permissions(
 }
 
 async fn put_permissions(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<Vec<PermissionBody>>,
@@ -260,7 +260,7 @@ struct ListUsersQuery {
 }
 
 async fn list_users(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     ApiQuery(q): ApiQuery<ListUsersQuery>,
 ) -> Result<Json<Value>, ApiError> {
@@ -294,7 +294,7 @@ struct CreateUserBody {
 }
 
 async fn create_user(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     ApiJson(b): ApiJson<CreateUserBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
@@ -312,7 +312,7 @@ async fn create_user(
 }
 
 async fn get_user(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
@@ -335,7 +335,7 @@ struct PatchUserBody {
 }
 
 async fn update_user(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
     ApiJson(b): ApiJson<PatchUserBody>,
@@ -389,7 +389,7 @@ async fn update_user(
 }
 
 async fn delete_user(
-    Admin(who): Admin,
+    HumanAdmin(who): HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -412,7 +412,7 @@ struct ListTokensQuery {
 }
 
 async fn list_tokens(
-    Admin(who): Admin,
+    HumanAdmin(who): HumanAdmin,
     State(st): State<AppState>,
     ApiQuery(q): ApiQuery<ListTokensQuery>,
 ) -> Result<Json<Value>, ApiError> {
@@ -437,7 +437,7 @@ struct CreateTokenBody {
 }
 
 async fn create_token(
-    Admin(who): Admin,
+    HumanAdmin(who): HumanAdmin,
     State(st): State<AppState>,
     ApiJson(b): ApiJson<CreateTokenBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
@@ -454,7 +454,7 @@ async fn create_token(
 }
 
 async fn revoke_token(
-    _a: Admin,
+    _a: HumanAdmin,
     State(st): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {

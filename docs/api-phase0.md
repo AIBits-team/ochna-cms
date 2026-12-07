@@ -45,8 +45,12 @@ Defaults are constants only (no `now()` or generated values yet). A default of `
 ### Collection object
 
 ```json
-{ "id": "uuid", "name": "article", "fields": [ /* field objects, in definition order */ ] }
+{ "id": "uuid", "name": "article", "mode": "typed", "fields": [ /* field objects, in definition order */ ] }
 ```
+
+`mode` is `typed` (a PostgreSQL table, the default) or `flex` (schema-flexible EAV storage in the flex database; see
+[flex.md](flex.md)). A flex collection also has `infer_attributes` (bool) and `max_attributes` (int). The mode is chosen
+when the collection is created and cannot be changed.
 
 ## Schema versions and nodes
 
@@ -130,6 +134,17 @@ Query: `dry_run` (bool), `confirm` (bool). Body:
 
 `fields` may be empty or omitted. Responses: `201` applied, `200` dry run, `409` name exists (`conflict`), `409`
 `migration_failed` (rolled back), `422` validation error.
+
+Optional keys for a **flex** collection (see [flex.md](flex.md)): `"mode": "flex"` (default `"typed"`),
+`"infer_attributes": false` (default) and `"max_attributes": 256` (1 to 1000). They are `422 validation_error` on a typed
+collection. Without a configured flex database (`OCHNA_FLEX_DATABASE_URL`) creating a flex collection is
+`422 flex_not_configured`. A flex collection has no table: its plan has no SQL.
+
+### `PATCH /schema/collections/{name}`
+
+Change the settings of a **flex** collection: body `{"infer_attributes": bool, "max_attributes": int}` (at least one key;
+`confirm` as everywhere). Registry-only, `instant`. Lowering `max_attributes` below the number of attributes the collection
+has is `409 conflict`. `422` on a typed collection.
 
 ### `POST /schema/collections/{name}/fields`
 

@@ -10,8 +10,8 @@ use axum::{
 };
 use ochna_core::{Error, Value};
 use ochna_schema::{
-    ApplyOptions, Change, ChangeReport, CollectionDef, CollectionPatch, FieldDef, FieldPatch,
-    FieldType, SchemaService, SchemaSnapshot,
+    ApplyOptions, Change, ChangeReport, CollectionDef, CollectionMode, CollectionPatch, FieldDef,
+    FieldPatch, FieldType, FlexSettings, SchemaService, SchemaSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -107,6 +107,14 @@ async fn get_schema(_who: AppAccess, State(st): State<AppState>) -> Response {
 #[serde(deny_unknown_fields)]
 struct CreateCollectionBody {
     name: String,
+    /// `typed` (default) or `flex` (schema-flexible, needs the flex database).
+    #[serde(default)]
+    mode: CollectionMode,
+    /// Flex only: define unknown fields from written values (default `false`:
+    /// unknown fields are `422 unknown_field`, as in a typed collection).
+    infer_attributes: Option<bool>,
+    /// Flex only: most attributes the collection may have (default 256).
+    max_attributes: Option<u32>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
@@ -115,6 +123,15 @@ struct CreateCollectionBody {
     fields: Vec<FieldDef>,
     #[serde(default)]
     confirm: bool,
+}
+
+/// The error for a flex request on a server without a flex database.
+fn flex_not_configured() -> ApiError {
+    ApiError::http(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "flex_not_configured",
+        "flex collections are not available: this server has no flex database (set OCHNA_FLEX_DATABASE_URL)",
+    )
 }
 
 async fn create_collection(
@@ -127,7 +144,31 @@ async fn create_collection(
         dry_run: q.dry_run,
         confirm: q.confirm || body.confirm,
     };
-    let mut def = CollectionDef::new(body.name, body.fields);
+    let mut def = match body.mode {
+        CollectionMode::Typed => {
+            if body.infer_attributes.is_some() || body.max_attributes.is_some() {
+                return Err(Error::validation(
+                    "infer_attributes and max_attributes only exist on flex collections (mode: \"flex\")",
+                )
+                .into());
+            }
+            CollectionDef::new(body.name, body.fields)
+        }
+        CollectionMode::Flex => {
+            if !st.schema.flex_enabled() {
+                return Err(flex_not_configured());
+            }
+            let defaults = FlexSettings::default();
+            CollectionDef::new_flex(
+                body.name,
+                body.fields,
+                FlexSettings {
+                    infer_attributes: body.infer_attributes.unwrap_or(defaults.infer_attributes),
+                    max_attributes: body.max_attributes.unwrap_or(defaults.max_attributes),
+                },
+            )
+        }
+    };
     def.description = body.description;
     def.agent_hint = body.agent_hint;
     let report = st.schema.apply(Change::CreateCollection(def), opts).await?;
@@ -159,11 +200,14 @@ where
     Ok(Some(Option::<String>::deserialize(d)?))
 }
 
-/// `PATCH /schema/collections/{name}`: collection metadata (annotations).
-/// Metadata never needs DDL, so this is always an `instant` change.
+/// `PATCH /schema/collections/{name}`: collection metadata (annotations, any
+/// collection) and the settings of a flex collection. Neither needs DDL, so
+/// this is always an `instant` change.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchCollectionBody {
+    infer_attributes: Option<bool>,
+    max_attributes: Option<u32>,
     #[serde(default, deserialize_with = "double_option_text")]
     description: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option_text")]
@@ -183,9 +227,21 @@ async fn update_collection(
         dry_run: q.dry_run,
         confirm: q.confirm || body.confirm,
     };
+    if body.infer_attributes.is_none()
+        && body.max_attributes.is_none()
+        && body.description.is_none()
+        && body.agent_hint.is_none()
+    {
+        return Err(Error::validation(
+            "nothing to change: give description, agent_hint, infer_attributes and/or max_attributes",
+        )
+        .into());
+    }
     let patch = CollectionPatch {
         description: body.description,
         agent_hint: body.agent_hint,
+        infer_attributes: body.infer_attributes,
+        max_attributes: body.max_attributes,
     };
     let report = st
         .schema

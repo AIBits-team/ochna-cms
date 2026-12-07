@@ -8,7 +8,7 @@ use ochna_mcp::McpOptions;
 use ochna_schema::SchemaService;
 use ochna_soap::SoapService;
 
-use crate::openapi::OpenApiCache;
+use crate::{flex::FlexRuntime, openapi::OpenApiCache};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,12 +19,18 @@ pub struct AppState {
     pub soap: Arc<SoapService>,
     /// MCP adapter options (`/mcp`).
     pub mcp: Arc<McpOptions>,
+    /// The flex database; `None` when `OCHNA_FLEX_DATABASE_URL` is not set.
+    pub flex: Option<Arc<FlexRuntime>>,
 }
 
 impl AppState {
     pub fn new(schema: SchemaService, auth: AuthService) -> Self {
-        let graphql =
-            crate::graphql::service(schema.clone(), auth.clone(), GraphqlOptions::default());
+        let graphql = crate::graphql::service(
+            schema.clone(),
+            auth.clone(),
+            None,
+            GraphqlOptions::default(),
+        );
         AppState {
             schema,
             auth,
@@ -32,12 +38,26 @@ impl AppState {
             graphql,
             soap: Arc::new(SoapService::default()),
             mcp: crate::mcp::default_options(),
+            flex: None,
         }
+    }
+
+    /// Serve flex collections from this flex database (REST, GraphQL and SOAP).
+    pub fn with_flex(mut self, flex: Option<Arc<FlexRuntime>>) -> Self {
+        self.flex = flex;
+        // The GraphQL backend has its own enforcer: rebuild it around the store.
+        let options = self.graphql.options().clone();
+        self.with_graphql(options)
     }
 
     /// Use these GraphQL options (limits, introspection, playground).
     pub fn with_graphql(mut self, options: GraphqlOptions) -> Self {
-        self.graphql = crate::graphql::service(self.schema.clone(), self.auth.clone(), options);
+        self.graphql = crate::graphql::service(
+            self.schema.clone(),
+            self.auth.clone(),
+            self.flex.as_ref().map(|f| f.store().clone()),
+            options,
+        );
         self
     }
 

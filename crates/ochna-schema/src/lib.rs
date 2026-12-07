@@ -12,8 +12,12 @@ pub mod store;
 pub mod sync;
 
 pub use field::{FieldDef, FieldType};
-pub use model::{CollectionDef, SchemaHandle, SchemaSnapshot};
+pub use model::{
+    CollectionDef, CollectionMode, DEFAULT_FLEX_MAX_ATTRIBUTES, FLEX_MAX_ATTRIBUTES_LIMIT,
+    FlexSettings, SchemaHandle, SchemaSnapshot,
+};
 pub use planner::{CompiledOp, OpClass, Operation, Plan, PlannedOp};
 pub use service::{
-    ApplyHook, ApplyOptions, Change, ChangeReport, FieldPatch, NoHook, SchemaService,
+    ApplyHook, ApplyOptions, Change, ChangeReport, CollectionPatch, FieldPatch, FlexHook,
+    HookFuture, NoHook, SchemaService,
 };

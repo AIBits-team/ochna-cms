@@ -276,6 +276,38 @@ async fn out_of_scope_update_and_delete_affect_nothing() {
 }
 
 #[tokio::test]
+async fn an_unknown_name_is_unknown_field_even_when_it_is_not_writable_without_inference() {
+    // Same answer as the typed path: the collection does not know the name.
+    let (db, alice, _) = posts(false).await;
+    db.store
+        .update_collection("post", Some(false), None)
+        .await
+        .unwrap();
+    let s = scope(json!({"writable_fields": ["title", "body"]}));
+    let vars = VarContext::for_user(alice, None);
+    let e = db
+        .run_as(
+            json!({"op": "create", "collection": "post", "items": [{"title": "x", "nope": 1}]}),
+            s.clone(),
+            vars.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "unknown_field");
+    // a known name outside writable_fields is still refused as such
+    let e = db
+        .run_as(
+            json!({"op": "create", "collection": "post", "items": [{"title": "x", "published": true}]}),
+            s,
+            vars,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "field_not_allowed");
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn non_writable_fields_are_rejected_and_nothing_is_written() {
     let (db, alice, _) = posts(true).await;
     let s = scope(json!({"writable_fields": ["title", "body"]}));

@@ -18,8 +18,8 @@ use ochna_audit::{
     ActivityRecord, Actor, AuditService, RevisionRecord, SCHEMA_COLLECTION, actions, delta, pick,
 };
 use ochna_auth::{Accountability, Action};
-use ochna_query::{Filter, Operation, QueryError, ReadOp, Record, Scope, VarContext, execute_in};
-use ochna_schema::{ApplyHook, Change, ChangeReport, SchemaSnapshot};
+use ochna_query::Record;
+use ochna_schema::{ApplyHook, Change, ChangeReport};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -41,14 +41,15 @@ pub struct ItemWrite<'a> {
     /// Fields the write set (patch keys plus presets), for the delta of an
     /// update whose item has no earlier revision.
     pub touched: Vec<String>,
+    /// Every column of the written rows, keyed by id (empty for deletes).
+    pub full: HashMap<String, Record>,
 }
 
-/// Record `w` on `conn` (the write's transaction).
+/// Record `w` on `conn` (the write's transaction for typed collections, a
+/// transaction on the main database for flex ones).
 pub async fn record_items(
     audit: &AuditService,
     conn: &mut PgConnection,
-    snapshot: &SchemaSnapshot,
-    vars: &VarContext,
     w: ItemWrite<'_>,
 ) -> Result<(), ApiError> {
     if w.ids.is_empty() {
@@ -62,15 +63,7 @@ pub async fn record_items(
     };
     let keys: Vec<String> = w.ids.iter().map(Uuid::to_string).collect();
 
-    // The full rows as written (the write's own result is limited to what the
-    // caller may read; the revision keeps everything).
-    let full = if w.action == Action::Delete {
-        HashMap::new()
-    } else {
-        full_rows(conn, snapshot, vars, w.collection, w.ids)
-            .await
-            .map_err(ApiError::Query)?
-    };
+    let full = &w.full;
     let previous = if w.action == Action::Update {
         audit
             .latest_data(conn, w.collection, &keys)
@@ -123,37 +116,6 @@ pub async fn record_items(
     Ok(())
 }
 
-/// Every column of the rows `ids`, keyed by id, read without any scope.
-async fn full_rows(
-    conn: &mut PgConnection,
-    snapshot: &SchemaSnapshot,
-    vars: &VarContext,
-    collection: &str,
-    ids: &[Uuid],
-) -> Result<HashMap<String, Record>, QueryError> {
-    let mut out = HashMap::with_capacity(ids.len());
-    for chunk in ids.chunks(ochna_query::MAX_BATCH) {
-        let mut op = ReadOp::new(collection);
-        op.filter = Some(Filter::from_json(&json!({ "id": { "_in": chunk } }))?);
-        op.limit = chunk.len() as u32;
-        let rows = execute_in(
-            conn,
-            snapshot,
-            Operation::Read(op),
-            Scope::unrestricted(),
-            vars.clone(),
-        )
-        .await?
-        .rows;
-        for row in rows {
-            if let Some(id) = row.get("id").and_then(Value::as_str) {
-                out.insert(id.to_string(), row);
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// Records an applied schema change as `schema.apply` with a revision of the
 /// collection definition under the `$schema` pseudo collection.
 pub struct SchemaAudit<'a> {
@@ -171,6 +133,7 @@ impl ApplyHook for SchemaAudit<'_> {
         let name = match change {
             Change::CreateCollection(def) => def.name.clone(),
             Change::DropCollection { collection }
+            | Change::UpdateCollection { collection, .. }
             | Change::AddField { collection, .. }
             | Change::UpdateField { collection, .. }
             | Change::DropField { collection, .. } => collection.clone(),

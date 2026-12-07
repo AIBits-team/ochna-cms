@@ -10,8 +10,8 @@ use axum::{
 };
 use ochna_core::{Error, Value};
 use ochna_schema::{
-    ApplyOptions, Change, ChangeReport, CollectionDef, FieldDef, FieldPatch, FieldType,
-    SchemaService, SchemaSnapshot,
+    ApplyOptions, Change, ChangeReport, CollectionDef, CollectionMode, CollectionPatch, FieldDef,
+    FieldPatch, FieldType, FlexSettings, SchemaService, SchemaSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,7 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/schema/collections", post(create_collection))
         .route(
             "/schema/collections/{name}",
-            axum::routing::delete(drop_collection),
+            patch(update_collection).delete(drop_collection),
         )
         .route("/schema/collections/{name}/fields", post(add_field))
         .route(
@@ -118,10 +118,27 @@ async fn get_schema(_who: AppAccess, State(st): State<AppState>) -> Response {
 #[serde(deny_unknown_fields)]
 struct CreateCollectionBody {
     name: String,
+    /// `typed` (default) or `flex` (schema-flexible, needs the flex database).
+    #[serde(default)]
+    mode: CollectionMode,
+    /// Flex only: define unknown fields from written values (default `false`:
+    /// unknown fields are `422 unknown_field`, as in a typed collection).
+    infer_attributes: Option<bool>,
+    /// Flex only: most attributes the collection may have (default 256).
+    max_attributes: Option<u32>,
     #[serde(default)]
     fields: Vec<FieldDef>,
     #[serde(default)]
     confirm: bool,
+}
+
+/// The error for a flex request on a server without a flex database.
+fn flex_not_configured() -> ApiError {
+    ApiError::http(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "flex_not_configured",
+        "flex collections are not available: this server has no flex database (set OCHNA_FLEX_DATABASE_URL)",
+    )
 }
 
 async fn create_collection(
@@ -134,12 +151,81 @@ async fn create_collection(
         dry_run: q.dry_run,
         confirm: q.confirm || body.confirm,
     };
-    let def = CollectionDef::new(body.name, body.fields);
+    let def = match body.mode {
+        CollectionMode::Typed => {
+            if body.infer_attributes.is_some() || body.max_attributes.is_some() {
+                return Err(Error::validation(
+                    "infer_attributes and max_attributes only exist on flex collections (mode: \"flex\")",
+                )
+                .into());
+            }
+            CollectionDef::new(body.name, body.fields)
+        }
+        CollectionMode::Flex => {
+            if !st.schema.flex_enabled() {
+                return Err(flex_not_configured());
+            }
+            let defaults = FlexSettings::default();
+            CollectionDef::new_flex(
+                body.name,
+                body.fields,
+                FlexSettings {
+                    infer_attributes: body.infer_attributes.unwrap_or(defaults.infer_attributes),
+                    max_attributes: body.max_attributes.unwrap_or(defaults.max_attributes),
+                },
+            )
+        }
+    };
     let report = st
         .schema
         .apply_with(Change::CreateCollection(def), opts, &st.schema_audit(&who))
         .await?;
     Ok(respond(&st.schema, report, StatusCode::CREATED))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchCollectionBody {
+    infer_attributes: Option<bool>,
+    max_attributes: Option<u32>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// `PATCH /schema/collections/{name}`: the settings of a flex collection.
+async fn update_collection(
+    Admin(who): Admin,
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    ApiQuery(q): ApiQuery<FlagsQuery>,
+    ApiJson(body): ApiJson<PatchCollectionBody>,
+) -> Result<Response, ApiError> {
+    let opts = ApplyOptions {
+        dry_run: q.dry_run,
+        confirm: q.confirm || body.confirm,
+    };
+    if body.infer_attributes.is_none() && body.max_attributes.is_none() {
+        return Err(Error::validation(
+            "nothing to change: give infer_attributes and/or max_attributes",
+        )
+        .into());
+    }
+    let patch = CollectionPatch {
+        infer_attributes: body.infer_attributes,
+        max_attributes: body.max_attributes,
+    };
+    let report = st
+        .schema
+        .apply_with(
+            Change::UpdateCollection {
+                collection: name,
+                patch,
+            },
+            opts,
+            &st.schema_audit(&who),
+        )
+        .await?;
+    Ok(respond(&st.schema, report, StatusCode::OK))
 }
 
 async fn drop_collection(

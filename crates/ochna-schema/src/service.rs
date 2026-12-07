@@ -14,6 +14,8 @@
 //!
 //! Any failure rolls everything back together: Postgres has transactional DDL.
 
+use std::{future::Future, pin::Pin, sync::Arc};
+
 use ochna_core::{Error, Result, Value};
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
@@ -54,6 +56,11 @@ pub enum Change {
         collection: String,
         field: String,
     },
+    /// Change the flex settings of a flex collection (registry only).
+    UpdateCollection {
+        collection: String,
+        patch: CollectionPatch,
+    },
 }
 
 impl Change {
@@ -65,6 +72,7 @@ impl Change {
             Change::AddField { .. } => "add_field",
             Change::UpdateField { .. } => "update_field",
             Change::DropField { .. } => "drop_field",
+            Change::UpdateCollection { .. } => "update_collection",
         }
     }
 }
@@ -78,6 +86,37 @@ pub struct FieldPatch {
     pub nullable: Option<bool>,
     pub unique: Option<bool>,
     pub default: Option<Option<Value>>,
+}
+
+/// Partial update of a flex collection's settings; `None` leaves one alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CollectionPatch {
+    pub infer_attributes: Option<bool>,
+    pub max_attributes: Option<u32>,
+}
+
+/// Boxed future returned by a [`FlexHook`].
+pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+/// Mirrors changes of flex collections into the flex database (implemented by
+/// the server, because the flex engine lives in another crate and database).
+///
+/// [`SchemaService::apply`] calls it **inside the registry transaction**, after
+/// the registry rows are written and before the commit, for every change that
+/// touches a flex collection. An error rolls the registry change back, so a
+/// refused flex change (for example a type conversion that fails on existing
+/// values) leaves both sides untouched, like a failing DDL statement does for a
+/// typed collection. The flex side commits on its own; if the registry commit
+/// then fails (a lost connection) the flex side is ahead, which the server's
+/// startup reconciliation repairs for additions (see `docs/flex.md`).
+pub trait FlexHook: Send + Sync {
+    /// `old`/`new`: the collection before and after (`None` on create / drop).
+    fn apply<'a>(
+        &'a self,
+        change: &'a Change,
+        old: Option<&'a CollectionDef>,
+        new: Option<&'a CollectionDef>,
+    ) -> HookFuture<'a>;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -134,6 +173,7 @@ pub struct SchemaService {
     pool: PgPool,
     handle: SchemaHandle,
     node_id: String,
+    flex: Option<Arc<dyn FlexHook>>,
 }
 
 impl SchemaService {
@@ -149,7 +189,20 @@ impl SchemaService {
             pool,
             handle: SchemaHandle::new(snapshot),
             node_id: node_id.into(),
+            flex: None,
         })
+    }
+
+    /// Install the hook that mirrors flex collection changes (see [`FlexHook`]).
+    /// Without one, changes to flex collections are refused.
+    pub fn with_flex_hook(mut self, hook: Arc<dyn FlexHook>) -> Self {
+        self.flex = Some(hook);
+        self
+    }
+
+    /// Whether flex collections can be created and changed on this node.
+    pub fn flex_enabled(&self) -> bool {
+        self.flex.is_some()
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -259,6 +312,12 @@ impl SchemaService {
 
         // Decide against the registry as it is now (under the lock).
         let (old, new) = resolve(tx, change).await?;
+        let flex_change = old.as_ref().or(new.as_ref()).is_some_and(|c| c.is_flex());
+        if flex_change && self.flex.is_none() {
+            return Err(Error::validation(
+                "flex collections are not available on this server: configure OCHNA_FLEX_DATABASE_URL",
+            ));
+        }
         let plan = planner::diff(old.as_ref(), new.as_ref())?;
         let compiled = plan.compile()?;
         let class = plan.class();
@@ -293,6 +352,9 @@ impl SchemaService {
         )
         .await?;
         execute_ddl(tx, &report.operations, version, &self.node_id).await?;
+        if flex_change && let Some(hook) = &self.flex {
+            hook.apply(change, old.as_ref(), new.as_ref()).await?;
+        }
 
         // Delivered by Postgres only if/when this transaction commits.
         sqlx::query("SELECT pg_notify($1, $2)")
@@ -332,6 +394,9 @@ fn precheck(change: &Change) -> Result<()> {
             crate::ident::validate_field_name(field)
         }
         Change::DropCollection { collection } => crate::ident::validate_collection_name(collection),
+        Change::UpdateCollection { collection, .. } => {
+            crate::ident::validate_collection_name(collection)
+        }
     }
 }
 
@@ -393,6 +458,25 @@ async fn resolve(
                 })?;
             let mut new = old.clone();
             apply_patch(&mut new.fields[idx], patch);
+            new.validate()?;
+            Ok((Some(old), Some(new)))
+        }
+        Change::UpdateCollection { collection, patch } => {
+            let old = store::load_collection(tx, collection)
+                .await?
+                .ok_or_else(|| not_found(collection))?;
+            if !old.is_flex() {
+                return Err(Error::validation(format!(
+                    "'{collection}' is a typed collection: infer_attributes and max_attributes only exist on flex collections"
+                )));
+            }
+            let mut new = old.clone();
+            if let Some(i) = patch.infer_attributes {
+                new.flex.infer_attributes = i;
+            }
+            if let Some(m) = patch.max_attributes {
+                new.flex.max_attributes = m;
+            }
             new.validate()?;
             Ok((Some(old), Some(new)))
         }
@@ -463,6 +547,9 @@ async fn write_registry(
         (Some(o), None) => store::delete_collection(tx, o.id).await?,
         (Some(_), Some(n)) => {
             store::sync_fields(tx, n.id, &n.fields).await?;
+            if n.is_flex() {
+                store::update_flex_settings(tx, n).await?;
+            }
             store::touch_collection(tx, n.id, version).await?;
         }
         (None, None) => {}

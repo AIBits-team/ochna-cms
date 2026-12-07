@@ -66,6 +66,18 @@ database, with a versioned attribute registry, typed value tables, a JSONB proje
 PostgreSQL and a benchmark. Still to do: the collection `mode` in the schema registry, REST `/items` on flex collections, hybrid
 collections, promotion of a flex field to a typed column, entity change events and the gRPC `ochna.flex.v1` service.
 
+## Phase 2.5 - Agent foundations
+
+What the Phase 3 agent panel builds on. Agents never write directly: every agent write is a
+change set.
+
+| Item | State |
+| ---- | ----- |
+| Revisions and activity log | In progress |
+| Agent accounts with an autonomy level (`suggest`, `draft`, `edit`, `publish`) | In progress |
+| MCP server | In progress |
+| Change sets: plan, decide by autonomy level, apply in one transaction, undo ([ADR-012](adr/012-change-sets.md), [change-sets.md](change-sets.md)) | Done (`ochna-changeset`, `/change-sets`); applying permission and publish operations, and reading the level from agent accounts, are follow-ups |
+
 ## Phase 3 - Content, publishing, AI panel (months 5-8)
 
 Content workflows and publishing, an AI/agent panel in the admin, and resilience work.

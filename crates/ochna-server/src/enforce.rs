@@ -177,24 +177,79 @@ impl Enforcer {
         action: Action,
         op: Operation,
     ) -> Result<Output, ApiError> {
-        let cx = self.prepare(who, collection, action)?;
         let mut tx = self.schema.pool().begin().await.map_err(db_error)?;
-        let out = execute_in(&mut tx, &cx.snapshot, op, cx.scope.clone(), cx.vars.clone())
-            .await
-            .map_err(|e| map_query(who, e))?;
+        let out = self
+            .write_in(&mut tx, self.schema.snapshot(), who, collection, action, op)
+            .await?;
+        // Dropping `tx` on any error above rolls everything back.
+        tx.commit().await.map_err(db_error)?;
+        Ok(out)
+    }
+
+    /// Run a write and its post-write checks on a transaction owned by the
+    /// caller, compiled against `snapshot`. Nothing is committed here. Used by
+    /// change sets, whose writes share one transaction with schema changes
+    /// (so `snapshot` may hold uncommitted collections and fields). The
+    /// caller's system-column check ([`reject_reserved`]) is its own business.
+    pub async fn write_in(
+        &self,
+        conn: &mut PgConnection,
+        snapshot: Arc<SchemaSnapshot>,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+        op: Operation,
+    ) -> Result<Output, ApiError> {
+        let cx = self.prepare_with(snapshot, who, collection, action)?;
+        let out = execute_in(
+            &mut *conn,
+            &cx.snapshot,
+            op,
+            cx.scope.clone(),
+            cx.vars.clone(),
+        )
+        .await
+        .map_err(|e| map_query(who, e))?;
 
         if matches!(action, Action::Create | Action::Update) && !out.rows.is_empty() {
             let ids = row_ids(&out.rows)?;
-            check_written(&mut tx, &cx, collection, &ids)
+            check_written(conn, &cx, collection, &ids)
                 .await
                 .map_err(|e| match e {
                     CheckError::Query(q) => map_query(who, q),
                     CheckError::Api(a) => a,
                 })?;
         }
-        // Dropping `tx` on any error above rolls everything back.
-        tx.commit().await.map_err(db_error)?;
         Ok(out)
+    }
+
+    /// Whether `who` may perform `action` on `collection` writing `fields`:
+    /// the same permission resolution and field allow-list as a write, without
+    /// running anything. `Err` carries a reason for a person to read.
+    pub fn check_fields(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+        fields: &[String],
+    ) -> Result<(), String> {
+        let policy = self.auth.policy().snapshot();
+        let perm = policy
+            .resolve(who, collection, action)
+            .ok_or_else(|| format!("no permission to {action} items of '{collection}'"))?;
+        for f in fields {
+            if RESERVED_FIELDS.contains(&f.as_str()) {
+                return Err(format!(
+                    "field '{f}' is managed by the server and cannot be set"
+                ));
+            }
+            if !perm.allows_field(f) {
+                return Err(format!(
+                    "no permission to write field '{f}' of '{collection}' ({action})"
+                ));
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------ permissions
@@ -207,7 +262,17 @@ impl Enforcer {
         collection: &str,
         action: Action,
     ) -> Result<Ctx, ApiError> {
-        let snapshot = self.schema.snapshot();
+        self.prepare_with(self.schema.snapshot(), who, collection, action)
+    }
+
+    /// [`prepare`](Self::prepare) against a given snapshot.
+    fn prepare_with(
+        &self,
+        snapshot: Arc<SchemaSnapshot>,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+    ) -> Result<Ctx, ApiError> {
         let policy = self.auth.policy().snapshot();
         let perm = policy.resolve(who, collection, action).ok_or_else(|| {
             if who.is_anonymous() {

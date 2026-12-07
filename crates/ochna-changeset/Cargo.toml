@@ -1,0 +1,28 @@
+[package]
+name = "ochna-changeset"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Change sets for Ochna: proposed writes with a plan, an approval policy, one-transaction apply and undo"
+
+[dependencies]
+ochna-core.workspace = true
+ochna-schema.workspace = true
+ochna-query.workspace = true
+ochna-auth.workspace = true
+async-trait.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

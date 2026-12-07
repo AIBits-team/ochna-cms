@@ -27,6 +27,38 @@ For a first run you only need `DATABASE_URL` and either `OCHNA_JWT_SECRET` or
 | `OCHNA_SYNC_DEBOUNCE_MS` | `100` | After a schema change notification (`LISTEN/NOTIFY`), wait this long to coalesce further notifications before reloading the schema snapshot. |
 | `OCHNA_SYNC_POLL_MS` | `5000` | Fallback: how often a node checks the schema version in the database in case a notification was missed. |
 
+### Flex service database
+
+The Flex (EAV) storage engine (`crates/ochna-flex`, [ADR-008](adr/008-flex-eav-service.md)) uses
+**its own PostgreSQL database**, separate from `DATABASE_URL`. It is a library today: `ochna-server`
+does not start it yet, so these variables are read by `ochna_flex::FlexConfig::from_env()` (embedding
+applications, the future Flex service role), not by the current server binary.
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `OCHNA_FLEX_DATABASE_URL` | **required** | URL of the flex database (TCP or Unix socket, see below). The role needs permission to create tables (`flex_*`) and to use `LISTEN`/`NOTIFY`. Do not point it at the main database: both use the `_sqlx_migrations` table with different migration histories. |
+| `OCHNA_FLEX_DB_MAX_CONNECTIONS` | `10` | Pool size (at least 1). |
+| `OCHNA_FLEX_REGISTRY_TTL_MS` | `5000` | How long a node serves reads from its cached attribute registry before reloading it. A registry change made through any node also clears the cache at once on nodes that run the registry listener (`FlexStore::listen`); writes never rely on the cache (they compare `schema_version` under a row lock). |
+| `OCHNA_FLEX_MIGRATE` | `true` | Apply the embedded flex migrations at connect time. `false` for a role without DDL rights, after an administrator ran them. |
+
+Connecting over a **Unix domain socket** (fastest path when the flex database runs on the same host or
+the socket directory is shared into the container; no TCP, and `peer` authentication needs no password):
+
+| Form | Example |
+| ---- | ------- |
+| socket directory percent-encoded as the host | `postgres://flex@%2Fvar%2Frun%2Fpostgresql:5432/flex` |
+| `host` parameter (give some host before the path when the URL has a user: `user@/db` does not parse) | `postgres://flex@localhost/flex?host=/var/run/postgresql&port=5432` |
+| no authority, user as a parameter | `postgres:///flex?host=/var/run/postgresql&port=5432&user=flex` |
+| libpq style without `//` | `postgres:flex?host=/var/run/postgresql&user=flex` |
+
+Things that trip people up, all verified against the test cluster: the socket file is
+`<dir>/.s.PGSQL.<port>`, so the URL's **port must be the server's port** (default 5432) even though no
+TCP is involved; a wrong port is a plain "No such file or directory". `~/.pgpass` is honoured. TLS is
+**not available** (same as `DATABASE_URL`), so TCP to a remote host is only acceptable on a trusted network;
+the Unix socket does not have the problem. For `peer` authentication add a line such as
+`local flex flex peer` to `pg_hba.conf` (the OS user running the server must be named like the role) and
+omit the password from the URL.
+
 ### Authentication and secrets
 
 | Variable | Default | Meaning |
@@ -87,7 +119,7 @@ These are not read by the server.
 
 | Variable | Default | Used by | Meaning |
 | -------- | ------- | ------- | ------- |
-| `TEST_DATABASE_URL` | `postgres://postgres@127.0.0.1:5433/ochna_test` (what `crates/scripts/test-pg.sh` creates); the `just` recipes and CI set `postgres://ochna:ochna@127.0.0.1:5432/ochna` | `cargo test`, `cargo nextest` | PostgreSQL the integration tests run against. They create throw-away schemas and databases in it, so use a disposable server and a **superuser**. |
+| `TEST_DATABASE_URL` | `postgres://postgres@127.0.0.1:5433/ochna_test` (what `crates/scripts/test-pg.sh` creates); the `just` recipes and CI set `postgres://ochna:ochna@127.0.0.1:5432/ochna` | `cargo test`, `cargo nextest`, `cargo run --release -p ochna-flex --example flex_bench` | PostgreSQL the integration tests run against. They create throw-away schemas and databases in it, so use a disposable server and a **superuser**. |
 | `OCHNA_PG_PORT`, `OCHNA_PG_USER`, `OCHNA_PG_DB` | `5432`, `ochna`, `ochna` | `infra/dev-postgres.sh`, compose | Port, superuser and database of the local cluster. |
 | `OCHNA_PG_BASE`, `OCHNA_PG_SOCKET_DIR`, `PG_BIN` | `.dev/postgres` (`/var/tmp/ochna-dev-postgres` as root), `/tmp`, auto-detected | `infra/dev-postgres.sh` | Data directory, socket directory and PostgreSQL 16 `bin` directory. |
 | `OCHNA_PG_PASSWORD` | `ochna` | `infra/docker-compose.yml` | Password of the compose database. |

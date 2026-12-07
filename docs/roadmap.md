@@ -58,7 +58,11 @@ relations between collections, the login throttle is per node, and the ADRs are 
 The remaining protocol adapters (GraphQL and SOAP; REST already exists from Phase 1), the `conformance/` suite, and the
 Flex (EAV) service with hybrid collections (ADR-001).
 
-**Exit gate:** the three protocols agree on a conformance suite.
+**Exit gate:** the three protocols agree on a conformance suite. **Met** by `conformance/` (`just conformance`): every scenario of
+the suite (lists with every filter operator, sorting, paging and counts; get; create, update and delete, single and bulk; errors;
+permissions for the administrator, field-restricted, row-filtered and preset roles, the Public role and API tokens; live schema
+changes) runs through REST, GraphQL and SOAP 1.1/1.2 against an in-process node and PostgreSQL, and the normalised outcomes and database
+post-states must agree. The by-design differences are declared per step and listed in `conformance/REPORT.md`.
 
 Flex foundation (done) and flex collections in the server (done, [flex.md](flex.md)): `crates/ochna-flex` is the EAV storage engine of [ADR-008](adr/008-flex-eav-service.md) in its own
 database, with a versioned attribute registry, typed value tables, a JSONB projection, the filter language, sort, paging and

@@ -1,0 +1,27 @@
+[package]
+name = "ochna-conformance"
+description = "Phase 2 exit gate: one scenario format run through REST, GraphQL and SOAP (1.1 and 1.2), outcomes compared."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+ochna-server = { path = "../crates/ochna-server" }
+ochna-graphql.workspace = true
+ochna-soap.workspace = true
+ochna-query.workspace = true
+ochna-schema = { workspace = true }
+ochna-auth.workspace = true
+ochna-db.workspace = true
+axum.workspace = true
+chrono.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tower.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

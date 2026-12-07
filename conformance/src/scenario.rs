@@ -172,6 +172,13 @@ pub struct Divergence {
     pub reason: &'static str,
 }
 
+/// Why GraphQL answers `invalid_request` where REST has a finer code
+/// (docs/graphql.md, "Differences from REST").
+pub const GQL_VALIDATION: &str = "GraphQL schema validation rejects the document (unknown field, argument or operator, wrong value type) before the permission layer: invalid_request, not REST's unknown_field/invalid_operator/invalid_value (docs/graphql.md)";
+
+/// Why a SOAP client cannot send a malformed filter or id.
+pub const SOAP_TYPED_FILTER: &str = "the SOAP filter is XSD-typed (one element per field, typed operator elements), so an operator that does not exist or an operand of the wrong shape cannot be written (docs/soap.md)";
+
 /// A call made as the administrator that changes the world (never compared
 /// across protocols, it must simply succeed the same way in each run).
 #[derive(Debug, Clone)]
@@ -237,6 +244,23 @@ impl Step {
 
     pub fn fails(self, code: &'static str, status: u16) -> Step {
         self.expect(Expect::Err(code, status))
+    }
+
+    /// GraphQL validates the document against its schema before the permission
+    /// layer: whatever REST answers for an unknown collection, field or a
+    /// value of the wrong type, GraphQL answers `invalid_request` (400).
+    pub fn gql_validation(self) -> Step {
+        self.diverges(
+            &[Proto::GraphQl],
+            Alt::Err("invalid_request", 400),
+            GQL_VALIDATION,
+        )
+    }
+
+    /// The SOAP request cannot be written: the WSDL/XSD types the verb, the
+    /// filter operators and the ids, so a client cannot say it.
+    pub fn soap_typed(self, reason: &'static str) -> Step {
+        self.diverges(&Proto::SOAP, Alt::NotExpressible, reason)
     }
 
     pub fn diverges(mut self, on: &[Proto], alt: Alt, reason: &'static str) -> Step {

@@ -1443,6 +1443,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ochna-audit"
+version = "0.0.1"
+dependencies = [
+ "chrono",
+ "ochna-auth",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ochna-auth"
 version = "0.0.1"
 dependencies = [
@@ -1576,6 +1592,7 @@ dependencies = [
  "axum",
  "chrono",
  "http-body-util",
+ "ochna-audit",
  "ochna-auth",
  "ochna-core",
  "ochna-db",

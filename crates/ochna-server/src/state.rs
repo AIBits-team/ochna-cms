@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ochna_audit::AuditService;
 use ochna_auth::AuthService;
 use ochna_graphql::{GraphqlOptions, GraphqlService};
 use ochna_schema::SchemaService;
@@ -13,6 +14,7 @@ use crate::{flex::FlexRuntime, openapi::OpenApiCache};
 pub struct AppState {
     pub schema: SchemaService,
     pub auth: AuthService,
+    pub audit: AuditService,
     pub openapi: Arc<OpenApiCache>,
     pub graphql: Arc<GraphqlService>,
     pub soap: Arc<SoapService>,
@@ -29,6 +31,7 @@ impl AppState {
             GraphqlOptions::default(),
         );
         AppState {
+            audit: AuditService::new(schema.pool().clone()),
             schema,
             auth,
             openapi: Arc::new(OpenApiCache::default()),

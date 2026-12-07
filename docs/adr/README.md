@@ -14,6 +14,7 @@ supersedes an earlier one rather than rewriting it.
 | [006](006-graphql-adapter.md) | GraphQL adapter on a dynamic schema | Proposed |
 | [007](007-soap-adapter.md) | SOAP adapter: generated document/literal WSDL, Bearer authentication | Proposed |
 | [008](008-flex-eav-service.md) | Flex service: EAV storage engine, JSONB projection, socket connectivity | Proposed |
+| [009](009-revisions-and-activity-log.md) | Revisions and the append-only activity log | Proposed |
 | [010](010-agent-principals.md) | Agents as principals with an owner, a permission cap and an autonomy level | Proposed |
 
 Start a new ADR by copying [template.md](template.md) to the next free number. See

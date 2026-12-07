@@ -1,0 +1,485 @@
+//! The single enforcement point between the REST adapter and `ochna-query`
+//! (ADR-003).
+//!
+//! Every item operation passes through [`Enforcer`]: it resolves the caller's
+//! permission for `(collection, action)`, turns it into a [`Scope`], runs the
+//! operation and, for writes, performs the post-write checks (the permission's
+//! row filter and its `validation` expression) **inside the same transaction**
+//! as the write, rolling everything back when a check fails. Adapters never
+//! talk to `ochna-query` directly.
+
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use ochna_auth::{Accountability, Action, AuthService, PolicySnapshot, ResolvedPermission};
+use ochna_query::{
+    CreateOp, DeleteOp, FieldSelector, Filter, Operation, Output, QueryError, ReadOp, Record,
+    Scope, SortSpec, Target, UpdateOp, VarContext, execute, execute_in,
+};
+use ochna_schema::{SchemaService, SchemaSnapshot};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::error::ApiError;
+
+/// System columns a client may never set.
+pub const RESERVED_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
+
+/// Parameters of a list request, already parsed.
+#[derive(Debug, Default)]
+pub struct ReadParams {
+    pub fields: Option<Vec<String>>,
+    pub filter: Option<Filter>,
+    pub sort: Vec<SortSpec>,
+    pub limit: Option<u32>,
+    pub offset: u64,
+    pub total_count: bool,
+}
+
+#[derive(Clone)]
+pub struct Enforcer {
+    schema: SchemaService,
+    auth: AuthService,
+}
+
+/// Everything resolved for one operation.
+struct Ctx {
+    snapshot: Arc<SchemaSnapshot>,
+    perm: ResolvedPermission,
+    scope: Scope,
+    vars: VarContext,
+}
+
+impl Enforcer {
+    pub fn new(schema: SchemaService, auth: AuthService) -> Self {
+        Enforcer { schema, auth }
+    }
+
+    /// Check that the caller may attempt `action` on `collection` at all
+    /// (used by requests that turn out to be no-ops, such as an empty key list).
+    pub fn authorize(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+    ) -> Result<(), ApiError> {
+        self.prepare(who, collection, action).map(|_| ())
+    }
+
+    // ------------------------------------------------------------- reads
+
+    pub async fn read(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        p: ReadParams,
+    ) -> Result<Output, ApiError> {
+        let cx = self.prepare(who, collection, Action::Read)?;
+        let mut op = ReadOp::new(collection);
+        op.fields = p
+            .fields
+            .map(|f| f.into_iter().map(FieldSelector::Field).collect());
+        op.filter = p.filter;
+        op.sort = p.sort;
+        if let Some(l) = p.limit {
+            op.limit = l;
+        }
+        op.offset = p.offset;
+        op.total_count = p.total_count;
+        execute(
+            self.schema.pool(),
+            &cx.snapshot,
+            Operation::Read(op),
+            cx.scope,
+            cx.vars,
+        )
+        .await
+        .map_err(|e| map_query(who, e))
+    }
+
+    /// One item; `404` when missing or not visible.
+    pub async fn get(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        id: Uuid,
+        fields: Option<Vec<String>>,
+    ) -> Result<Record, ApiError> {
+        let filter = Filter::from_json(&json!({ "id": id.to_string() }))?;
+        let out = self
+            .read(
+                who,
+                collection,
+                ReadParams {
+                    fields,
+                    filter: Some(filter),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        out.rows.into_iter().next().ok_or_else(not_found_item)
+    }
+
+    // ------------------------------------------------------------ writes
+
+    pub async fn create(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        items: Vec<Record>,
+    ) -> Result<Vec<Record>, ApiError> {
+        for item in &items {
+            reject_reserved(item)?;
+        }
+        let op = Operation::Create(CreateOp {
+            collection: collection.to_string(),
+            items,
+        });
+        Ok(self.write(who, collection, Action::Create, op).await?.rows)
+    }
+
+    pub async fn update(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        target: Target,
+        patch: Record,
+    ) -> Result<Vec<Record>, ApiError> {
+        reject_reserved(&patch)?;
+        let op = Operation::Update(UpdateOp {
+            collection: collection.to_string(),
+            target,
+            patch,
+        });
+        Ok(self.write(who, collection, Action::Update, op).await?.rows)
+    }
+
+    pub async fn delete(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        target: Target,
+    ) -> Result<Vec<Record>, ApiError> {
+        let op = Operation::Delete(DeleteOp {
+            collection: collection.to_string(),
+            target,
+        });
+        Ok(self.write(who, collection, Action::Delete, op).await?.rows)
+    }
+
+    /// Run a write in one transaction together with its post-write checks.
+    async fn write(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+        op: Operation,
+    ) -> Result<Output, ApiError> {
+        let cx = self.prepare(who, collection, action)?;
+        let mut tx = self.schema.pool().begin().await.map_err(db_error)?;
+        let out = execute_in(&mut tx, &cx.snapshot, op, cx.scope.clone(), cx.vars.clone())
+            .await
+            .map_err(|e| map_query(who, e))?;
+
+        if matches!(action, Action::Create | Action::Update) && !out.rows.is_empty() {
+            let ids = row_ids(&out.rows)?;
+            check_written(&mut tx, &cx, collection, &ids)
+                .await
+                .map_err(|e| match e {
+                    CheckError::Query(q) => map_query(who, q),
+                    CheckError::Api(a) => a,
+                })?;
+        }
+        // Dropping `tx` on any error above rolls everything back.
+        tx.commit().await.map_err(db_error)?;
+        Ok(out)
+    }
+
+    // ------------------------------------------------------ permissions
+
+    /// Resolve the permission and build the scope. One policy snapshot per
+    /// request, so all checks of the request agree.
+    fn prepare(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+    ) -> Result<Ctx, ApiError> {
+        let snapshot = self.schema.snapshot();
+        let policy = self.auth.policy().snapshot();
+        let perm = policy.resolve(who, collection, action).ok_or_else(|| {
+            if who.is_anonymous() {
+                ApiError::Unauthenticated
+            } else {
+                ApiError::forbidden(format!(
+                    "you do not have permission to {action} items of '{collection}'"
+                ))
+            }
+        })?;
+        let scope = build_scope(&policy, who, collection, action, &perm)?;
+        let vars = if who.is_anonymous() {
+            VarContext::anonymous()
+        } else {
+            VarContext::for_user(who.user_id, who.role_id)
+        };
+        Ok(Ctx {
+            snapshot,
+            perm,
+            scope,
+            vars,
+        })
+    }
+}
+
+fn build_scope(
+    policy: &PolicySnapshot,
+    who: &Accountability,
+    collection: &str,
+    action: Action,
+    perm: &ResolvedPermission,
+) -> Result<Scope, ApiError> {
+    // What comes back from a write is limited by the *read* permission; a role
+    // that cannot read gets only the system columns.
+    let readable_fields = if action == Action::Read {
+        perm.fields.clone()
+    } else {
+        match policy.resolve(who, collection, Action::Read) {
+            Some(r) => r.fields,
+            None => Some(Vec::new()),
+        }
+    };
+    let writes = matches!(action, Action::Create | Action::Update);
+    let filter = match perm.filter.as_ref() {
+        Some(v) => Some(
+            Filter::from_json(v)
+                .map_err(|e| ApiError::internal(format!("stored permission filter: {e}")))?,
+        ),
+        None => None,
+    };
+    Ok(Scope {
+        filter,
+        readable_fields,
+        writable_fields: if writes { perm.fields.clone() } else { None },
+        presets: if writes {
+            perm.presets.as_object().cloned().unwrap_or_default()
+        } else {
+            Record::new()
+        },
+    })
+}
+
+enum CheckError {
+    Query(QueryError),
+    Api(ApiError),
+}
+
+impl From<QueryError> for CheckError {
+    fn from(e: QueryError) -> Self {
+        CheckError::Query(e)
+    }
+}
+
+/// The post-write checks: the rows just written (visible to this transaction
+/// only) must satisfy the permission's row filter and its `validation`.
+async fn check_written(
+    conn: &mut PgConnection,
+    cx: &Ctx,
+    collection: &str,
+    ids: &[Uuid],
+) -> Result<(), CheckError> {
+    let scope_filter = cx.scope.filter.as_ref().filter(|f| !f.is_empty());
+    let validation = match cx.perm.validation.as_ref() {
+        Some(v) => Some(Filter::from_json(v).map_err(|e| {
+            CheckError::Api(ApiError::internal(format!(
+                "stored permission validation: {e}"
+            )))
+        })?),
+        None => None,
+    }
+    .filter(|f| !f.is_empty());
+    if scope_filter.is_none() && validation.is_none() {
+        return Ok(());
+    }
+    for chunk in ids.chunks(ochna_query::MAX_BATCH) {
+        let id_filter = Filter::from_json(&json!({ "id": { "_in": chunk } }))?;
+        if let Some(sf) = scope_filter {
+            let n = count(conn, cx, collection, id_filter.clone(), Some(sf.clone())).await?;
+            if n != chunk.len() as u64 {
+                return Err(CheckError::Api(ApiError::forbidden(
+                    "the written data falls outside the rows your permission covers",
+                )));
+            }
+        }
+        if let Some(v) = &validation {
+            let both = Filter::And(vec![id_filter.clone(), v.clone()]);
+            let n = count(conn, cx, collection, both, None).await?;
+            if n != chunk.len() as u64 {
+                let bad = chunk.len() as u64 - n;
+                return Err(CheckError::Api(
+                    ApiError::http(
+                        StatusCode::BAD_REQUEST,
+                        "validation_failed",
+                        "the data does not satisfy the validation rule of your permission",
+                    )
+                    .with_details(json!({ "rows": bad })),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Number of rows among `filter` that also satisfy `scope_filter`.
+async fn count(
+    conn: &mut PgConnection,
+    cx: &Ctx,
+    collection: &str,
+    filter: Filter,
+    scope_filter: Option<Filter>,
+) -> Result<u64, QueryError> {
+    let mut op = ReadOp::new(collection);
+    op.filter = Some(filter);
+    op.limit = 0;
+    op.total_count = true;
+    let scope = Scope {
+        filter: scope_filter,
+        ..Scope::default()
+    };
+    let out = execute_in(
+        conn,
+        &cx.snapshot,
+        Operation::Read(op),
+        scope,
+        cx.vars.clone(),
+    )
+    .await?;
+    Ok(out.total_count.unwrap_or(0))
+}
+
+fn row_ids(rows: &[Record]) -> Result<Vec<Uuid>, ApiError> {
+    rows.iter()
+        .map(|r| {
+            r.get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| ApiError::internal("written row without id"))
+        })
+        .collect()
+}
+
+/// `id`, `created_at` and `updated_at` are the server's.
+pub fn reject_reserved(item: &Record) -> Result<(), ApiError> {
+    for f in RESERVED_FIELDS {
+        if item.contains_key(f) {
+            return Err(ApiError::invalid_value(
+                f,
+                format!("field '{f}' is managed by the server and cannot be set"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn map_query(who: &Accountability, e: QueryError) -> ApiError {
+    match e {
+        // A permission that needs `$CURRENT_USER` cannot apply to nobody.
+        QueryError::UnresolvedVariable(_) if who.is_anonymous() => ApiError::Unauthenticated,
+        other => ApiError::Query(other),
+    }
+}
+
+fn db_error(e: sqlx::Error) -> ApiError {
+    ApiError::Query(QueryError::from(e))
+}
+
+pub fn not_found_item() -> ApiError {
+    ApiError::http(StatusCode::NOT_FOUND, "not_found", "item not found")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(v: Value) -> Record {
+        v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn system_columns_cannot_be_set() {
+        assert!(reject_reserved(&record(json!({"title": "x"}))).is_ok());
+        for f in RESERVED_FIELDS {
+            let err = reject_reserved(&record(json!({ f: 1 }))).unwrap_err();
+            assert!(
+                matches!(&err, ApiError::Http { code: "invalid_value", details: Some(d), .. } if d["field"] == f),
+                "{f}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_ids_requires_ids() {
+        let id = Uuid::new_v4();
+        let rows = vec![record(json!({"id": id.to_string(), "title": "x"}))];
+        assert_eq!(row_ids(&rows).unwrap(), vec![id]);
+        assert!(row_ids(&[record(json!({"title": "x"}))]).is_err());
+        assert!(row_ids(&[record(json!({"id": "nope"}))]).is_err());
+    }
+
+    #[test]
+    fn scope_is_built_from_the_permission() {
+        let policy = PolicySnapshot::new([]);
+        let who = Accountability::anonymous();
+        let perm = ResolvedPermission {
+            fields: Some(vec!["title".into()]),
+            filter: Some(json!({"owner": "$CURRENT_USER"})),
+            validation: None,
+            presets: json!({"owner": "$CURRENT_USER"}),
+        };
+        // read: fields apply to reading, presets are not used
+        let s = build_scope(&policy, &who, "article", Action::Read, &perm).unwrap();
+        assert_eq!(s.readable_fields, Some(vec!["title".into()]));
+        assert!(s.writable_fields.is_none() && s.presets.is_empty() && s.filter.is_some());
+        // create: fields apply to writing; with no read permission nothing is readable
+        let s = build_scope(&policy, &who, "article", Action::Create, &perm).unwrap();
+        assert_eq!(s.writable_fields, Some(vec!["title".into()]));
+        assert_eq!(s.readable_fields, Some(vec![]));
+        assert_eq!(s.presets.len(), 1);
+        // delete: neither writable fields nor presets
+        let s = build_scope(&policy, &who, "article", Action::Delete, &perm).unwrap();
+        assert!(s.writable_fields.is_none() && s.presets.is_empty());
+        // a stored filter that does not parse is a server problem, not a client one
+        let broken = ResolvedPermission {
+            filter: Some(json!({"a": {"_wat": 1}})),
+            ..perm
+        };
+        assert!(matches!(
+            build_scope(&policy, &who, "article", Action::Read, &broken),
+            Err(ApiError::Http {
+                code: "internal_error",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unresolved_variable_for_anonymous_means_login() {
+        let anon = Accountability::anonymous();
+        let e = map_query(
+            &anon,
+            QueryError::UnresolvedVariable("$CURRENT_USER".into()),
+        );
+        assert!(matches!(e, ApiError::Unauthenticated));
+        let mut user = Accountability::anonymous();
+        user.user_id = Uuid::new_v4();
+        let e = map_query(
+            &user,
+            QueryError::UnresolvedVariable("$CURRENT_ROLE".into()),
+        );
+        assert!(matches!(
+            e,
+            ApiError::Query(QueryError::UnresolvedVariable(_))
+        ));
+    }
+}

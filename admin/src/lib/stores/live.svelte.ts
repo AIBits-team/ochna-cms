@@ -14,9 +14,12 @@ class LiveState {
   /** Set when the version changes between two polls; cleared by dismiss(). */
   change = $state<SchemaChange | null>(null);
 
+  /** The schema needs a signed-in user; the layout turns this on after login. */
+  #schemaEnabled = false;
   #timer: ReturnType<typeof setInterval> | null = null;
   #users = 0;
-  #inflight = false;
+  #healthBusy = false;
+  #schemaBusy = false;
 
   /** Reference-counted so layout re-mounts don't double the polling. */
   start(): () => void {
@@ -37,16 +40,12 @@ class LiveState {
   }
 
   async refresh(): Promise<void> {
-    if (this.#inflight) return;
-    this.#inflight = true;
-    try {
-      await Promise.all([this.#pollHealth(), this.#pollSchema()]);
-    } finally {
-      this.#inflight = false;
-    }
+    await Promise.all([this.#pollHealth(), this.#pollSchema()]);
   }
 
   async #pollHealth(): Promise<void> {
+    if (this.#healthBusy) return;
+    this.#healthBusy = true;
     try {
       await api.health();
       this.connection = 'online';
@@ -54,22 +53,44 @@ class LiveState {
     } catch (e) {
       this.connection = 'offline';
       this.healthError = describeError(e);
+    } finally {
+      this.#healthBusy = false;
     }
   }
 
+  /** Start or stop polling `GET /schema` (stopping also forgets the cached schema). */
+  setSchemaPolling(on: boolean): void {
+    if (this.#schemaEnabled === on) return;
+    this.#schemaEnabled = on;
+    if (on) void this.refresh();
+    else this.reset();
+  }
+
   async #pollSchema(): Promise<void> {
+    if (!this.#schemaEnabled || this.#schemaBusy) return;
+    this.#schemaBusy = true;
     try {
       const next = await api.getSchema();
+      if (!this.#schemaEnabled) return; // signed out while the request was in flight
       const change = detectVersionChange(this.schema?.version, next.version);
       if (change) this.change = change;
       this.schema = next;
       this.schemaError = null;
     } catch (e) {
-      this.schemaError = describeError(e);
+      if (this.#schemaEnabled) this.schemaError = describeError(e);
+    } finally {
+      this.#schemaBusy = false;
     }
   }
 
   dismiss(): void {
+    this.change = null;
+  }
+
+  /** Forget everything that belongs to the signed-in user (on sign-out). */
+  reset(): void {
+    this.schema = null;
+    this.schemaError = null;
     this.change = null;
   }
 }

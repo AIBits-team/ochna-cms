@@ -1,29 +1,70 @@
 //! The Ochna HTTP server as a library, so integration tests can run several
 //! in-process nodes against one database.
+//!
+//! Layout: [`routes`] are thin REST handlers, [`enforce`] is the single point
+//! where permissions meet `ochna-query` (ADR-003), [`extract`] authenticates
+//! requests, [`openapi`] renders the live API description.
 
-pub mod api;
+pub mod config;
+pub mod enforce;
 pub mod error;
+pub mod extract;
+pub mod openapi;
+pub mod routes;
+pub mod state;
+
+use std::time::Duration;
 
 use axum::Router;
-use ochna_core::{Config, Result};
+use ochna_auth::{AuthService, ListenerHandle};
+use ochna_core::{Config, Error, Result};
 use ochna_schema::{
     SchemaService,
     sync::{self, SyncConfig, SyncTasks},
 };
 use sqlx::PgPool;
 
-/// A running node: schema service + background sync + HTTP router.
-/// Dropping it stops the background sync tasks.
+pub use config::{AdminBootstrap, CorsPolicy, ServerOptions};
+pub use state::AppState;
+
+/// Fallback reload interval of the permission policy (changes normally arrive
+/// through `NOTIFY` within milliseconds).
+const POLICY_FALLBACK_POLL: Duration = Duration::from_secs(30);
+/// How often expired refresh tokens are deleted.
+const TOKEN_PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+
+fn auth_err(e: ochna_auth::AuthError) -> Error {
+    match e {
+        ochna_auth::AuthError::Database(e) => Error::Database(e),
+        other => Error::Config(other.to_string()),
+    }
+}
+
+/// Deletes expired refresh tokens now and then; stops when dropped.
+struct PurgeTask(tokio::task::JoinHandle<()>);
+
+impl Drop for PurgeTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A running node: schema service + auth + background tasks + HTTP router.
+/// Dropping it stops the background tasks.
 pub struct Node {
     pub service: SchemaService,
+    pub auth: AuthService,
     pub router: Router,
     _sync: SyncTasks,
+    _policy: ListenerHandle,
+    _purge: PurgeTask,
 }
 
 impl Node {
-    /// Connect, run registry migrations, load the snapshot, start the
-    /// listener/poller and build the router.
-    pub async fn start(cfg: &Config) -> Result<Node> {
+    /// Connect, run all migrations, load the snapshot and the policy, create
+    /// the first administrator if configured, start the listeners and build
+    /// the router.
+    pub async fn start(cfg: &Config, opts: ServerOptions) -> Result<Node> {
         let pool = ochna_db::connect(&cfg.database_url, cfg.db_max_connections).await?;
         Node::start_with_pool(
             pool,
@@ -32,6 +73,7 @@ impl Node {
                 debounce: cfg.sync_debounce,
                 poll_interval: cfg.sync_poll_interval,
             },
+            opts,
         )
         .await
     }
@@ -41,15 +83,51 @@ impl Node {
         pool: PgPool,
         node_id: String,
         sync_cfg: SyncConfig,
+        opts: ServerOptions,
     ) -> Result<Node> {
         ochna_db::run_migrations(&pool).await?;
+        let auth = AuthService::init(pool.clone(), opts.auth.clone())
+            .await
+            .map_err(auth_err)?;
+        let policy = auth
+            .policy()
+            .start_listener(&pool, POLICY_FALLBACK_POLL)
+            .await
+            .map_err(auth_err)?;
+        if let Some(admin) = &opts.admin {
+            let outcome = auth
+                .bootstrap_admin(&admin.email, &admin.password)
+                .await
+                .map_err(auth_err)?;
+            match outcome.created_user {
+                Some(u) => tracing::info!(email = %u.email, "created the first administrator"),
+                None => tracing::debug!("users exist, administrator bootstrap skipped"),
+            }
+        }
+        let purge = {
+            let auth = auth.clone();
+            PurgeTask(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(TOKEN_PURGE_INTERVAL);
+                loop {
+                    tick.tick().await;
+                    if let Err(e) = auth.purge_expired_tokens().await {
+                        tracing::warn!(error = %e, "purging expired tokens failed");
+                    }
+                }
+            }))
+        };
+
         let service = SchemaService::start(pool, node_id).await?;
         let sync = sync::spawn(service.clone(), sync_cfg);
-        let router = api::router(service.clone());
+        let state = AppState::new(service.clone(), auth.clone());
+        let router = routes::router(state, &opts.cors, opts.body_limit);
         Ok(Node {
             service,
+            auth,
             router,
             _sync: sync,
+            _policy: policy,
+            _purge: purge,
         })
     }
 }

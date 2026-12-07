@@ -62,6 +62,12 @@
 
   const emailOf = (id: string) => users.find((u) => u.id === id)?.email ?? id;
   const roleName = (id: string | null) => (id ? (roles.find((r) => r.id === id)?.name ?? 'unknown role') : 'Owner role only');
+  /** An admin owner without a cap role gives the agent no content rights (ADR-010). */
+  const ownerIsAdmin = (ownerId: string) => {
+    const roleId = users.find((u) => u.id === ownerId)?.role_id;
+    return !!roleId && !!roles.find((r) => r.id === roleId)?.admin_access;
+  };
+  const uselessWithoutCap = (ownerId: string, capRoleId: string | null) => !capRoleId && ownerIsAdmin(ownerId);
 
   async function load() {
     loading = true;
@@ -293,6 +299,9 @@
             <option value="">None (owner's role only)</option>
             {#each roles as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
           </select>
+          {#if uselessWithoutCap(form.owner_user_id, form.cap_role_id || null)}
+            <p class="muted" data-testid="cap-warning">The owner is an administrator: without a cap role this agent can do nothing with content. Pick a cap role.</p>
+          {/if}
         </div>
       </div>
       <div class="field">
@@ -328,7 +337,10 @@
               </td>
               <td>{emailOf(a.owner_user_id)}</td>
               <td><span class="tag">{a.autonomy_level}</span></td>
-              <td>{roleName(a.cap_role_id)}</td>
+              <td>
+                {roleName(a.cap_role_id)}
+                {#if uselessWithoutCap(a.owner_user_id, a.cap_role_id)}<span class="tag warn" title="Admin owner without a cap role: no content rights">no access</span>{/if}
+              </td>
               <td><span class="tag" class:ok={a.status === 'active'} class:warn={a.status === 'paused'}>{a.status}</span></td>
               <td>{formatTimestamp(a.created_at)}</td>
               <td class="row-actions">

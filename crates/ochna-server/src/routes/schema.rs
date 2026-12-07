@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    audit::SchemaAudit,
     error::ApiError,
     extract::{Admin, ApiJson, ApiQuery, AppAccess},
     state::AppState,
@@ -35,6 +36,16 @@ pub fn routes() -> Router<AppState> {
             "/schema/collections/{name}/fields/{field}",
             patch(update_field).delete(drop_field),
         )
+}
+
+impl AppState {
+    /// The hook that records an applied schema change in the activity log.
+    fn schema_audit<'a>(&'a self, who: &'a ochna_auth::Accountability) -> SchemaAudit<'a> {
+        SchemaAudit {
+            audit: &self.audit,
+            who,
+        }
+    }
 }
 
 /// Query string flags shared by all mutating endpoints.
@@ -114,7 +125,7 @@ struct CreateCollectionBody {
 }
 
 async fn create_collection(
-    _who: Admin,
+    Admin(who): Admin,
     State(st): State<AppState>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
     ApiJson(body): ApiJson<CreateCollectionBody>,
@@ -124,12 +135,15 @@ async fn create_collection(
         confirm: q.confirm || body.confirm,
     };
     let def = CollectionDef::new(body.name, body.fields);
-    let report = st.schema.apply(Change::CreateCollection(def), opts).await?;
+    let report = st
+        .schema
+        .apply_with(Change::CreateCollection(def), opts, &st.schema_audit(&who))
+        .await?;
     Ok(respond(&st.schema, report, StatusCode::CREATED))
 }
 
 async fn drop_collection(
-    _who: Admin,
+    Admin(who): Admin,
     State(st): State<AppState>,
     Path(name): Path<String>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
@@ -140,14 +154,18 @@ async fn drop_collection(
     };
     let report = st
         .schema
-        .apply(Change::DropCollection { collection: name }, opts)
+        .apply_with(
+            Change::DropCollection { collection: name },
+            opts,
+            &st.schema_audit(&who),
+        )
         .await?;
     Ok(respond(&st.schema, report, StatusCode::OK))
 }
 
 /// `POST .../fields` takes a field definition plus an optional `confirm`.
 async fn add_field(
-    _who: Admin,
+    Admin(who): Admin,
     State(st): State<AppState>,
     Path(name): Path<String>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
@@ -166,12 +184,13 @@ async fn add_field(
     };
     let report = st
         .schema
-        .apply(
+        .apply_with(
             Change::AddField {
                 collection: name,
                 field,
             },
             opts,
+            &st.schema_audit(&who),
         )
         .await?;
     Ok(respond(&st.schema, report, StatusCode::CREATED))
@@ -201,7 +220,7 @@ struct PatchFieldBody {
 }
 
 async fn update_field(
-    _who: Admin,
+    Admin(who): Admin,
     State(st): State<AppState>,
     Path((name, field)): Path<(String, String)>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
@@ -220,20 +239,21 @@ async fn update_field(
     };
     let report = st
         .schema
-        .apply(
+        .apply_with(
             Change::UpdateField {
                 collection: name,
                 field,
                 patch,
             },
             opts,
+            &st.schema_audit(&who),
         )
         .await?;
     Ok(respond(&st.schema, report, StatusCode::OK))
 }
 
 async fn drop_field(
-    _who: Admin,
+    Admin(who): Admin,
     State(st): State<AppState>,
     Path((name, field)): Path<(String, String)>,
     ApiQuery(q): ApiQuery<FlagsQuery>,
@@ -244,12 +264,13 @@ async fn drop_field(
     };
     let report = st
         .schema
-        .apply(
+        .apply_with(
             Change::DropField {
                 collection: name,
                 field,
             },
             opts,
+            &st.schema_audit(&who),
         )
         .await?;
     Ok(respond(&st.schema, report, StatusCode::OK))

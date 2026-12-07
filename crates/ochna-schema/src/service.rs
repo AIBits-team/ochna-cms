@@ -57,7 +57,8 @@ pub enum Change {
 }
 
 impl Change {
-    fn name(&self) -> &'static str {
+    /// Stable name of the change kind (`create_collection`, `add_field`, ...).
+    pub fn name(&self) -> &'static str {
         match self {
             Change::CreateCollection(_) => "create_collection",
             Change::DropCollection { .. } => "drop_collection",
@@ -103,6 +104,28 @@ pub struct ChangeReport {
     pub operations: Vec<CompiledOp>,
     /// Resulting definition of the affected collection (`None` after a drop).
     pub collection: Option<CollectionDef>,
+}
+
+/// Code that must run inside the transaction of an applied schema change,
+/// after the DDL and registry writes and before the commit (the server records
+/// the change in the activity log this way). An error rolls the whole change
+/// back. Not called for dry runs, unconfirmed or no-op changes.
+pub trait ApplyHook: Sync {
+    fn after_apply<'a>(
+        &'a self,
+        tx: &'a mut PgConnection,
+        change: &'a Change,
+        report: &'a ChangeReport,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'a;
+}
+
+/// The hook that does nothing ([`SchemaService::apply`]).
+pub struct NoHook;
+
+impl ApplyHook for NoHook {
+    async fn after_apply(&self, _: &mut PgConnection, _: &Change, _: &ChangeReport) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Owns the pool and this node's snapshot handle.
@@ -163,8 +186,25 @@ impl SchemaService {
 
     /// Plan and (unless dry-run / unconfirmed) apply a change.
     pub async fn apply(&self, change: Change, opts: ApplyOptions) -> Result<ChangeReport> {
+        self.apply_with(change, opts, &NoHook).await
+    }
+
+    /// [`Self::apply`], running `hook` inside the change's transaction once
+    /// the change is applied (and only then).
+    pub async fn apply_with<H: ApplyHook>(
+        &self,
+        change: Change,
+        opts: ApplyOptions,
+        hook: &H,
+    ) -> Result<ChangeReport> {
         let mut tx = self.pool.begin().await?;
-        let result = self.apply_in_tx(&mut tx, &change, opts).await;
+        let mut result = self.apply_in_tx(&mut tx, &change, opts).await;
+        if let Ok(report) = &result
+            && report.applied
+            && let Err(e) = hook.after_apply(&mut tx, &change, report).await
+        {
+            result = Err(e);
+        }
         match result {
             Ok(report) if report.applied => {
                 tx.commit().await?;

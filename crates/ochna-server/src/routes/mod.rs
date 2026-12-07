@@ -69,6 +69,7 @@ pub fn router(state: AppState, cors: &CorsPolicy, body_limit: usize) -> Router {
 impl AppState {
     pub fn enforcer(&self) -> Enforcer {
         Enforcer::new(self.schema.clone(), self.auth.clone())
+            .with_flex(self.flex.as_ref().map(|f| f.store().clone()))
     }
 }
 

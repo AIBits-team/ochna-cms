@@ -24,6 +24,7 @@ publish = false
 ochna-core = { path = "crates/ochna-core" }
 ochna-db = { path = "crates/ochna-db" }
 ochna-schema = { path = "crates/ochna-schema" }
+ochna-flex = { path = "crates/ochna-flex" }
 ochna-query = { path = "crates/ochna-query" }
 ochna-auth = { path = "crates/ochna-auth" }
 ochna-graphql = { path = "crates/ochna-graphql" }

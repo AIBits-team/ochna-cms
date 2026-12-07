@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ochna-core",
+    "crates/ochna-db",
+    "crates/ochna-schema",
+    "crates/ochna-server",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace.dependencies]
+# internal
+ochna-core = { path = "crates/ochna-core" }
+ochna-db = { path = "crates/ochna-db" }
+ochna-schema = { path = "crates/ochna-schema" }
+
+# external
+arc-swap = "1"
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+http-body-util = "0.1"
+sea-query = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "uuid", "migrate", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal", "sync"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,17 @@
+//! Runtime schema management: field types, collection definitions, the
+//! immutable snapshot, the migration planner, the DDL compiler, the
+//! transactional apply service and cross-node sync.
+
+pub mod ddl;
+pub mod field;
+pub mod ident;
+pub mod model;
+pub mod planner;
+pub mod service;
+pub mod store;
+pub mod sync;
+
+pub use field::{FieldDef, FieldType};
+pub use model::{CollectionDef, SchemaHandle, SchemaSnapshot};
+pub use planner::{CompiledOp, OpClass, Operation, Plan, PlannedOp};
+pub use service::{ApplyOptions, Change, ChangeReport, FieldPatch, SchemaService};

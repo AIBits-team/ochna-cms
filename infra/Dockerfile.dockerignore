@@ -1,0 +1,13 @@
+# Used automatically by BuildKit for infra/Dockerfile (build context = repo root).
+.git
+.github
+.dev
+target
+**/node_modules
+admin/.svelte-kit
+admin/build
+docs
+infra
+*.md
+.env
+.env.*

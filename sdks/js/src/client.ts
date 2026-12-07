@@ -26,7 +26,12 @@ export interface CurrentUser {
   email: string;
   first_name: string | null;
   last_name: string | null;
-  role: string;
+  /** `null` for a user without a role (such a user gets the Public permissions). */
+  role: { id: string; name: string } | null;
+  /** The role has admin access. */
+  admin: boolean;
+  /** The role may use the admin app (and read `GET /schema`). */
+  app_access: boolean;
 }
 
 export interface AuthApi {

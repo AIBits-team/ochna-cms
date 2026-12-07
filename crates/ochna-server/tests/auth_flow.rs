@@ -152,7 +152,7 @@ async fn bad_credentials_are_indistinguishable() {
         .anon
         .post(
             "/auth/login",
-            json!({"email": format!("sus0@example.com"), "password": ADMIN_PASSWORD}),
+            json!({"email": "sus0@example.com", "password": ADMIN_PASSWORD}),
         )
         .await;
     assert_eq!(

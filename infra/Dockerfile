@@ -1,97 +1,70 @@
 # syntax=docker/dockerfile:1.7
 #
-# Ochna CMS server image.
+# Ochna CMS server image (the `ochna-server` binary only).
 #
-# Build from the REPOSITORY ROOT (the build context must contain crates/ and admin/):
+# Build from the REPOSITORY ROOT (the build context must contain Cargo.toml, Cargo.lock
+# and crates/):
 #   docker build -f infra/Dockerfile -t ochna-server:dev .
 #
-# Stages:
-#   1. admin-build : builds the SvelteKit static SPA (pnpm) -> admin/build
-#   2. chef/planner/builder : cargo-chef dependency caching, then release build
-#   3. runtime     : debian slim, non-root user, binary + admin static files
+# Run (see docs/quickstart.md and docs/configuration.md):
+#   docker run --rm -p 8080:8080 \
+#     -e DATABASE_URL=postgres://ochna:ochna@host.docker.internal:5432/ochna \
+#     -e OCHNA_JWT_SECRET="$(head -c 48 /dev/urandom | base64 | tr -d '\n')" \
+#     ochna-server:dev
 #
-# TODO: confirm the items below once crates/ and admin/ settle:
-#   - OCHNA_BIN: name of the server binary target (currently "ochna-server", per crates/ochna-server/Cargo.toml).
-#   - How the admin SPA is embedded (ADR-005 says "embedded in the binary"). The
-#     builder stage copies admin/build in BEFORE compiling so a compile-time embed
-#     works; the runtime stage also ships the files in ADMIN_DIR as a fallback.
-#   - The server's listen port, health endpoint and the env var that overrides the
-#     admin directory (none is assumed here).
-#   - Runtime libraries: add libssl3 below if any dependency uses native-tls/OpenSSL.
+# The admin SPA is NOT part of this image: the server does not embed or serve it (it is
+# a static site in admin/, built with `pnpm build` and served by any web server; see
+# docs/quickstart.md). That keeps this build Rust-only.
+#
+# Stages:
+#   1. builder : release build of `ochna-server` with BuildKit cache mounts for the cargo
+#                registry and the target directory (dependencies are not rebuilt when
+#                only the workspace sources change, on the same builder).
+#   2. runtime : debian slim, non-root user, tini as PID 1, HEALTHCHECK on /health.
+#
+# The database is reached with plain TCP: the workspace builds sqlx WITHOUT TLS support, so
+# `sslmode=require` is refused. No OpenSSL or other native libraries are needed at runtime.
 
-ARG RUST_VERSION=1
-ARG NODE_VERSION=22
+# 1.94 is the workspace `rust-version` (and the highest MSRV among the dependencies).
+# rust-toolchain.toml is deliberately not copied: it says "stable" and would make rustup
+# download another toolchain inside the build.
+ARG RUST_VERSION=1.94
 ARG DEBIAN_RELEASE=bookworm
-ARG OCHNA_BIN=ochna-server
 
 # ---------------------------------------------------------------------------
-# 1. Admin SPA
+# 1. Build
 # ---------------------------------------------------------------------------
-FROM node:${NODE_VERSION}-${DEBIAN_RELEASE}-slim AS admin-build
-ENV PNPM_HOME=/pnpm
-ENV PATH=$PNPM_HOME:$PATH
-# Corepack picks the pnpm version from "packageManager" in admin/package.json.
-# TODO: admin/package.json has no "packageManager" field yet; add one (e.g. pnpm@10.x) so
-# the version is pinned. Until then corepack uses its bundled default.
-RUN corepack enable
-WORKDIR /app/admin
-# Copy manifests first so dependency installation is cached.
-COPY admin/package.json admin/pnpm-lock.yaml ./
-RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
-    pnpm install --frozen-lockfile
-COPY admin/ ./
-# TODO: confirm the admin build script emits to admin/build (adapter-static).
-RUN pnpm run build
-
-# ---------------------------------------------------------------------------
-# 2. Rust build with cargo-chef
-# ---------------------------------------------------------------------------
-FROM rust:${RUST_VERSION}-slim-${DEBIAN_RELEASE} AS chef
-RUN cargo install cargo-chef --locked
+FROM rust:${RUST_VERSION}-slim-${DEBIAN_RELEASE} AS builder
 WORKDIR /app
-
-FROM chef AS planner
-COPY Cargo.toml Cargo.lock* rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-RUN cargo chef prepare --recipe-path recipe.json
-
-FROM chef AS builder
-ARG OCHNA_BIN
-# Native build dependencies. TODO: add what the dependency tree needs
-# (e.g. pkg-config, libssl-dev, protobuf-compiler, cmake) once known.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config build-essential \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=planner /app/recipe.json recipe.json
-# Cache all dependencies; this layer only rebuilds when the dependency graph changes.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cargo chef cook --release --locked --recipe-path recipe.json
-COPY Cargo.toml Cargo.lock* rust-toolchain.toml ./
-COPY crates/ crates/
-# Built admin assets (needed at compile time if they are embedded in the binary).
-COPY --from=admin-build /app/admin/build admin/build
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo build --release --locked --bin "${OCHNA_BIN}" \
-    && cp "target/release/${OCHNA_BIN}" /ochna-server
+    --mount=type=cache,target=/app/target \
+    cargo build --release --locked -p ochna-server \
+    && cp target/release/ochna-server /ochna-server
 
 # ---------------------------------------------------------------------------
-# 3. Runtime
+# 2. Runtime
 # ---------------------------------------------------------------------------
 FROM debian:${DEBIAN_RELEASE}-slim AS runtime
+# hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tini \
+    && apt-get install -y --no-install-recommends ca-certificates curl tini \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 ochna \
     && useradd --system --uid 10001 --gid ochna --home-dir /nonexistent \
         --no-create-home --shell /usr/sbin/nologin ochna
 
 COPY --from=builder /ochna-server /usr/local/bin/ochna-server
-# Static admin files (fallback / inspection copy; see TODO at top of file).
-ARG ADMIN_DIR=/usr/share/ochna/admin
-COPY --from=admin-build /app/admin/build ${ADMIN_DIR}
 
-USER ochna:ochna
-# TODO: EXPOSE <port> and HEALTHCHECK once the server's port and health endpoint exist.
+# Inside a container the server must listen on all interfaces (its default is 127.0.0.1:8080).
+ENV OCHNA_BIND=0.0.0.0:8080
+EXPOSE 8080
+
+# Numeric ids so orchestrators can verify "runs as non-root" (matches the useradd above).
+USER 10001:10001
+# /health is open (no authentication) and does not touch the database; /ready also checks it.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=5 \
+    CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${OCHNA_BIND##*:}/health"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ochna-server"]

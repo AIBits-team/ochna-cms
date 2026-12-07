@@ -25,6 +25,8 @@ use crate::{
 
 /// Prefix of static API tokens.
 pub const API_TOKEN_PREFIX: &str = "ochna_pat_";
+/// Prefix of agent tokens (ADR-010).
+pub const AGENT_TOKEN_PREFIX: &str = "ochna_agt_";
 /// Prefix of refresh tokens (so leaked tokens are recognisable by scanners).
 pub const REFRESH_TOKEN_PREFIX: &str = "ochna_rt_";
 /// Minimum HMAC secret length in bytes.
@@ -56,6 +58,23 @@ pub fn generate_api_token() -> Result<SecretString> {
         "{API_TOKEN_PREFIX}{}",
         generate_secret()?
     )))
+}
+
+pub fn generate_agent_token() -> Result<SecretString> {
+    Ok(SecretString::new(format!(
+        "{AGENT_TOKEN_PREFIX}{}",
+        generate_secret()?
+    )))
+}
+
+/// The 8 display characters of an agent token (after `ochna_agt_`).
+pub fn agent_token_display_prefix(token: &str) -> String {
+    token
+        .strip_prefix(AGENT_TOKEN_PREFIX)
+        .unwrap_or(token)
+        .chars()
+        .take(8)
+        .collect()
 }
 
 /// sha256 of a token, as stored in the database.

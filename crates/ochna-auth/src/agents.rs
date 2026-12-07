@@ -290,23 +290,16 @@ impl AuthService {
             return Err(AuthError::TokenInvalid);
         }
         let hash = hash_token(token);
-        let row = sqlx::query(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT t.id AS token_id, t.token_hash, t.revoked_at IS NOT NULL AS revoked, \
                     COALESCE(t.expires_at <= now(), false) AS expired, \
                     (t.last_used_at IS NULL OR t.last_used_at < now() - interval '1 minute') AS touch, \
-                    a.id AS agent_id, a.status AS agent_status, a.autonomy_level, a.cap_role_id, \
-                    COALESCE(c.admin_access, false) AS cap_admin, \
-                    COALESCE(c.app_access, false) AS cap_app, \
-                    u.id AS owner_id, u.status AS owner_status, u.role_id, \
-                    COALESCE(r.admin_access, false) AS owner_admin, \
-                    COALESCE(r.app_access, false) AS owner_app \
+                    {AGENT_ACCOUNTABILITY_COLUMNS} \
              FROM ochna_agent_tokens t \
              JOIN ochna_agents a ON a.id = t.agent_id \
-             JOIN ochna_users u ON u.id = a.owner_user_id \
-             LEFT JOIN ochna_roles r ON r.id = u.role_id \
-             LEFT JOIN ochna_roles c ON c.id = a.cap_role_id \
-             WHERE t.token_hash = $1",
-        )
+             {AGENT_ACCOUNTABILITY_JOINS} \
+             WHERE t.token_hash = $1"
+        )))
         .bind(&hash[..])
         .fetch_optional(&self.pool)
         .await?
@@ -319,14 +312,7 @@ impl AuthService {
         if row.try_get::<bool, _>("expired")? {
             return Err(AuthError::TokenExpired);
         }
-        let owner_status: UserStatus = row.try_get::<String, _>("owner_status")?.parse()?;
-        if owner_status != UserStatus::Active {
-            return Err(AuthError::TokenInvalid);
-        }
-        let agent_status: AgentStatus = row.try_get::<String, _>("agent_status")?.parse()?;
-        if agent_status != AgentStatus::Active {
-            return Err(AuthError::Forbidden);
-        }
+        let who = agent_accountability_from_row(&row, AuthError::TokenInvalid)?;
         if row.try_get::<bool, _>("touch")? {
             let token_id: Uuid = row.try_get("token_id")?;
             if let Err(e) =
@@ -338,35 +324,82 @@ impl AuthService {
                 tracing::debug!(error = %e, "could not update agent token last_used_at");
             }
         }
-
-        let owner_id: Uuid = row.try_get("owner_id")?;
-        let cap_role_id: Option<Uuid> = row.try_get("cap_role_id")?;
-        let owner_admin: bool = row.try_get("owner_admin")?;
-        let owner_app: bool = row.try_get("owner_app")?;
-        let cap_admin: bool = row.try_get("cap_admin")?;
-        let cap_app: bool = row.try_get("cap_app")?;
-        let cap = AgentCap {
-            owner_admin,
-            cap_role_id,
-            cap_admin: cap_role_id.is_some() && cap_admin,
-        };
-        // Admin only when both roles are admin roles (never through the owner alone).
-        let admin = owner_admin && cap.cap_admin;
-        let app_access =
-            (owner_admin || owner_app) && (cap_role_id.is_none() || cap_admin || cap_app);
-        let autonomy: AutonomyLevel = row.try_get::<String, _>("autonomy_level")?.parse()?;
-        Ok(Accountability {
-            user_id: owner_id,
-            role_id: row.try_get("role_id")?,
-            admin,
-            app_access,
-            ip: None,
-            agent_id: Some(row.try_get("agent_id")?),
-            on_behalf_of: Some(owner_id),
-            autonomy: Some(autonomy),
-            agent_cap: Some(cap),
-        })
+        Ok(who)
     }
+
+    /// The accountability an agent acts with right now, without a token: the
+    /// same resolution as a verified agent token (owner's role intersected
+    /// with the cap role, autonomy level from the account), re-read from the
+    /// database. Used where an agent's earlier request is carried out later,
+    /// such as applying a change set the agent proposed.
+    ///
+    /// * unknown agent: `NotFound("agent")`;
+    /// * owner not active, or paused agent: `Forbidden`.
+    pub async fn agent_accountability(&self, agent_id: Uuid) -> Result<Accountability> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {AGENT_ACCOUNTABILITY_COLUMNS} FROM ochna_agents a \
+             {AGENT_ACCOUNTABILITY_JOINS} WHERE a.id = $1"
+        )))
+        .bind(agent_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AuthError::NotFound("agent"))?;
+        agent_accountability_from_row(&row, AuthError::Forbidden)
+    }
+}
+
+/// Columns read by [`agent_accountability_from_row`] (`a` = the agent).
+const AGENT_ACCOUNTABILITY_COLUMNS: &str = "a.id AS agent_id, a.status AS agent_status, \
+     a.autonomy_level, a.cap_role_id, \
+     COALESCE(c.admin_access, false) AS cap_admin, COALESCE(c.app_access, false) AS cap_app, \
+     u.id AS owner_id, u.status AS owner_status, u.role_id, \
+     COALESCE(r.admin_access, false) AS owner_admin, COALESCE(r.app_access, false) AS owner_app";
+
+const AGENT_ACCOUNTABILITY_JOINS: &str = "JOIN ochna_users u ON u.id = a.owner_user_id \
+     LEFT JOIN ochna_roles r ON r.id = u.role_id \
+     LEFT JOIN ochna_roles c ON c.id = a.cap_role_id";
+
+/// Build an agent's [`Accountability`] from a row with
+/// [`AGENT_ACCOUNTABILITY_COLUMNS`]. An inactive owner gives `owner_inactive`,
+/// a paused agent `Forbidden`.
+fn agent_accountability_from_row(
+    row: &sqlx::postgres::PgRow,
+    owner_inactive: AuthError,
+) -> Result<Accountability> {
+    let owner_status: UserStatus = row.try_get::<String, _>("owner_status")?.parse()?;
+    if owner_status != UserStatus::Active {
+        return Err(owner_inactive);
+    }
+    let agent_status: AgentStatus = row.try_get::<String, _>("agent_status")?.parse()?;
+    if agent_status != AgentStatus::Active {
+        return Err(AuthError::Forbidden);
+    }
+    let owner_id: Uuid = row.try_get("owner_id")?;
+    let cap_role_id: Option<Uuid> = row.try_get("cap_role_id")?;
+    let owner_admin: bool = row.try_get("owner_admin")?;
+    let owner_app: bool = row.try_get("owner_app")?;
+    let cap_admin: bool = row.try_get("cap_admin")?;
+    let cap_app: bool = row.try_get("cap_app")?;
+    let cap = AgentCap {
+        owner_admin,
+        cap_role_id,
+        cap_admin: cap_role_id.is_some() && cap_admin,
+    };
+    // Admin only when both roles are admin roles (never through the owner alone).
+    let admin = owner_admin && cap.cap_admin;
+    let app_access = (owner_admin || owner_app) && (cap_role_id.is_none() || cap_admin || cap_app);
+    let autonomy: AutonomyLevel = row.try_get::<String, _>("autonomy_level")?.parse()?;
+    Ok(Accountability {
+        user_id: owner_id,
+        role_id: row.try_get("role_id")?,
+        admin,
+        app_access,
+        ip: None,
+        agent_id: Some(row.try_get("agent_id")?),
+        on_behalf_of: Some(owner_id),
+        autonomy: Some(autonomy),
+        agent_cap: Some(cap),
+    })
 }
 
 fn split<T>(v: Option<Option<T>>) -> (bool, Option<T>) {

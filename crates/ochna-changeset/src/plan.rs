@@ -1,10 +1,11 @@
 //! The plan report of a change set and the pure decision policy.
 
 use chrono::{DateTime, Utc};
+use ochna_auth::AutonomyLevel;
 use ochna_schema::OpClass;
 use serde::{Deserialize, Serialize};
 
-use crate::{level::Level, op::OpKind};
+use crate::op::OpKind;
 
 /// Whether the author may perform one operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +13,12 @@ pub struct PermissionVerdict {
     pub allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The author may propose this operation but not perform it alone: it is
+    /// applied only on the approval of a human administrator, whose rights
+    /// it then runs with (schema operations proposed by an agent that is not
+    /// an administrator; ADR-012 amendment). Always needs a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_approver: bool,
 }
 
 impl PermissionVerdict {
@@ -19,6 +26,7 @@ impl PermissionVerdict {
         PermissionVerdict {
             allowed: true,
             reason: None,
+            needs_approver: false,
         }
     }
 
@@ -26,6 +34,17 @@ impl PermissionVerdict {
         PermissionVerdict {
             allowed: false,
             reason: Some(reason.into()),
+            needs_approver: false,
+        }
+    }
+
+    /// Allowed to propose; applied only with a human administrator's
+    /// approval (see [`PermissionVerdict::needs_approver`]).
+    pub fn approver_needed(reason: impl Into<String>) -> Self {
+        PermissionVerdict {
+            allowed: true,
+            reason: Some(reason.into()),
+            needs_approver: true,
         }
     }
 }
@@ -115,20 +134,37 @@ impl PlanReport {
 
     /// What must stay the same between the stored plan and a re-plan for an
     /// apply to go ahead after the schema moved: per operation its class,
-    /// whether it is permitted and whether it ran cleanly.
-    pub fn signature(&self) -> Vec<(usize, OpClass, bool, bool)> {
+    /// whether it is permitted (and whether only with an approver's rights)
+    /// and whether it ran cleanly.
+    pub fn signature(&self) -> Vec<(usize, OpClass, bool, bool, bool)> {
         self.ops
             .iter()
-            .map(|o| (o.seq, o.class, o.permission.allowed, o.error.is_none()))
+            .map(|o| {
+                (
+                    o.seq,
+                    o.class,
+                    o.permission.allowed,
+                    o.permission.needs_approver,
+                    o.error.is_none(),
+                )
+            })
             .collect()
     }
 }
 
 /// The fixed rule: destructive steps and permission changes always need a
-/// person, at every autonomy level.
+/// person, at every autonomy level; so do operations the author may only
+/// propose (an approver supplies the rights).
 fn fixed_rule_reasons(ops: &[OpPlan]) -> Vec<String> {
     let mut out = Vec::new();
     for o in ops {
+        if o.permission.needs_approver {
+            out.push(format!(
+                "operation {} ({}) needs an administrator: the author may propose it, \
+                 a human administrator's approval applies it",
+                o.seq, o.summary
+            ));
+        }
         if o.class == OpClass::Destructive {
             out.push(format!(
                 "operation {} is destructive ({}): destructive steps always need a person",
@@ -173,7 +209,7 @@ pub enum Decision {
 ///
 /// `rewrite` schema steps always need a person (only `instant` ones are
 /// covered by `edit`/`publish`).
-pub fn decide(plan: &PlanReport, autonomy: Option<Level>) -> Decision {
+pub fn decide(plan: &PlanReport, autonomy: Option<AutonomyLevel>) -> Decision {
     let mut refused = Vec::new();
     for o in &plan.ops {
         if !o.permission.allowed {
@@ -208,7 +244,7 @@ pub fn decide(plan: &PlanReport, autonomy: Option<Level>) -> Decision {
                 reasons: vec!["the author has no autonomy level: a person approves".into()],
             };
         }
-        Some(Level::Suggest) => {
+        Some(AutonomyLevel::Suggest) => {
             return Decision::NeedsApproval {
                 reasons: vec!["autonomy level 'suggest': nothing applies on its own".into()],
             };
@@ -230,7 +266,7 @@ pub fn decide(plan: &PlanReport, autonomy: Option<Level>) -> Decision {
 }
 
 /// Why `level` does not cover this operation (`None` if it does).
-fn needs_person(o: &OpPlan, level: Level) -> Option<String> {
+fn needs_person(o: &OpPlan, level: AutonomyLevel) -> Option<String> {
     // Only `instant` operations ever apply on their own.
     if o.class != OpClass::Instant && o.kind != OpKind::Schema {
         return Some(format!(
@@ -239,8 +275,8 @@ fn needs_person(o: &OpPlan, level: Level) -> Option<String> {
         ));
     }
     match level {
-        Level::Suggest => Some("autonomy level 'suggest'".into()),
-        Level::Draft => {
+        AutonomyLevel::Suggest => Some("autonomy level 'suggest'".into()),
+        AutonomyLevel::Draft => {
             let draftable = matches!(o.kind, OpKind::ItemCreate | OpKind::ItemUpdate);
             if draftable && o.draft {
                 None
@@ -248,14 +284,14 @@ fn needs_person(o: &OpPlan, level: Level) -> Option<String> {
                 Some("autonomy level 'draft' covers only item writes marked \"draft\"".into())
             }
         }
-        Level::Edit | Level::Publish => match o.kind {
+        AutonomyLevel::Edit | AutonomyLevel::Publish => match o.kind {
             OpKind::ItemCreate | OpKind::ItemUpdate | OpKind::ItemRestore => None,
             OpKind::Schema if o.class == OpClass::Instant => None,
             OpKind::Schema => Some(format!(
                 "schema step classed '{}': only instant schema steps apply on their own",
                 o.class.as_str()
             )),
-            OpKind::Publish if level == Level::Publish => None,
+            OpKind::Publish if level == AutonomyLevel::Publish => None,
             OpKind::Publish => Some("publishing needs autonomy level 'publish'".into()),
             // Destructive and permission operations are caught by the fixed
             // rule before we get here; keep them refused for safety.
@@ -297,20 +333,20 @@ mod tests {
         PlanReport::from_ops(1, ops)
     }
 
-    fn auto(p: &PlanReport, l: Option<Level>) -> bool {
+    fn auto(p: &PlanReport, l: Option<AutonomyLevel>) -> bool {
         decide(p, l) == Decision::AutoApply
     }
 
-    fn needs(p: &PlanReport, l: Option<Level>) -> bool {
+    fn needs(p: &PlanReport, l: Option<AutonomyLevel>) -> bool {
         matches!(decide(p, l), Decision::NeedsApproval { .. })
     }
 
-    const LEVELS: [Option<Level>; 5] = [
+    const LEVELS: [Option<AutonomyLevel>; 5] = [
         None,
-        Some(Level::Suggest),
-        Some(Level::Draft),
-        Some(Level::Edit),
-        Some(Level::Publish),
+        Some(AutonomyLevel::Suggest),
+        Some(AutonomyLevel::Draft),
+        Some(AutonomyLevel::Edit),
+        Some(AutonomyLevel::Publish),
     ];
     const CLASSES: [OpClass; 3] = [OpClass::Instant, OpClass::Rewrite, OpClass::Destructive];
     const KINDS: [OpKind; 7] = [
@@ -336,18 +372,18 @@ mod tests {
                         let expected_auto = class == OpClass::Instant
                             && kind != OpKind::Permission
                             && match level {
-                                None | Some(Level::Suggest) => false,
-                                Some(Level::Draft) => {
+                                None | Some(AutonomyLevel::Suggest) => false,
+                                Some(AutonomyLevel::Draft) => {
                                     draft && matches!(kind, OpKind::ItemCreate | OpKind::ItemUpdate)
                                 }
-                                Some(Level::Edit) => matches!(
+                                Some(AutonomyLevel::Edit) => matches!(
                                     kind,
                                     OpKind::Schema
                                         | OpKind::ItemCreate
                                         | OpKind::ItemUpdate
                                         | OpKind::ItemRestore
                                 ),
-                                Some(Level::Publish) => matches!(
+                                Some(AutonomyLevel::Publish) => matches!(
                                     kind,
                                     OpKind::Schema
                                         | OpKind::ItemCreate
@@ -406,19 +442,19 @@ mod tests {
             op(OpKind::ItemCreate, OpClass::Instant, false),
             op(OpKind::Schema, OpClass::Instant, false),
         ]);
-        assert!(auto(&p, Some(Level::Edit)));
-        assert!(needs(&p, Some(Level::Draft)));
+        assert!(auto(&p, Some(AutonomyLevel::Edit)));
+        assert!(needs(&p, Some(AutonomyLevel::Draft)));
         let p = plan(vec![
             op(OpKind::ItemCreate, OpClass::Instant, false),
             op(OpKind::Schema, OpClass::Rewrite, false),
         ]);
-        assert!(needs(&p, Some(Level::Edit)) && needs(&p, Some(Level::Publish)));
+        assert!(needs(&p, Some(AutonomyLevel::Edit)) && needs(&p, Some(AutonomyLevel::Publish)));
         let p = plan(vec![
             op(OpKind::ItemCreate, OpClass::Instant, false),
             op(OpKind::Publish, OpClass::Instant, false),
         ]);
-        assert!(needs(&p, Some(Level::Edit)));
-        assert!(auto(&p, Some(Level::Publish)));
+        assert!(needs(&p, Some(AutonomyLevel::Edit)));
+        assert!(auto(&p, Some(AutonomyLevel::Publish)));
     }
 
     #[test]
@@ -439,9 +475,24 @@ mod tests {
             assert!(matches!(decide(&p, level), Decision::Refused { .. }));
         }
         assert!(matches!(
-            decide(&plan(vec![]), Some(Level::Publish)),
+            decide(&plan(vec![]), Some(AutonomyLevel::Publish)),
             Decision::Refused { .. }
         ));
+    }
+
+    #[test]
+    fn operations_needing_an_approver_always_need_a_person() {
+        for level in LEVELS {
+            let mut o = op(OpKind::Schema, OpClass::Instant, false);
+            o.permission =
+                PermissionVerdict::approver_needed("schema changes need an administrator");
+            let p = plan(vec![o]);
+            assert!(p.permitted && p.requires_human);
+            assert!(needs(&p, level), "{level:?}");
+            let mut q = p.clone();
+            q.ops[0].permission = PermissionVerdict::allowed();
+            assert_ne!(p.signature(), q.signature());
+        }
     }
 
     #[test]

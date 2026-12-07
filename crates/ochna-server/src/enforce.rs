@@ -125,6 +125,11 @@ impl Enforcer {
     }
 
     /// Serve flex collections from this store.
+    /// The activity log this enforcer records writes in.
+    pub fn audit(&self) -> &AuditService {
+        &self.audit
+    }
+
     pub fn with_flex(mut self, flex: Option<FlexStore>) -> Self {
         self.flex = flex;
         self
@@ -301,6 +306,7 @@ impl Enforcer {
             ids: &ids,
             touched,
             full,
+            change_set: None,
         };
         match &cx.backend {
             // Typed items live in the main database: the log is written in
@@ -330,7 +336,9 @@ impl Enforcer {
     /// schema changes, so `snapshot` may hold uncommitted collections and
     /// fields. Flex collections live in another database and cannot join that
     /// transaction, so they are refused here. The caller's system-column check
-    /// ([`reject_reserved`]) is its own business.
+    /// ([`reject_reserved`]) is its own business. `change_set` is recorded
+    /// with the write in the activity log.
+    #[allow(clippy::too_many_arguments)]
     pub async fn write_in(
         &self,
         conn: &mut PgConnection,
@@ -339,6 +347,7 @@ impl Enforcer {
         collection: &str,
         action: Action,
         op: Operation,
+        change_set: Option<Uuid>,
     ) -> Result<Output, ApiError> {
         let cx = self.prepare_with(snapshot, who, collection, action)?;
         if matches!(cx.backend, Backend::Flex(_)) {
@@ -385,6 +394,7 @@ impl Enforcer {
             ids: &ids,
             touched,
             full,
+            change_set,
         };
         record_items(&self.audit, &mut *conn, w).await?;
         Ok(out)

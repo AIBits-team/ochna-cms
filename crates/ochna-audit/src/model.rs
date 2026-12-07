@@ -19,6 +19,13 @@ pub mod actions {
     pub const SCHEMA_APPLY: &str = "schema.apply";
     pub const PERMISSION_CHANGE: &str = "permission.change";
     pub const AUTH_LOGIN: &str = "auth.login";
+    /// Change set lifecycle (ADR-012). The activity's `change_set_id` is the
+    /// set; the item writes and schema changes it applies carry the same id.
+    pub const CHANGE_SET_PROPOSE: &str = "change_set.propose";
+    pub const CHANGE_SET_APPROVE: &str = "change_set.approve";
+    pub const CHANGE_SET_REJECT: &str = "change_set.reject";
+    pub const CHANGE_SET_APPLY: &str = "change_set.apply";
+    pub const CHANGE_SET_UNDO: &str = "change_set.undo";
 }
 
 /// The pseudo collection under which schema revisions are stored: the item key

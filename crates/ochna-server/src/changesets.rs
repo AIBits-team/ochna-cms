@@ -10,14 +10,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::{http::StatusCode, response::IntoResponse};
+use ochna_audit::{ActivityRecord, Actor};
 use ochna_auth::{Accountability, Action};
-use ochna_changeset::{ChangeSetError, GateError, ItemGate, ItemWrite};
+use ochna_changeset::{ChangeSetError, Event, GateError, ItemGate, ItemWrite};
 use ochna_query::{CreateOp, DeleteOp, Operation, Record, Target, UpdateOp};
-use ochna_schema::SchemaSnapshot;
+use ochna_schema::{ApplyHook, Change, ChangeReport, SchemaSnapshot};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 use crate::{
+    audit::SchemaAudit,
     enforce::{Enforcer, reject_reserved},
     error::ApiError,
 };
@@ -40,6 +43,7 @@ impl ItemGate for Enforcer {
         snapshot: Arc<SchemaSnapshot>,
         who: &Accountability,
         write: ItemWrite,
+        change_set: Option<Uuid>,
     ) -> Result<Vec<Record>, GateError> {
         let (collection, action, op) = match write {
             ItemWrite::Create { collection, data } => {
@@ -72,14 +76,64 @@ impl ItemGate for Enforcer {
             }
         };
         match self
-            .write_in(conn, snapshot, who, &collection, action, op)
+            .write_in(conn, snapshot, who, &collection, action, op, change_set)
             .await
         {
             Ok(out) => Ok(out.rows),
             Err(e) => Err(gate_error(e).await),
         }
     }
+
+    async fn schema_applied(
+        &self,
+        conn: &mut PgConnection,
+        who: &Accountability,
+        change_set: Uuid,
+        change: &Change,
+        report: &ChangeReport,
+    ) -> Result<(), GateError> {
+        SchemaAudit {
+            audit: self.audit(),
+            who,
+            change_set: Some(change_set),
+        }
+        .after_apply(conn, change, report)
+        .await
+        .map_err(|e| GateError {
+            status: 500,
+            code: "internal_error".into(),
+            message: format!("activity log: {e}"),
+        })
+    }
+
+    async fn event(
+        &self,
+        conn: &mut PgConnection,
+        who: &Accountability,
+        change_set: Uuid,
+        event: Event,
+        summary: Value,
+    ) -> Result<(), GateError> {
+        let activity = ActivityRecord::new(Actor::from_accountability(who), event.action())
+            .item(CHANGE_SET_COLLECTION, change_set.to_string())
+            .change_set(Some(change_set))
+            .ip(who.ip.clone())
+            .summary(summary);
+        self.audit()
+            .record(conn, activity, None)
+            .await
+            .map(|_| ())
+            .map_err(|e| GateError {
+                status: 500,
+                code: "internal_error".into(),
+                message: format!("activity log: {e}"),
+            })
+    }
 }
+
+/// The pseudo collection under which change set lifecycle activities are
+/// keyed (`item_key` = the change set id).
+pub const CHANGE_SET_COLLECTION: &str = "$change_sets";
 
 /// The REST error envelope of an [`ApiError`], as a [`GateError`]: exactly
 /// what a REST client would have seen for the same write.
@@ -151,6 +205,30 @@ impl From<ChangeSetError> for ApiError {
             ChangeSetError::NotSupported(m) => ApiError::http(StatusCode::NOT_IMPLEMENTED, code, m),
             ChangeSetError::Database(d) => ApiError::Domain(ochna_core::Error::Database(d)),
             ChangeSetError::Internal(m) => ApiError::internal(m),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_actions_match_the_audit_constants() {
+        use ochna_audit::actions;
+        assert_eq!(Event::Propose.action(), actions::CHANGE_SET_PROPOSE);
+        assert_eq!(Event::Approve.action(), actions::CHANGE_SET_APPROVE);
+        assert_eq!(Event::Reject.action(), actions::CHANGE_SET_REJECT);
+        assert_eq!(Event::Apply.action(), actions::CHANGE_SET_APPLY);
+        assert_eq!(Event::Undo.action(), actions::CHANGE_SET_UNDO);
+        for e in [
+            Event::Propose,
+            Event::Approve,
+            Event::Reject,
+            Event::Apply,
+            Event::Undo,
+        ] {
+            assert!(ochna_audit::valid_action(e.action()));
         }
     }
 }

@@ -3,19 +3,14 @@
 use std::sync::Arc;
 
 use ochna_audit::AuditService;
-use ochna_auth::{Accountability, AuthService};
-use ochna_changeset::{ChangeSetService, Level};
+use ochna_auth::AuthService;
+use ochna_changeset::ChangeSetService;
 use ochna_graphql::{GraphqlOptions, GraphqlService};
 use ochna_mcp::McpOptions;
 use ochna_schema::SchemaService;
 use ochna_soap::SoapService;
 
 use crate::{enforce::Enforcer, flex::FlexRuntime, openapi::OpenApiCache};
-
-/// Finds the autonomy level of a caller proposing a change set. Until agent
-/// accounts (which carry an autonomy level) are merged, nobody has one, so
-/// every change set waits for a person; tests and embedders can set one.
-pub type AutonomyResolver = Arc<dyn Fn(&Accountability) -> Option<Level> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,8 +20,9 @@ pub struct AppState {
     pub openapi: Arc<OpenApiCache>,
     pub graphql: Arc<GraphqlService>,
     pub soap: Arc<SoapService>,
+    /// Change sets. The author's autonomy level comes from the caller's
+    /// account (`Accountability::autonomy`, set for agents only).
     pub changesets: ChangeSetService,
-    pub autonomy: AutonomyResolver,
     /// MCP adapter options (`/mcp`).
     pub mcp: Arc<McpOptions>,
     /// The flex database; `None` when `OCHNA_FLEX_DATABASE_URL` is not set.
@@ -48,7 +44,6 @@ impl AppState {
         );
         AppState {
             changesets,
-            autonomy: Arc::new(|_| None),
             audit: AuditService::new(schema.pool().clone()),
             schema,
             auth,
@@ -86,12 +81,6 @@ impl AppState {
             self.flex.as_ref().map(|f| f.store().clone()),
             options,
         );
-        self
-    }
-
-    /// Use this autonomy resolver for change set authors.
-    pub fn with_autonomy(mut self, resolver: AutonomyResolver) -> Self {
-        self.autonomy = resolver;
         self
     }
 

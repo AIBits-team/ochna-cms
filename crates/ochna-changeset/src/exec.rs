@@ -100,7 +100,20 @@ impl From<sqlx::Error> for OpFailure {
 pub(crate) struct Executor<'a> {
     pub schema: &'a SchemaService,
     pub gate: &'a dyn ItemGate,
+    /// The author: every operation runs with this scope, except operations
+    /// whose verdict says an approver is needed (see [`Self::approver`]).
     pub who: &'a Accountability,
+    /// The human administrator approving the apply, if any. Supplies the
+    /// rights for operations the author may only propose.
+    pub approver: Option<&'a Accountability>,
+    /// The set being applied (`None` in a dry run): recorded with every
+    /// write in the activity log.
+    pub change_set: Option<Uuid>,
+}
+
+/// A person (not an agent) with administrator rights.
+pub(crate) fn is_human_admin(who: &Accountability) -> bool {
+    !who.is_agent() && who.is_effective_admin()
 }
 
 const SAVEPOINT: &str = "ochna_change_op";
@@ -131,6 +144,20 @@ impl Executor<'_> {
                 reversible: false,
                 steps: Vec::new(),
             };
+            if mode == Mode::Apply
+                && plan.permission.allowed
+                && plan.permission.needs_approver
+                && !self.approver.is_some_and(is_human_admin)
+            {
+                return Err(ChangeSetError::ApplyFailed {
+                    seq: Some(seq),
+                    code: "forbidden".into(),
+                    message: format!(
+                        "operation {seq} needs a human administrator's approval: {}",
+                        plan.permission.reason.clone().unwrap_or_default()
+                    ),
+                });
+            }
             if !plan.permission.allowed {
                 if mode == Mode::Apply {
                     return Err(ChangeSetError::ApplyFailed {
@@ -209,7 +236,7 @@ impl Executor<'_> {
 
     /// The author's permission for one operation.
     fn verdict(&self, op: &ChangeOp) -> PermissionVerdict {
-        let admin = self.who.admin && !self.who.is_anonymous();
+        let admin = self.who.is_effective_admin();
         let admin_only = |what: &str| {
             if admin {
                 PermissionVerdict::allowed()
@@ -227,6 +254,15 @@ impl Executor<'_> {
             }
         };
         match op {
+            // An agent may propose schema changes without administrator
+            // rights; a human administrator's approval applies them (ADR-012
+            // amendment). Everyone else needs the rights themselves.
+            ChangeOp::Schema(_) if !admin && self.who.is_agent() => {
+                PermissionVerdict::approver_needed(
+                    "schema changes need an administrator: this agent is not one, so a \
+                     human administrator's approval applies them",
+                )
+            }
             ChangeOp::Schema(_) => admin_only("schema changes"),
             ChangeOp::ItemRestore { .. } => admin_only("restoring a row with its system columns"),
             ChangeOp::Permission { .. } => admin_only("permission changes"),
@@ -270,6 +306,7 @@ impl Executor<'_> {
                             collection: collection.clone(),
                             data: data.clone(),
                         },
+                        self.change_set,
                     )
                     .await?;
                 plan.affected_rows = rows.len() as u64;
@@ -303,6 +340,7 @@ impl Executor<'_> {
                             key: *key,
                             data: data.clone(),
                         },
+                        self.change_set,
                     )
                     .await?;
                 if rows.is_empty() {
@@ -337,6 +375,7 @@ impl Executor<'_> {
                             collection: collection.clone(),
                             key: *key,
                         },
+                        self.change_set,
                     )
                     .await?;
                 if rows.is_empty() {
@@ -413,11 +452,12 @@ impl Executor<'_> {
             (_, None) => None,
         };
 
+        let change = s.to_change();
         let report = self
             .schema
             .apply_in(
                 conn,
-                &s.to_change(),
+                &change,
                 ApplyOptions {
                     dry_run: false,
                     // The change set's decision is the confirmation.
@@ -425,6 +465,15 @@ impl Executor<'_> {
                 },
             )
             .await?;
+        // Record the change in the activity log on the same transaction
+        // (applies only; a dry run is rolled back anyway).
+        if report.applied
+            && let Some(id) = self.change_set
+        {
+            self.gate
+                .schema_applied(conn, self.who, id, &change, &report)
+                .await?;
+        }
         plan.class = report.class;
         plan.affected_rows = if matches!(s, SchemaOp::CreateCollection { .. }) {
             0

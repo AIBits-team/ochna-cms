@@ -1,0 +1,128 @@
+# Configuration
+
+`ochna-server` is configured **only through environment variables**; there is no config file
+and no command line option. Values are read once at startup, so changing one means restarting
+the server. The defaults below were checked against the code:
+`crates/ochna-core/src/config.rs` (database, bind address, node, sync),
+`crates/ochna-server/src/config.rs` (secrets mode, CORS, body limit, first administrator) and
+`crates/ochna-auth/src/config.rs` (tokens, login throttling).
+
+A value that cannot be parsed (for example a non-number where a number is expected) stops the
+server at startup with a `configuration error` naming the variable. Unknown `OCHNA_*`
+variables are ignored silently, so a typo falls back to the default: check the spelling.
+
+For a first run you only need `DATABASE_URL` and either `OCHNA_JWT_SECRET` or
+`OCHNA_DEV_INSECURE=1`; see [quickstart.md](quickstart.md).
+
+## Server
+
+### Database and node
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `DATABASE_URL` | **required** | PostgreSQL 16 connection URL, for example `postgres://user:pass@host:5432/dbname`. A Unix socket works too: `postgres://user@localhost/dbname?host=/path/to/socket/dir&port=5432`. TLS to the database is **not supported** (the build has no TLS feature): `sslmode=require` fails with `TLS upgrade required ... without TLS support`. Use a trusted network or a local proxy. The server creates and migrates its own tables at startup (`ochna_*` tables plus one `c_<collection>` table per collection), so the user needs permission to create tables. |
+| `OCHNA_BIND` | `127.0.0.1:8080` | Listen address, `ip:port`. A host name is not accepted. Use `0.0.0.0:8080` in a container (the Docker image sets it). The default is reachable from the local machine only. |
+| `OCHNA_NODE_ID` | random, `node-` plus 8 hex digits | Label of this node, reported in `/ready` and in schema responses. Set a stable value when you run several nodes against one database and want to tell them apart. |
+| `OCHNA_DB_MAX_CONNECTIONS` | `10` | Size of the PostgreSQL connection pool. |
+| `OCHNA_SYNC_DEBOUNCE_MS` | `100` | After a schema change notification (`LISTEN/NOTIFY`), wait this long to coalesce further notifications before reloading the schema snapshot. |
+| `OCHNA_SYNC_POLL_MS` | `5000` | Fallback: how often a node checks the schema version in the database in case a notification was missed. |
+
+### Authentication and secrets
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `OCHNA_JWT_SECRET` | **required** unless `OCHNA_DEV_INSECURE` | HMAC-SHA256 key that signs access tokens, **at least 32 bytes** (shorter is refused, also in development mode). Use random data, for example `head -c 48 /dev/urandom \| base64 \| tr -d '\n'`. All nodes of one deployment must share it. Changing it invalidates every access token. Refresh tokens and API tokens are stored in the database and are not affected. |
+| `OCHNA_DEV_INSECURE` | unset (off) | `1`, `true`, `TRUE` or `yes` turns on development conveniences: if `OCHNA_JWT_SECRET` is empty or unset a random key is generated at each start (all sessions end on restart; a warning is logged), and CORS allows any origin unless `OCHNA_CORS_ORIGINS` is set. A secret that **is** set is always used. **Never enable in production.** Any other value (including `0`) is off. |
+| `OCHNA_ADMIN_EMAIL`, `OCHNA_ADMIN_PASSWORD` | unset | If both are set, the first administrator is created at startup **only when the database has no users yet** (the check is idempotent, later restarts and changed values do nothing). Password: at least 10 characters. If only one is set, nothing is created and a warning is logged. Remove them from the environment after the first start if you do not want the password lying around. Without them there is no way to log in on a fresh database. |
+| `OCHNA_ACCESS_TOKEN_TTL_SECS` | `900` (15 minutes) | Lifetime of an access token (JWT). Must be greater than 0. |
+| `OCHNA_REFRESH_TOKEN_TTL_SECS` | `2592000` (30 days) | Lifetime of a refresh token. Must be greater than 0. |
+| `OCHNA_JWT_REVALIDATE` | `false` | `1`, `true`, `TRUE` or `yes` re-reads the user and role from the database on every JWT-authenticated request, so suspending a user or changing their role takes effect at once instead of when the access token expires. Costs one query per request. Any other value is `false`. |
+| `OCHNA_LOGIN_MAX_FAILURES` | `5` | Failed logins allowed (per email and client address, counted in memory of each node) before throttling starts. |
+| `OCHNA_LOGIN_BASE_DELAY_SECS` | `5` | First lockout after the limit is exceeded; it doubles with every further failure. During a lockout the API answers `429 too_many_attempts` with a `Retry-After` header. |
+| `OCHNA_LOGIN_MAX_DELAY_SECS` | `900` (15 minutes) | Upper bound of the lockout. |
+
+### HTTP
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `OCHNA_CORS_ORIGINS` | empty (no CORS headers); in `OCHNA_DEV_INSECURE` mode: any origin | Browser origins allowed to call the API: a comma separated list such as `https://admin.example.com,http://localhost:5173` (scheme, host and port only, a trailing `/` is ignored), or `*` for any origin. `*` cannot be combined with other entries. With no CORS headers a browser app on another origin cannot call the API (curl and servers are unaffected), which is right when the admin and the API share one origin behind a reverse proxy. |
+| `OCHNA_BODY_LIMIT_BYTES` | `2097152` (2 MiB) | Largest accepted request body; bigger ones get `413 payload_too_large`. Must be a positive number. |
+
+### Logging
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `RUST_LOG` | `info,sqlx=warn` | [`tracing` filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), for example `RUST_LOG=debug` or `RUST_LOG=info,tower_http=debug` (the latter logs every HTTP request). Logs go to standard output in plain text. |
+
+Signals: `SIGINT` (Ctrl-C) and `SIGTERM` stop the server gracefully.
+
+### Endpoints for monitoring
+
+| Path | Meaning |
+| ---- | ------- |
+| `GET /health` | Liveness: `200 {"status":"ok"}` while the process runs. Open, does not touch the database. |
+| `GET /ready` | Readiness: `200 {"status":"ready","node_id":"...","version":N}` when PostgreSQL answers, otherwise `503`. Open. |
+
+## Admin UI (build time)
+
+The admin is built with Vite; these variables are read when you run `pnpm dev` or
+`pnpm build` and are baked into the static files. See [admin/README.md](../admin/README.md).
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `VITE_OCHNA_URL` | `http://localhost:8080` | Base URL of the API the admin talks to. |
+| `VITE_OCHNA_MOCK` | unset | `1` replaces the API with an in-memory mock (`pnpm dev:mock`, `pnpm build:mock`). |
+| `OCHNA_BUILD_DIR` | `build` | Output directory of `pnpm build`. |
+
+## JavaScript SDK and CLI
+
+| Variable | Meaning |
+| -------- | ------- |
+| `OCHNA_URL` | Server URL used by `ochna codegen` when `--url` is not given. |
+| `OCHNA_TOKEN` | API token used by `ochna codegen` (preferred over `--token`, command lines are visible to other users). |
+
+## Development and test tooling
+
+These are not read by the server.
+
+| Variable | Default | Used by | Meaning |
+| -------- | ------- | ------- | ------- |
+| `TEST_DATABASE_URL` | `postgres://postgres@127.0.0.1:5433/ochna_test` (what `crates/scripts/test-pg.sh` creates); the `just` recipes and CI set `postgres://ochna:ochna@127.0.0.1:5432/ochna` | `cargo test`, `cargo nextest` | PostgreSQL the integration tests run against. They create throw-away schemas and databases in it, so use a disposable server and a **superuser**. |
+| `OCHNA_PG_PORT`, `OCHNA_PG_USER`, `OCHNA_PG_DB` | `5432`, `ochna`, `ochna` | `infra/dev-postgres.sh`, compose | Port, superuser and database of the local cluster. |
+| `OCHNA_PG_BASE`, `OCHNA_PG_SOCKET_DIR`, `PG_BIN` | `.dev/postgres` (`/var/tmp/ochna-dev-postgres` as root), `/tmp`, auto-detected | `infra/dev-postgres.sh` | Data directory, socket directory and PostgreSQL 16 `bin` directory. |
+| `OCHNA_PG_PASSWORD` | `ochna` | `infra/docker-compose.yml` | Password of the compose database. |
+| `OCHNA_HTTP_PORT`, `OCHNA_NATS_PORT`, `OCHNA_NATS_MONITOR_PORT`, `OCHNA_VALKEY_PORT` | `8080`, `4222`, `8222`, `6379` | `infra/docker-compose.yml` | Host ports (always bound to `127.0.0.1`). |
+| `OCHNA_JWT_SECRET`, `OCHNA_DEV_INSECURE`, `OCHNA_ADMIN_EMAIL`, `OCHNA_ADMIN_PASSWORD`, `OCHNA_CORS_ORIGINS` | see below | `infra/docker-compose.yml` (`app` profile) | Passed to the server container. The compose file defaults to `OCHNA_DEV_INSECURE=1`, administrator `admin@example.com` / `change-me-please-123`, CORS origin `http://localhost:5173`. |
+| `PGBIN`, `PGDATA_DIR`, `PGPORT`, `PGSOCKDIR`, `PGDB` | `/usr/lib/postgresql/16/bin`, `/tmp/ochna-pg`, `5433`, `/tmp`, `ochna_test` | `crates/scripts/test-pg.sh` | Test cluster location. Its user is `postgres`, without a password. |
+
+## Container image
+
+[`infra/Dockerfile`](../infra/Dockerfile) builds the server only (see the comments at its top):
+
+- Runs as the non-root user `ochna` (uid/gid 10001) under `tini`.
+- `ENV OCHNA_BIND=0.0.0.0:8080` and `EXPOSE 8080`.
+- `HEALTHCHECK` calls `GET /health` on the port of `OCHNA_BIND`.
+- No secrets are baked in. Pass `DATABASE_URL`, `OCHNA_JWT_SECRET` and the rest at run time.
+- It does not contain the admin UI. The server does not embed or serve it today (see
+  [ADR-005](adr/005-svelte-spa-admin.md), which proposes embedding it); build `admin/` with
+  `pnpm build` and host the files with any web server, pointing `VITE_OCHNA_URL` (at build
+  time) at the API and `OCHNA_CORS_ORIGINS` (at run time) at the admin's origin.
+
+`infra/docker-compose.yml --profile app` runs the image next to PostgreSQL for local
+try-outs. The image build itself has not been executed in the environment that wrote these
+docs (no Docker daemon): the individual steps were run by hand and the Dockerfile was linted
+with hadolint. The `docker` job in `.github/workflows/ci.yml` builds it on every pull request.
+
+## Production checklist
+
+A pre-alpha server is not ready for production, but if you expose one anyway:
+
+1. A real `OCHNA_JWT_SECRET` (32+ random bytes, kept in a secret store), `OCHNA_DEV_INSECURE` unset.
+2. A dedicated PostgreSQL user and password, not the development defaults, on a private network.
+3. `OCHNA_CORS_ORIGINS` set to the exact origins that need it, never `*`.
+4. TLS terminated in front of the server (it speaks plain HTTP), for example by a reverse proxy.
+   The server does not read `X-Forwarded-For`: behind a proxy every request appears to come from
+   the proxy's address, so the login throttle (keyed by email and client address) effectively becomes per email, and the
+   client address in session records is the proxy's.
+5. Remove `OCHNA_ADMIN_PASSWORD` from the environment after the first start.
+6. Back up the PostgreSQL database; it is the only state.

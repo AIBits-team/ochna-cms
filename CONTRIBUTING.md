@@ -18,24 +18,35 @@ Install:
   [cargo-deny](https://github.com/EmbarkStudios/cargo-deny):
   `cargo install just cargo-nextest cargo-deny --locked` (or use your package manager).
 - Docker with Compose (or PostgreSQL 16 binaries for `infra/dev-postgres.sh`).
-- Node.js and [pnpm](https://pnpm.io) for the admin in `admin/`.
+- Node.js 22 and [pnpm](https://pnpm.io) 10 for the admin in `admin/` and the SDK in `sdks/js/`
+  (the admin pins its pnpm version in `packageManager`; `corepack enable` picks it up).
 
 Then:
 
 ```sh
-just dev-up       # PostgreSQL 16, NATS JetStream, Valkey
-just test
-just admin-dev
+just dev-up       # PostgreSQL 16 (or `just dev-pg-start` without Docker)
+just test         # needs the database above; see docs/configuration.md for TEST_DATABASE_URL
+just run          # the server on http://localhost:8080 (development mode)
+just admin-dev    # the admin against it, or `just admin-mock` for no server at all
 ```
+
+[docs/quickstart.md](docs/quickstart.md) walks through a full first run.
 
 Run `just lint` and `just test` before pushing. CI (`.github/workflows/ci.yml`) runs:
 `cargo fmt --check`, `cargo clippy -D warnings`, `cargo nextest` against a PostgreSQL 16
-service, `cargo deny`, and for the admin `pnpm install`, `check`, `lint`, `test`, `build`.
+service, `cargo deny check advisories bans sources licenses`, a container image build, and for the
+admin `pnpm install`, `check`, `lint`, `test`, `build`.
 
 Notes:
 
 - Do not run `docker compose` PostgreSQL and `infra/dev-postgres.sh` on the same port at
-  once.
+  once (set `OCHNA_PG_PORT` for one of them).
+- The tests use `TEST_DATABASE_URL` (the `just` recipes default it to the dev database as a
+  superuser). `crates/scripts/test-pg.sh start` starts a disposable PostgreSQL for them, for
+  example `PGPORT=5443 PGDATA_DIR=/tmp/ochna-pg-a PGSOCKDIR=/tmp/pgsock-a crates/scripts/test-pg.sh start`,
+  which also prints the URL to export.
+- `cargo deny` fails on a new licence or advisory: add the licence to `deny.toml` only after
+  checking it is compatible with Apache-2.0, and an ignored advisory needs a written reason.
 - `just db-reset` deletes the development database.
 - Source files follow `.editorconfig`.
 

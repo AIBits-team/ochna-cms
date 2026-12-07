@@ -20,26 +20,25 @@ ignore = [
 [licenses]
 version = 2
 confidence-threshold = 0.8
-# TODO(project decision): the licence allow-list for DEPENDENCIES is not decided yet,
-# and the project's own licence is undecided too. Until the list is filled in,
-# `cargo deny check licenses` WILL FAIL; CI therefore runs only
-# `advisories bans sources` (see .github/workflows/ci.yml). Re-enable `licenses` there
-# once this list is agreed.
-#
-# Common permissive defaults to consider (uncomment after review):
-# allow = [
-#   "MIT",
-#   "Apache-2.0",
-#   "Apache-2.0 WITH LLVM-exception",
-#   "BSD-2-Clause",
-#   "BSD-3-Clause",
-#   "ISC",
-#   "Unicode-3.0",
-#   "Zlib",
-#   "CC0-1.0",
-# ]
-allow = []
+# Allow-list of licences accepted for DEPENDENCIES. It was derived from the licences actually
+# present in Cargo.lock (`cargo deny list`) and only contains permissive licences. For crates
+# with an `OR` expression, one acceptable alternative is enough: `fiat-crypto`
+# (MIT OR Apache-2.0 OR BSD-1-Clause), `r-efi` (MIT OR Apache-2.0 OR LGPL-2.1-or-later, used only on
+# UEFI targets) and `ryu` (Apache-2.0 OR BSL-1.0) therefore pass through MIT / Apache-2.0.
+# The project's own licence is Apache-2.0 (see LICENSE); the workspace crates are `publish = false`
+# and carry no `license` field, so they are treated as private.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Zlib",
+]
 exceptions = []
+
+[licenses.private]
+ignore = true
 
 [bans]
 multiple-versions = "warn"

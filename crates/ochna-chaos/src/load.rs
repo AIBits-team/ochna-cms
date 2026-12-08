@@ -167,6 +167,8 @@ struct Ctx {
 }
 
 impl Ctx {
+    // each argument is one fact about the finished request; a struct would only rename them
+    #[allow(clippy::too_many_arguments)]
     fn finish_write(
         &self,
         slot: usize,

@@ -55,7 +55,9 @@ pnpm build         # static site into build/
 pnpm build:mock    # same, with the mock backend baked in
 pnpm smoke         # build the mock site into build-mock/ and drive it in headless Chrome
 pnpm smoke:real    # build against $OCHNA_URL and drive headless Chrome against a RUNNING real server (e2e/real.mjs)
-pnpm smoke:real:boot  # boot PostgreSQL + ochna-server, then run smoke:real (e2e/run-real.sh)
+pnpm smoke:real:boot  # boot PostgreSQL + ochna-server, then run smoke:real and gate 3 (e2e/run-real.sh)
+pnpm smoke:gate3   # roadmap exit gate 3 in headless Chrome against the mock backend (e2e/gate3.mjs)
+pnpm smoke:gate3:real  # the same against a RUNNING real server (needs an empty database, see below)
 pnpm preview       # serve build/ locally
 ```
 
@@ -102,7 +104,12 @@ Demo accounts (also shown on the login page in mock mode):
 | `editor@example.com`  | `ochna-editor` | Editor (restricted fields and filter) |
 
 Seed data: `articles` (57 items), `tags` (5 items), two roles, a `public` role with read
-access to published articles.
+access to published articles. The review screens have their own mock engine
+(`src/lib/mock/changesets.ts`): the planner classes, the decision by autonomy level, designated
+approvers, separation of duties, daily agent budgets, undo and the activity trail, plus the slice of
+`/mcp` the agent panel uses. Extra demo accounts: `reviewer@example.com` / `ochna-reviewer` (not an
+administrator, may approve change sets up to `destructive`) and the Editor's demo agent, whose token
+the panel offers as "Use the demo token".
 
 Dev helpers in the mock bar under the header: "Simulate remote change" (bumps the schema
 version to see the change banner) and "Expire access token" (the next request gets
@@ -152,6 +159,46 @@ REAL_ACCESS_TTL_SECS=6 REAL_LOGIN_MAX_FAILURES=3 pnpm smoke:real
 
 It creates its own `articles` collection, roles and users, so use an empty database. Screenshots go to
 `/tmp/ochna-admin-real-shots` (`REAL_SHOTS`).
+
+### Exit gate 3 e2e
+
+`e2e/gate3.mjs` automates the acceptance procedure of roadmap exit gate 3 in headless Chrome: an Editor (no
+administrator rights) asks the agent panel for a new text field `subtitle` on `articles`; the scripted agent proposes it
+over `/mcp`; the Editor sees the change set waiting (and the budget meter move) but cannot approve it; a **Reviewer who is
+not an administrator** (role with `approve_change_sets` = `destructive`) filters the list, reads the plain-language summary and
+risk class `instant`, and approves; the field shows in the content form; undo from the same review screen removes it. It
+also checks the phone layout and fails on any console error. `GATE3_MODE=mock` (default, `pnpm smoke:gate3`) runs against
+the fake backend. `GATE3_MODE=real` (`pnpm smoke:gate3:real`, also the last step of `pnpm smoke:real:boot`, on its own fresh
+database) sets up the roles, people, agent and agent token through the real REST API as the bootstrapped administrator,
+and additionally checks, with `curl`, that the new field is in the REST schema and an item with it can be written and read
+back, in GraphQL (`articles_list`) and in SOAP (`list_articles` and the WSDL), and that after the undo all of them
+drop it again. Screenshots go to `/tmp/ochna-agentui-shots` (`GATE3_SHOTS`).
+
+## Review screens and the agent panel
+
+Phase 3, roadmap exit gate 3 (`docs/roadmap.md`, `docs/mcp.md`). Everything here goes through the same REST and
+`/mcp` endpoints as any other client; the admin has no private route to the schema.
+
+- **Change sets** (`/change-sets`): the list, with filters for status, risk class, person and agent. People who may
+  approve see every set; everyone else sees their own and their agents'. Each set opens a **review screen**
+  (`/change-sets/{id}`): a plain-language summary per operation (`src/lib/changesets/summary.ts`, unit tested), the
+  risk class and what it means, why it waits for a person, a collapsible preview of the technical steps, the activity
+  trail, and **Approve and apply**, **Reject** and **Undo this change**. A button the person may not use is disabled with the
+  reason next to it (for example: you proposed this, or your agent did, so someone else has to review it); the
+  server decides, the screen only shows `abilities` it received. Approving and undoing refresh the live schema, so
+  the content form shows or drops the field at once.
+- **Agent panel** (`/agent`): the signed-in person's agents (`GET /agents/mine`), their autonomy level and today's
+  budgets, and a conversation. The agent runs outside Ochna and acts through `/mcp` with its **agent token**, which an
+  administrator mints once; the panel keeps it in `sessionStorage` for the tab and sends it only to `/mcp`.
+  What turns a message into MCP calls is an `AgentRunner` (`src/lib/agent/runner.ts`):
+  - `ScriptedAgentRunner` (the default): no model, no key. It understands requests such as "add a text field called
+    subtitle to articles", calls `describe_collection` and `propose_changes` on the real endpoint and says honestly
+    that the change is not live until a reviewer approves it. It is what mock mode, unit tests and the e2e use.
+  - `McpHttpRunner`: a tool-using loop for real use. The model comes from you as a `ModelAdapter` (for example a call to
+    your own backend that holds the API key); `setRunner()` plugs it in from your own build. Nothing in this
+    repository embeds a model, a key or a vendor SDK, and no such adapter has been tested against a live model.
+  Refusals (budget spent: `429 agent_budget_exceeded`, token rejected, paused agent) are shown as such, not as a
+  failed conversation.
 
 ## Authentication
 

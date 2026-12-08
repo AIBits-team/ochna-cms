@@ -165,7 +165,7 @@ export class ChangeSetEngine {
     const risk = plans.reduce<PlanClass>((r, p) => worst(r, p.class), 'instant');
     const reasons: string[] = [];
     for (const p of plans) {
-      if (p.permission.needs_approver) reasons.push(`operation ${p.seq} (${p.summary}) needs an administrator: the author may propose it, the approval of a person who may approve it applies it`);
+      if (p.permission.needs_approver) reasons.push(`operation ${p.seq} (${p.summary}) needs an approver's rights: the author may propose it, the approval of a person who may approve it applies it`);
       if (p.class === 'destructive') reasons.push(`operation ${p.seq} is destructive (${p.summary}): destructive steps always need a person`);
     }
     return {

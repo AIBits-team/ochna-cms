@@ -40,7 +40,7 @@
 //! of the first error (`extensions.code`, `extensions.status`).
 
 use async_trait::async_trait;
-use ochna_query::SortSpec;
+use ochna_query::{SortSpec, WorkflowOp};
 use ochna_schema::SchemaSnapshot;
 use serde_json::{Map, Value as Json, json};
 
@@ -137,6 +137,14 @@ pub enum LogicalOp {
     DeleteMany {
         collection: String,
         target: BulkTarget,
+    },
+    /// Publish, unpublish or schedule one item of a collection with a content
+    /// workflow (ADR-013). Answers the item, like an update.
+    Workflow {
+        collection: String,
+        id: String,
+        fields: Vec<String>,
+        step: WorkflowOp,
     },
 }
 
@@ -285,6 +293,49 @@ impl Parity {
                 format!("/items/{collection}"),
                 Some(target_json(target)),
             ),
+            LogicalOp::Workflow {
+                collection,
+                id,
+                step,
+                ..
+            } => {
+                let id = enc(id);
+                match step {
+                    WorkflowOp::Publish => {
+                        req("POST", format!("/items/{collection}/{id}/publish"), None)
+                    }
+                    WorkflowOp::Unpublish { archive } => req(
+                        "POST",
+                        format!(
+                            "/items/{collection}/{id}/unpublish{}",
+                            if *archive { "?to=archived" } else { "" }
+                        ),
+                        None,
+                    ),
+                    WorkflowOp::Schedule {
+                        publish_at,
+                        unpublish_at,
+                    } => {
+                        let mut body = Map::new();
+                        for (k, v) in [("publish_at", publish_at), ("unpublish_at", unpublish_at)] {
+                            match v {
+                                None => {}
+                                Some(None) => {
+                                    body.insert(k.into(), Json::Null);
+                                }
+                                Some(Some(t)) => {
+                                    body.insert(k.into(), json!(t));
+                                }
+                            }
+                        }
+                        req(
+                            "PUT",
+                            format!("/items/{collection}/{id}/schedule"),
+                            Some(Json::Object(body)),
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -432,6 +483,60 @@ impl Parity {
                     variables: vars,
                 }
             }
+            LogicalOp::Workflow {
+                collection,
+                id,
+                fields,
+                step,
+            } => {
+                let root = self.workflow_root(collection, step);
+                let (decl, args, vars) = match step {
+                    WorkflowOp::Publish => (String::new(), String::new(), json!({ "id": id })),
+                    WorkflowOp::Unpublish { archive } => (
+                        ", $archive: Boolean".to_string(),
+                        ", archive: $archive".to_string(),
+                        json!({ "id": id, "archive": archive }),
+                    ),
+                    WorkflowOp::Schedule {
+                        publish_at,
+                        unpublish_at,
+                    } => {
+                        // An absent variable leaves the date alone, `null` clears it.
+                        let mut vars = json!({ "id": id });
+                        let (mut decl, mut args) = (String::new(), String::new());
+                        for (k, v) in [("publish_at", publish_at), ("unpublish_at", unpublish_at)] {
+                            if let Some(v) = v {
+                                decl.push_str(&format!(", ${k}: DateTime"));
+                                args.push_str(&format!(", {k}: ${k}"));
+                                vars[k] = json!(v);
+                            }
+                        }
+                        (decl, args, vars)
+                    }
+                };
+                GraphqlRequest {
+                    query: format!(
+                        "mutation($id: UUID!{decl}) {{ {root}(id: $id{args}) {{ {} }} }}",
+                        sel(fields)
+                    ),
+                    variables: vars,
+                }
+            }
+        }
+    }
+
+    /// The root field of a workflow step. A collection without a workflow has
+    /// none: the conventional name is used, which the server then refuses.
+    fn workflow_root(&self, collection: &str, step: &WorkflowOp) -> String {
+        let w = self.n(collection).workflow.as_ref();
+        match step {
+            WorkflowOp::Publish => w.map_or_else(|| format!("publish_{collection}"), |w| w.publish.clone()),
+            WorkflowOp::Unpublish { .. } => {
+                w.map_or_else(|| format!("unpublish_{collection}"), |w| w.unpublish.clone())
+            }
+            WorkflowOp::Schedule { .. } => {
+                w.map_or_else(|| format!("schedule_{collection}"), |w| w.schedule.clone())
+            }
         }
     }
 
@@ -470,9 +575,9 @@ impl Parity {
             LogicalOp::List(_) | LogicalOp::Get { .. } => {
                 (data.clone(), reply.body["meta"]["total_count"].as_u64())
             }
-            LogicalOp::Create { fields, .. } | LogicalOp::Update { fields, .. } => {
-                (project(data, fields), None)
-            }
+            LogicalOp::Create { fields, .. }
+            | LogicalOp::Update { fields, .. }
+            | LogicalOp::Workflow { fields, .. } => (project(data, fields), None),
             LogicalOp::CreateMany { fields, .. } | LogicalOp::UpdateMany { fields, .. } => (
                 Json::Array(
                     data.as_array()
@@ -516,6 +621,9 @@ impl Parity {
                 (d[&self.n(collection).update_many].clone(), None)
             }
             LogicalOp::Delete { .. } | LogicalOp::DeleteMany { .. } => (Json::Null, None),
+            LogicalOp::Workflow {
+                collection, step, ..
+            } => (d[&self.workflow_root(collection, step)].clone(), None),
         };
         Outcome::Ok { data, total_count }
     }

@@ -31,7 +31,7 @@ scenarios change. The test fails when any cell is `FAIL`, so it is CI friendly: 
 | Module | Role |
 | ------ | ---- |
 | `scenario` | The scenario format: `Fixture` (collections, roles and permissions, users, API tokens, seed rows), `Step`s, `Expect`, `Divergence` |
-| `catalog/` | The scenarios: `lists`, `edges`, `writes`, `errors`, `perms`, `schema` |
+| `catalog/` | The scenarios: `lists`, `edges`, `writes`, `errors`, `perms`, `schema`, `workflow` |
 | `world` | A node on its own database with a client per principal: `admin`, `anon`, `bogus` (an invalid token), every fixture user (JWT) and every API token |
 | `exec` | One logical operation through one protocol. REST and GraphQL requests come from `ochna_graphql::parity`, SOAP's from `ochna_soap::parity`; replies go back through the crates' `*_outcome` functions |
 | `normalise` | Idioms that are not differences (ids, system timestamps, numeric representations, row order of unsorted lists, `json` as text in SOAP...). The list is printed in the report |
@@ -41,7 +41,10 @@ scenarios change. The test fails when any cell is `FAIL`, so it is CI friendly: 
 A **step** is a logical operation run as a principal (`admin`, `anon`, a user or a token of the fixture), or an
 administrator call that changes the world (add, rename or drop a field, create or drop a collection, change a role).
 Operations: list (every filter operator, `_and`/`_or`/`_not`, sort, limit/offset, `total_count`), get, create, create-many,
-update, update-many (by keys or by filter), delete, delete-many.
+update, update-many (by keys or by filter), delete, delete-many, and for collections with the content workflow
+(ADR-013) publish, unpublish (to draft or archived) and schedule. A `tick` step runs the node's scheduler with a
+controlled clock (`Enforcer::run_scheduled(as_of)`), so scheduled publication is deterministic: scenarios schedule
+dates in 2099 and tick with chosen instants, the wall clock never decides.
 
 Seed rows get deterministic ids and results are normalised back to labels (`$row:alpha`, `$user:alice`, `$new:1` for rows
 a step created), so ids never make two protocols look different, and a scenario can say "update `$row:alpha`".

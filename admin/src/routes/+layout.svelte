@@ -55,6 +55,12 @@
     }
   }
 
+  // Everyone with app access: change sets (their own, or all for reviewers) and their agents.
+  const reviewLinks = [
+    { href: '/change-sets', label: 'Change sets' },
+    { href: '/agent', label: 'Agent panel' }
+  ];
+
   const adminLinks = [
     { href: '/', label: 'Data model' },
     { href: '/collections/new', label: 'New collection' },
@@ -147,6 +153,17 @@
         <p class="muted small" role="alert">Schema unavailable.</p>
       {:else}
         <p class="muted small">Loading…</p>
+      {/if}
+
+      {#if auth.hasAppAccess}
+        <h2 class="nav-title">Review</h2>
+        <ul>
+          {#each reviewLinks as item (item.href)}
+            <li>
+              <a href={item.href} aria-current={isActivePath(item.href, path) ? 'page' : undefined}>{item.label}</a>
+            </li>
+          {/each}
+        </ul>
       {/if}
 
       {#if auth.isAdmin}

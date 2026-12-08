@@ -12,6 +12,8 @@
 
 mod accountability;
 mod agents;
+mod approval;
+mod budget;
 mod config;
 mod error;
 mod migrate;
@@ -26,6 +28,8 @@ mod throttle;
 mod tokens;
 
 pub use accountability::{Accountability, Actor, AgentCap, AutonomyLevel};
+pub use approval::ApprovalLevel;
+pub use budget::{AgentUsage, Budget, BudgetOutcome, BudgetUse, next_reset};
 pub use config::AuthConfig;
 pub use error::{AuthError, Result};
 pub use migrate::{STEPS as MIGRATION_STEPS, Step as MigrationStep, checksum, migrate};

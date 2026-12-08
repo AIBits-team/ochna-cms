@@ -39,6 +39,7 @@ server_pid=""
 cleanup() {
   [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
   as_pg "$pgbin/dropdb --force --if-exists -h '$PGSOCKDIR' -p $PGPORT -U postgres '$db'" 2>/dev/null || true
+  as_pg "$pgbin/dropdb --force --if-exists -h '$PGSOCKDIR' -p $PGPORT -U postgres '${db}_gate3'" 2>/dev/null || true
   if [ "${REAL_KEEP:-0}" != "1" ]; then "$repo/crates/scripts/test-pg.sh" stop >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
@@ -50,25 +51,32 @@ if [ -z "$bin" ]; then
 fi
 
 url="http://127.0.0.1:$server_port"
+gate3_port="${REAL_GATE3_PORT:-5181}"
 log="${REAL_SERVER_LOG:-/tmp/ochna-real-e2e-server.log}"
-DATABASE_URL="postgres://postgres@127.0.0.1:$PGPORT/$db" \
-OCHNA_BIND="127.0.0.1:$server_port" \
-OCHNA_ADMIN_EMAIL="$admin_email" \
-OCHNA_ADMIN_PASSWORD="$admin_password" \
-OCHNA_JWT_SECRET="real-e2e-secret-real-e2e-secret-0123456789" \
-OCHNA_CORS_ORIGINS="http://127.0.0.1:$admin_port" \
-OCHNA_ACCESS_TOKEN_TTL_SECS="$ttl" \
-OCHNA_LOGIN_MAX_FAILURES=3 \
-OCHNA_LOGIN_BASE_DELAY_SECS=3 \
-  "$bin" >"$log" 2>&1 &
-server_pid=$!
 
-for _ in $(seq 1 100); do
-  curl -sf "$url/health" >/dev/null 2>&1 && break
-  kill -0 "$server_pid" 2>/dev/null || { echo "server died:"; tail -20 "$log"; exit 1; }
-  sleep 0.2
-done
-curl -sf "$url/health" >/dev/null || { echo "server did not come up:"; tail -20 "$log"; exit 1; }
+# start_server <database> [access token ttl in seconds]: boots ochna-server on a database and waits until it is healthy.
+start_server() {
+  [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null && wait "$server_pid" 2>/dev/null || true
+  DATABASE_URL="postgres://postgres@127.0.0.1:$PGPORT/$1" \
+  OCHNA_BIND="127.0.0.1:$server_port" \
+  OCHNA_ADMIN_EMAIL="$admin_email" \
+  OCHNA_ADMIN_PASSWORD="$admin_password" \
+  OCHNA_JWT_SECRET="real-e2e-secret-real-e2e-secret-0123456789" \
+  OCHNA_CORS_ORIGINS="http://127.0.0.1:$admin_port,http://127.0.0.1:$gate3_port" \
+  OCHNA_ACCESS_TOKEN_TTL_SECS="${2:-$ttl}" \
+  OCHNA_LOGIN_MAX_FAILURES=3 \
+  OCHNA_LOGIN_BASE_DELAY_SECS=3 \
+    "$bin" >"$log" 2>&1 &
+  server_pid=$!
+  for _ in $(seq 1 100); do
+    curl -sf "$url/health" >/dev/null 2>&1 && break
+    kill -0 "$server_pid" 2>/dev/null || { echo "server died:"; tail -20 "$log"; exit 1; }
+    sleep 0.2
+  done
+  curl -sf "$url/health" >/dev/null || { echo "server did not come up:"; tail -20 "$log"; exit 1; }
+}
+
+start_server "$db"
 
 cd "$admin"
 OCHNA_URL="$url" \
@@ -78,3 +86,14 @@ REAL_ADMIN_PORT="$admin_port" \
 REAL_ACCESS_TTL_SECS="$ttl" \
 REAL_LOGIN_MAX_FAILURES=3 \
   pnpm smoke:real
+
+# Roadmap exit gate 3 (docs/roadmap.md): the agent panel, the review screen and a non-administrator approver, on a
+# fresh database (e2e/gate3.mjs sets up its own collection, roles, people and agent through the REST API).
+as_pg "$pgbin/createdb -h '$PGSOCKDIR' -p $PGPORT -U postgres '${db}_gate3'"
+start_server "${db}_gate3" 900
+cd "$admin"
+OCHNA_URL="$url" \
+OCHNA_ADMIN_EMAIL="$admin_email" \
+OCHNA_ADMIN_PASSWORD="$admin_password" \
+REAL_ADMIN_PORT="$gate3_port" \
+  pnpm smoke:gate3:real

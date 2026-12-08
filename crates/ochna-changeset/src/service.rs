@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use ochna_auth::{Accountability, AuthService, AutonomyLevel, UserStatus};
+use ochna_auth::{Accountability, ApprovalLevel, AuthService, AutonomyLevel, UserStatus};
 use ochna_schema::{OpClass, SchemaService, service::DDL_LOCK_KEY, store};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 use tracing::{info, warn};
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{ChangeSetError, Result},
-    exec::{Executor, Mode, is_human_admin},
+    exec::{Executor, Mode, is_human_admin, static_class},
     gate::{Event, ItemGate},
     model::{Author, AuthorKind, ChangeSet, Proposal, Proposed, Status, StoredOp},
     op::{ChangeOp, OpKind},
@@ -35,6 +35,13 @@ pub struct ListFilter {
     /// Only sets this user authored or one of their agents authored on their
     /// behalf.
     pub mine: Option<Uuid>,
+    /// Only sets of this risk class.
+    pub risk: Option<OpClass>,
+    /// Only sets this user authored, or one of their agents authored on
+    /// their behalf (the person who asked).
+    pub person: Option<Uuid>,
+    /// Only sets this agent authored.
+    pub agent: Option<Uuid>,
     /// 1..=200, default 50.
     pub limit: Option<u32>,
     pub offset: u64,
@@ -112,7 +119,7 @@ impl ChangeSetService {
         undo_of: Option<Uuid>,
     ) -> Result<(ChangeSet, PlanReport, Decision)> {
         let who = self.accountability(&author).await?;
-        let (plan, _) = self.trial(&who, &ops).await?;
+        let (plan, _) = self.trial(&who, &ops, undo_of.is_some()).await?;
         let decision = decide(&plan, author.autonomy);
         let id = Uuid::new_v4();
         let (status, error) = match &decision {
@@ -190,7 +197,7 @@ impl ChangeSetService {
         }
         let who = self.accountability(&set.author).await?;
         let ops: Vec<ChangeOp> = set.ops.iter().map(|o| o.payload.clone()).collect();
-        let (plan, _) = self.trial(&who, &ops).await?;
+        let (plan, _) = self.trial(&who, &ops, set.undo_of.is_some()).await?;
         let decision = decide(&plan, set.author.autonomy);
         self.store_plan(id, &plan, &decision, None).await?;
         Ok((plan, decision))
@@ -203,6 +210,7 @@ impl ChangeSetService {
         &self,
         who: &Accountability,
         ops: &[ChangeOp],
+        is_undo: bool,
     ) -> Result<(PlanReport, Vec<Option<Vec<ChangeOp>>>)> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL lock_timeout = '2s'")
@@ -218,7 +226,7 @@ impl ChangeSetService {
             .await?;
         let base = store::current_version_conn(&mut tx).await?;
         let outcomes = self
-            .executor(who, None, None)
+            .executor(who, None, None, is_undo)
             .run(&mut tx, ops, Mode::Trial)
             .await;
         // Never keep anything from a dry run.
@@ -234,6 +242,7 @@ impl ChangeSetService {
         who: &'a Accountability,
         approver: Option<&'a Accountability>,
         change_set: Option<Uuid>,
+        is_undo: bool,
     ) -> Executor<'a> {
         Executor {
             schema: &self.schema,
@@ -241,6 +250,7 @@ impl ChangeSetService {
             who,
             approver,
             change_set,
+            is_undo,
         }
     }
 
@@ -298,20 +308,66 @@ impl ChangeSetService {
     /// A person approves: the set is applied now, with the AUTHOR's
     /// permissions (not the approver's), except operations the author may
     /// only propose (schema operations of a non-administrator agent), which
-    /// run with the approver's administrator rights. Minimal rule: only
-    /// administrators approve, and never an agent.
+    /// run with the approval's authority.
+    ///
+    /// Who may approve (ADR-015): a human administrator, or a person whose
+    /// role has the `approve_change_sets` ability covering the set's risk
+    /// class. Never an agent; never permission changes without an
+    /// administrator; and a designated approver never approves a set they
+    /// proposed themselves or that their own agent proposed (separation of
+    /// duties; administrators are exempt, they could make the change
+    /// directly).
     pub async fn approve(&self, id: Uuid, approver: &Accountability) -> Result<ChangeSet> {
+        let level = self.approval_level(approver).await?;
         if approver.is_agent() {
             return Err(ChangeSetError::Forbidden(
                 "agents cannot approve change sets: a person approves".into(),
             ));
         }
-        if !is_human_admin(approver) {
+        if level == ApprovalLevel::None {
             return Err(ChangeSetError::Forbidden(
-                "only an administrator can approve change sets".into(),
+                "only an administrator or a designated approver can approve change sets".into(),
             ));
         }
-        self.apply_inner(id, Some(approver)).await
+        let set = self.get(id).await?;
+        if set.status == Status::Proposed {
+            check_approval(&set, approver, level)?;
+        }
+        self.apply_inner(id, Some((approver, level))).await
+    }
+
+    /// What `who` may approve right now (their role re-read): see
+    /// [`ApprovalLevel`].
+    pub async fn approval_level(&self, who: &Accountability) -> Result<ApprovalLevel> {
+        Ok(self.auth.approval_level(who).await?)
+    }
+
+    /// Whether `who` may see `set` (and its plan, operations and activity):
+    /// administrators, the author (for an agent's set also the owner) and
+    /// designated approvers, who review other people's proposals.
+    pub async fn can_view(&self, set: &ChangeSet, who: &Accountability) -> Result<bool> {
+        if who.is_effective_admin() || is_author(set, who) {
+            return Ok(true);
+        }
+        Ok(self.approval_level(who).await? != ApprovalLevel::None)
+    }
+
+    /// The change sets `who` may see (see [`Self::can_view`]), newest first:
+    /// everything for administrators and designated approvers, otherwise
+    /// their own (and, for a person, their agents').
+    pub async fn list_visible(
+        &self,
+        who: &Accountability,
+        filter: ListFilter,
+    ) -> Result<Vec<ChangeSet>> {
+        let sees_all =
+            who.is_effective_admin() || self.approval_level(who).await? != ApprovalLevel::None;
+        self.list(ListFilter {
+            author_id: if sees_all { None } else { who.agent_id },
+            mine: (!sees_all && !who.is_agent()).then_some(who.user_id),
+            ..filter
+        })
+        .await
     }
 
     /// Reject a proposed set: an administrator, or the author withdrawing it.
@@ -322,9 +378,13 @@ impl ChangeSetService {
         note: Option<String>,
     ) -> Result<ChangeSet> {
         let set = self.get(id).await?;
-        if !by.is_effective_admin() && !is_author(&set, by) {
+        if !by.is_effective_admin()
+            && !is_author(&set, by)
+            && self.approval_level(by).await? == ApprovalLevel::None
+        {
             return Err(ChangeSetError::Forbidden(
-                "only an administrator or the author can reject a change set".into(),
+                "only an administrator, a designated approver or the author can reject a change set"
+                    .into(),
             ));
         }
         let mut tx = self.pool.begin().await?;
@@ -367,7 +427,12 @@ impl ChangeSetService {
     /// conflict and the set goes back to `proposed`), run every operation
     /// with the author's permissions, store the inverses, mark the set
     /// applied (and the set it undoes as undone), commit.
-    async fn apply_inner(&self, id: Uuid, approver: Option<&Accountability>) -> Result<ChangeSet> {
+    async fn apply_inner(
+        &self,
+        id: Uuid,
+        approval: Option<(&Accountability, ApprovalLevel)>,
+    ) -> Result<ChangeSet> {
+        let approver = approval.map(|(a, _)| a);
         let decided_by = approver.map(|a| a.user_id);
         let mut tx = self.pool.begin().await?;
         let set = load_set(&mut tx, id, true)
@@ -416,7 +481,7 @@ impl ChangeSetService {
                 .execute(&mut *tx)
                 .await?;
             let outcomes = self
-                .executor(&who, approver, None)
+                .executor(&who, approver, None, set.undo_of.is_some())
                 .run(&mut tx, &ops, Mode::Trial)
                 .await?;
             sqlx::query("ROLLBACK TO SAVEPOINT ochna_change_replan")
@@ -443,7 +508,7 @@ impl ChangeSetService {
         }
 
         let outcomes = match self
-            .executor(&who, approver, Some(id))
+            .executor(&who, approver, Some(id), set.undo_of.is_some())
             .run(&mut tx, &ops, Mode::Apply)
             .await
         {
@@ -454,12 +519,29 @@ impl ChangeSetService {
             }
         };
 
+        let risk = outcomes
+            .iter()
+            .map(|o| o.plan.class)
+            .max()
+            .unwrap_or(OpClass::Instant);
+        // The authority was checked against the stored plan; what really ran
+        // must not be riskier than the approver's ability covers.
+        if let Some((a, level)) = approval
+            && !is_human_admin(a)
+            && !level.covers(level_of(risk))
+        {
+            drop(tx); // rolls everything back; the set stays proposed
+            return Err(ChangeSetError::ApprovalDenied {
+                code: "approval_level_too_low",
+                message: format!(
+                    "this change set turned out to be '{}' when applied, above what your role \
+                     may approve ('{level}'); nothing was applied",
+                    risk.as_str()
+                ),
+            });
+        }
+
         let finish = async {
-            let risk = outcomes
-                .iter()
-                .map(|o| o.plan.class)
-                .max()
-                .unwrap_or(OpClass::Instant);
             for o in &outcomes {
                 sqlx::query(
                     "UPDATE ochna_change_ops SET inverse = $3, class = $4 \
@@ -556,10 +638,11 @@ impl ChangeSetService {
     /// returned as proposed and waits for approval like any other set.
     pub async fn undo(&self, id: Uuid, by: &Accountability, requester: Author) -> Result<Proposed> {
         let original = self.get(id).await?;
-        let admin = is_human_admin(by);
-        if !by.is_effective_admin() && !is_author(&original, by) {
+        let level = self.approval_level(by).await?;
+        if !by.is_effective_admin() && !is_author(&original, by) && level == ApprovalLevel::None {
             return Err(ChangeSetError::Forbidden(
-                "only an administrator or the author can undo a change set".into(),
+                "only an administrator, a designated approver or the author can undo a change set"
+                    .into(),
             ));
         }
         if original.status != Status::Applied {
@@ -594,14 +677,22 @@ impl ChangeSetService {
         }
         let title = truncate(&format!("Undo: {}", original.title), MAX_TITLE_CHARS);
         let reason = format!("undo of change set {id}");
-        let human_admin = requester.kind.is_human() && admin;
+        let person = requester.kind.is_human() && !by.is_agent();
         let (set, plan, decision) = self.create(title, reason, ops, requester, Some(id)).await?;
         let mut tx = self.pool.begin().await?;
         let summary = serde_json::json!({ "undo_set": set.id, "status": set.status.as_str() });
         self.event(&mut tx, by, id, Event::Undo, summary).await?;
         tx.commit().await?;
-        if human_admin && set.status == Status::Proposed {
-            let applied = self.apply_inner(set.id, Some(by)).await?;
+        // Clicking undo is the approval for a person who could approve the
+        // undo set: an administrator, or a designated approver whose ability
+        // covers its risk class (dropping what the set added is destructive).
+        // Separation of duties does not apply: the undo only reverses what
+        // was already approved.
+        let applies_now = person
+            && set.status == Status::Proposed
+            && (is_human_admin(by) || level.covers(level_of(plan.risk)));
+        if applies_now {
+            let applied = self.apply_inner(set.id, Some((by, level))).await?;
             return Ok(Proposed {
                 change_set: applied,
                 plan,
@@ -635,6 +726,10 @@ impl ChangeSetService {
              WHERE ($1::text IS NULL OR status = $1) AND ($2::uuid IS NULL OR author_id = $2) \
              AND ($5::uuid IS NULL OR author_id = $5 \
                   OR (author_kind = 'agent' AND on_behalf_of = $5)) \
+             AND ($6::text IS NULL OR risk = $6) \
+             AND ($7::uuid IS NULL OR author_id = $7 \
+                  OR (author_kind = 'agent' AND on_behalf_of = $7)) \
+             AND ($8::uuid IS NULL OR (author_kind = 'agent' AND author_id = $8)) \
              ORDER BY created_at DESC, id LIMIT $3 OFFSET $4"
         );
         let mut conn = self.pool.acquire().await?;
@@ -644,6 +739,9 @@ impl ChangeSetService {
             .bind(limit)
             .bind(offset)
             .bind(f.mine)
+            .bind(f.risk.map(OpClass::as_str))
+            .bind(f.person)
+            .bind(f.agent)
             .fetch_all(&mut *conn)
             .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -705,6 +803,152 @@ pub fn is_author(set: &ChangeSet, who: &Accountability) -> bool {
             AuthorKind::Agent => set.author.on_behalf_of == Some(who.user_id),
             _ => set.author.id == who.user_id,
         },
+    }
+}
+
+/// The approval scale position of a planner class.
+pub fn level_of(class: OpClass) -> ApprovalLevel {
+    match class {
+        OpClass::Instant => ApprovalLevel::Instant,
+        OpClass::Rewrite => ApprovalLevel::Rewrite,
+        OpClass::Destructive => ApprovalLevel::Destructive,
+    }
+}
+
+/// Whether `who` (a person with approval `level`, role already looked up) may
+/// approve the proposed `set`; the rule of ADR-015. Administrators may
+/// approve anything; a designated approver only sets whose risk class their
+/// ability covers, without permission changes, and never their own proposals
+/// (nor those of their agents). An undo set is exempt from the last rule.
+pub fn check_approval(set: &ChangeSet, who: &Accountability, level: ApprovalLevel) -> Result<()> {
+    if who.is_agent() || level == ApprovalLevel::None {
+        return Err(ChangeSetError::Forbidden(
+            "only an administrator or a designated approver can approve change sets".into(),
+        ));
+    }
+    if is_human_admin(who) {
+        return Ok(());
+    }
+    if set.undo_of.is_none() && is_author(set, who) {
+        return Err(ChangeSetError::ApprovalDenied {
+            code: "separation_of_duties",
+            message: "you cannot approve a change set that you or your agent proposed: \
+                      another approver must review it"
+                .into(),
+        });
+    }
+    if set.ops.iter().any(|o| o.kind == OpKind::Permission) {
+        return Err(ChangeSetError::ApprovalDenied {
+            code: "approval_level_too_low",
+            message: "permission changes need an administrator".into(),
+        });
+    }
+    let risk = set
+        .plan
+        .as_ref()
+        .map_or(level_of(set.risk), |p| level_of(p.risk));
+    if !level.covers(risk) {
+        return Err(ChangeSetError::ApprovalDenied {
+            code: "approval_level_too_low",
+            message: format!(
+                "your role may approve up to '{level}' change sets; this one is '{risk}'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// One answer of [`Abilities`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Ability {
+    pub allowed: bool,
+    /// Why not (a machine code such as `separation_of_duties`), when not allowed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Ability {
+    fn yes() -> Self {
+        Ability {
+            allowed: true,
+            code: None,
+            reason: None,
+        }
+    }
+
+    fn no(code: &str, reason: impl Into<String>) -> Self {
+        Ability {
+            allowed: false,
+            code: Some(code.into()),
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// What the caller may do with one change set right now, so a UI does not
+/// have to re-implement the rules.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Abilities {
+    pub approve: Ability,
+    pub reject: Ability,
+    pub undo: Ability,
+    /// An undo would be applied at once (not left proposed for someone else).
+    pub undo_applies_now: bool,
+}
+
+/// [`Abilities`] of `who` (approval `level` looked up once) on `set`.
+pub fn abilities(set: &ChangeSet, who: &Accountability, level: ApprovalLevel) -> Abilities {
+    let admin = is_human_admin(who);
+    let approve = if set.status != Status::Proposed {
+        Ability::no("invalid_state", format!("the change set is {}", set.status))
+    } else {
+        match check_approval(set, who, level) {
+            Ok(()) => Ability::yes(),
+            Err(e) => Ability::no(e.code(), e.to_string()),
+        }
+    };
+    let reject = if set.status != Status::Proposed {
+        Ability::no("invalid_state", format!("the change set is {}", set.status))
+    } else if who.is_effective_admin() || is_author(set, who) || level != ApprovalLevel::None {
+        Ability::yes()
+    } else {
+        Ability::no(
+            "forbidden",
+            "only an administrator, a designated approver or the author can reject",
+        )
+    };
+    let undo = if set.status != Status::Applied {
+        Ability::no("invalid_state", format!("the change set is {}", set.status))
+    } else if set.ops.iter().any(|o| o.inverse.is_none()) {
+        Ability::no(
+            "not_reversible",
+            "an operation of this change set cannot be undone",
+        )
+    } else if who.is_effective_admin() || is_author(set, who) || level != ApprovalLevel::None {
+        Ability::yes()
+    } else {
+        Ability::no(
+            "forbidden",
+            "only an administrator, a designated approver or the author can undo",
+        )
+    };
+    let undo_risk = set
+        .ops
+        .iter()
+        .filter_map(|o| o.inverse.as_ref())
+        .flatten()
+        .map(static_class)
+        .max()
+        .unwrap_or(OpClass::Instant);
+    Abilities {
+        approve,
+        reject,
+        undo_applies_now: undo.allowed
+            && !who.is_agent()
+            && (admin || level.covers(level_of(undo_risk))),
+        undo,
     }
 }
 

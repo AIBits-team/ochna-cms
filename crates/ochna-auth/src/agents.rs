@@ -67,8 +67,9 @@ fn validate_description(d: &str) -> Result<String> {
     Ok(d.to_string())
 }
 
-fn validate_budgets(runs: Option<i32>, tokens: Option<i64>) -> Result<()> {
-    if runs.is_some_and(|v| v < 0) || tokens.is_some_and(|v| v < 0) {
+fn validate_budgets(runs: Option<i32>, tokens: Option<i64>, calls: Option<i32>) -> Result<()> {
+    if runs.is_some_and(|v| v < 0) || tokens.is_some_and(|v| v < 0) || calls.is_some_and(|v| v < 0)
+    {
         return Err(AuthError::invalid("budgets must not be negative"));
     }
     Ok(())
@@ -80,11 +81,15 @@ impl AuthService {
     pub async fn create_agent(&self, new: NewAgent) -> Result<Agent> {
         let name = validate_agent_name(&new.name)?;
         let description = validate_description(&new.description)?;
-        validate_budgets(new.max_runs_per_day, new.max_tokens_per_day)?;
+        validate_budgets(
+            new.max_runs_per_day,
+            new.max_tokens_per_day,
+            new.max_tool_calls_per_day,
+        )?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO ochna_agents (name, description, owner_user_id, autonomy_level, \
-             cap_role_id, max_runs_per_day, max_tokens_per_day) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {AGENT_COLUMNS}"
+             cap_role_id, max_runs_per_day, max_tokens_per_day, max_tool_calls_per_day) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {AGENT_COLUMNS}"
         )))
         .bind(&name)
         .bind(&description)
@@ -93,6 +98,7 @@ impl AuthService {
         .bind(new.cap_role_id)
         .bind(new.max_runs_per_day)
         .bind(new.max_tokens_per_day)
+        .bind(new.max_tool_calls_per_day)
         .fetch_one(&self.pool)
         .await
         .map_err(map_agent_write_error)?;
@@ -109,10 +115,12 @@ impl AuthService {
         validate_budgets(
             upd.max_runs_per_day.flatten(),
             upd.max_tokens_per_day.flatten(),
+            upd.max_tool_calls_per_day.flatten(),
         )?;
         let (set_cap, cap) = split(upd.cap_role_id);
         let (set_runs, runs) = split(upd.max_runs_per_day);
         let (set_tokens, tokens) = split(upd.max_tokens_per_day);
+        let (set_calls, calls) = split(upd.max_tool_calls_per_day);
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE ochna_agents SET name = COALESCE($2, name), \
              description = COALESCE($3, description), \
@@ -122,6 +130,7 @@ impl AuthService {
              cap_role_id = CASE WHEN $7 THEN $8 ELSE cap_role_id END, \
              max_runs_per_day = CASE WHEN $9 THEN $10 ELSE max_runs_per_day END, \
              max_tokens_per_day = CASE WHEN $11 THEN $12 ELSE max_tokens_per_day END, \
+             max_tool_calls_per_day = CASE WHEN $13 THEN $14 ELSE max_tool_calls_per_day END, \
              updated_at = now() \
              WHERE id = $1 RETURNING {AGENT_COLUMNS}"
         )))
@@ -137,6 +146,8 @@ impl AuthService {
         .bind(runs)
         .bind(set_tokens)
         .bind(tokens)
+        .bind(set_calls)
+        .bind(calls)
         .fetch_optional(&self.pool)
         .await
         .map_err(map_agent_write_error)?
@@ -420,8 +431,9 @@ mod tests {
         assert!(validate_agent_name(&"x".repeat(101)).is_err());
         assert!(validate_agent_name("a\tb").is_err());
         assert!(validate_description(&"d".repeat(2001)).is_err());
-        assert!(validate_budgets(Some(0), Some(0)).is_ok());
-        assert!(validate_budgets(Some(-1), None).is_err());
-        assert!(validate_budgets(None, Some(-1)).is_err());
+        assert!(validate_budgets(Some(0), Some(0), Some(0)).is_ok());
+        assert!(validate_budgets(Some(-1), None, None).is_err());
+        assert!(validate_budgets(None, Some(-1), None).is_err());
+        assert!(validate_budgets(None, None, Some(-1)).is_err());
     }
 }

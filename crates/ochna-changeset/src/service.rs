@@ -112,7 +112,7 @@ impl ChangeSetService {
         undo_of: Option<Uuid>,
     ) -> Result<(ChangeSet, PlanReport, Decision)> {
         let who = self.accountability(&author).await?;
-        let (plan, _) = self.trial(&who, &ops).await?;
+        let (plan, _) = self.trial(&who, &ops, undo_of.is_some()).await?;
         let decision = decide(&plan, author.autonomy);
         let id = Uuid::new_v4();
         let (status, error) = match &decision {
@@ -190,7 +190,7 @@ impl ChangeSetService {
         }
         let who = self.accountability(&set.author).await?;
         let ops: Vec<ChangeOp> = set.ops.iter().map(|o| o.payload.clone()).collect();
-        let (plan, _) = self.trial(&who, &ops).await?;
+        let (plan, _) = self.trial(&who, &ops, set.undo_of.is_some()).await?;
         let decision = decide(&plan, set.author.autonomy);
         self.store_plan(id, &plan, &decision, None).await?;
         Ok((plan, decision))
@@ -203,6 +203,7 @@ impl ChangeSetService {
         &self,
         who: &Accountability,
         ops: &[ChangeOp],
+        is_undo: bool,
     ) -> Result<(PlanReport, Vec<Option<Vec<ChangeOp>>>)> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL lock_timeout = '2s'")
@@ -218,7 +219,7 @@ impl ChangeSetService {
             .await?;
         let base = store::current_version_conn(&mut tx).await?;
         let outcomes = self
-            .executor(who, None, None)
+            .executor(who, None, None, is_undo)
             .run(&mut tx, ops, Mode::Trial)
             .await;
         // Never keep anything from a dry run.
@@ -234,6 +235,7 @@ impl ChangeSetService {
         who: &'a Accountability,
         approver: Option<&'a Accountability>,
         change_set: Option<Uuid>,
+        is_undo: bool,
     ) -> Executor<'a> {
         Executor {
             schema: &self.schema,
@@ -241,6 +243,7 @@ impl ChangeSetService {
             who,
             approver,
             change_set,
+            is_undo,
         }
     }
 
@@ -475,7 +478,7 @@ impl ChangeSetService {
                 .execute(&mut *tx)
                 .await?;
             let outcomes = self
-                .executor(&who, approver, None)
+                .executor(&who, approver, None, set.undo_of.is_some())
                 .run(&mut tx, &ops, Mode::Trial)
                 .await?;
             sqlx::query("ROLLBACK TO SAVEPOINT ochna_change_replan")
@@ -502,7 +505,7 @@ impl ChangeSetService {
         }
 
         let outcomes = match self
-            .executor(&who, approver, Some(id))
+            .executor(&who, approver, Some(id), set.undo_of.is_some())
             .run(&mut tx, &ops, Mode::Apply)
             .await
         {

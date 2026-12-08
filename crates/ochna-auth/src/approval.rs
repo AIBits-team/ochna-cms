@@ -4,7 +4,6 @@
 use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::{
     accountability::Accountability,
@@ -100,25 +99,6 @@ impl AuthService {
                 .fetch_optional(self.pool())
                 .await?;
         level.map_or(Ok(ApprovalLevel::None), |l| l.parse())
-    }
-
-    /// The people who may approve change sets of risk class `risk`: active
-    /// users whose role has an administrator or a covering
-    /// `approve_change_sets`. For the admin UI ("who can approve this?").
-    pub async fn list_approvers(&self, risk: ApprovalLevel) -> Result<Vec<Uuid>> {
-        let allowed: Vec<&str> = ApprovalLevel::ALL
-            .iter()
-            .filter(|l| l.covers(risk))
-            .map(|l| l.as_str())
-            .collect();
-        Ok(sqlx::query_scalar(
-            "SELECT u.id FROM ochna_users u JOIN ochna_roles r ON r.id = u.role_id \
-             WHERE u.status = 'active' AND (r.admin_access OR r.approve_change_sets = ANY($1)) \
-             ORDER BY u.email",
-        )
-        .bind(&allowed)
-        .fetch_all(self.pool())
-        .await?)
     }
 }
 

@@ -32,8 +32,8 @@
   let busyRow = $state<string | null>(null);
   let rowError = $state<Record<string, string>>({});
 
-  type FormState = { name: string; description: string; owner_user_id: string; autonomy_level: AutonomyLevel; cap_role_id: string };
-  const emptyForm = (): FormState => ({ name: '', description: '', owner_user_id: auth.user?.id ?? '', autonomy_level: 'draft', cap_role_id: '' });
+  type FormState = { name: string; description: string; owner_user_id: string; autonomy_level: AutonomyLevel; cap_role_id: string; max_runs: string; max_calls: string };
+  const emptyForm = (): FormState => ({ name: '', description: '', owner_user_id: auth.user?.id ?? '', autonomy_level: 'draft', cap_role_id: '', max_runs: '', max_calls: '' });
   /** null = form hidden; '' = creating; otherwise the id of the agent being edited. */
   let editing = $state<string | null>(null);
   let form = $state<FormState>(emptyForm());
@@ -98,7 +98,9 @@
       description: a.description,
       owner_user_id: a.owner_user_id,
       autonomy_level: a.autonomy_level,
-      cap_role_id: a.cap_role_id ?? ''
+      cap_role_id: a.cap_role_id ?? '',
+      max_runs: a.max_runs_per_day === null ? '' : String(a.max_runs_per_day),
+      max_calls: a.max_tool_calls_per_day == null ? '' : String(a.max_tool_calls_per_day)
     };
     editing = a.id;
     formError = null;
@@ -112,13 +114,26 @@
       formError = 'Give the agent a name.';
       return;
     }
+    const budget = (text: string): number | null | undefined => {
+      if (!text.trim()) return null;
+      const n = Number(text);
+      return Number.isInteger(n) && n >= 0 ? n : undefined;
+    };
+    const runs = budget(form.max_runs);
+    const calls = budget(form.max_calls);
+    if (runs === undefined || calls === undefined) {
+      formError = 'A daily budget is a whole number, or empty for no limit.';
+      return;
+    }
     saving = true;
     const input = {
       name: form.name.trim(),
       description: form.description.trim(),
       owner_user_id: form.owner_user_id || undefined,
       autonomy_level: form.autonomy_level,
-      cap_role_id: form.cap_role_id || null
+      cap_role_id: form.cap_role_id || null,
+      max_runs_per_day: runs,
+      max_tool_calls_per_day: calls
     };
     try {
       if (editing) {
@@ -304,6 +319,18 @@
           {/if}
         </div>
       </div>
+      <div class="grid">
+        <div class="field">
+          <label for="a-runs">Proposals per day</label>
+          <input id="a-runs" type="number" min="0" step="1" bind:value={form.max_runs} placeholder="no limit" data-testid="budget-runs" />
+          <p class="muted small">Change sets the agent may propose per UTC day.</p>
+        </div>
+        <div class="field">
+          <label for="a-calls">Tool calls per day</label>
+          <input id="a-calls" type="number" min="0" step="1" bind:value={form.max_calls} placeholder="no limit" data-testid="budget-calls" />
+          <p class="muted small">MCP tool calls per UTC day, counted whatever the tool.</p>
+        </div>
+      </div>
       <div class="field">
         <label for="a-desc">Description</label>
         <textarea id="a-desc" rows="2" bind:value={form.description} placeholder="What it does and who runs it"></textarea>
@@ -325,7 +352,7 @@
       <table class="data" data-testid="agents-table">
         <caption class="visually-hidden">Agents</caption>
         <thead>
-          <tr><th>Name</th><th>Owner</th><th>Autonomy</th><th>Cap role</th><th>Status</th><th>Created</th><th><span class="visually-hidden">Actions</span></th></tr>
+          <tr><th>Name</th><th>Owner</th><th>Autonomy</th><th>Cap role</th><th>Today</th><th>Status</th><th>Created</th><th><span class="visually-hidden">Actions</span></th></tr>
         </thead>
         <tbody>
           {#each agents as a (a.id)}
@@ -341,6 +368,12 @@
                 {roleName(a.cap_role_id)}
                 {#if uselessWithoutCap(a.owner_user_id, a.cap_role_id)}<span class="tag warn" title="Admin owner without a cap role: no content rights">no access</span>{/if}
               </td>
+              <td class="usage" data-testid="agent-usage">
+                {#if a.usage}
+                  {a.usage.proposals}/{a.max_runs_per_day ?? '∞'} proposals<br />
+                  {a.usage.tool_calls}/{a.max_tool_calls_per_day ?? '∞'} calls
+                {:else}–{/if}
+              </td>
               <td><span class="tag" class:ok={a.status === 'active'} class:warn={a.status === 'paused'}>{a.status}</span></td>
               <td>{formatTimestamp(a.created_at)}</td>
               <td class="row-actions">
@@ -353,7 +386,7 @@
               </td>
             </tr>
           {:else}
-            <tr><td colspan="7" class="empty">No agents yet.</td></tr>
+            <tr><td colspan="8" class="empty">No agents yet.</td></tr>
           {/each}
         </tbody>
       </table>

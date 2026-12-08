@@ -18,7 +18,9 @@
     "build:mock": "VITE_OCHNA_MOCK=1 vite build",
     "smoke": "OCHNA_BUILD_DIR=build-mock VITE_OCHNA_MOCK=1 vite build && node e2e/smoke.mjs",
     "smoke:real": "OCHNA_BUILD_DIR=build-real VITE_OCHNA_URL=\"$OCHNA_URL\" vite build && node e2e/real.mjs",
-    "smoke:real:boot": "bash e2e/run-real.sh"
+    "smoke:real:boot": "bash e2e/run-real.sh",
+    "smoke:gate3": "OCHNA_BUILD_DIR=build-mock VITE_OCHNA_MOCK=1 vite build && GATE3_MODE=mock node e2e/gate3.mjs",
+    "smoke:gate3:real": "OCHNA_BUILD_DIR=build-real VITE_OCHNA_URL=\"$OCHNA_URL\" vite build && GATE3_MODE=real node e2e/gate3.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

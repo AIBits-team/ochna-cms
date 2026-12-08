@@ -215,6 +215,9 @@ impl From<ChangeSetError> for ApiError {
             }
             ChangeSetError::NotFound(m) => ApiError::http(StatusCode::NOT_FOUND, code, m),
             ChangeSetError::Forbidden(m) => ApiError::http(StatusCode::FORBIDDEN, code, m),
+            ChangeSetError::ApprovalDenied { message, .. } => {
+                ApiError::http(StatusCode::FORBIDDEN, code, message)
+            }
             ChangeSetError::InvalidState(m) => ApiError::http(StatusCode::CONFLICT, code, m),
             ChangeSetError::Conflict { message, plan } => {
                 ApiError::http(StatusCode::CONFLICT, code, message)

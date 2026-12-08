@@ -6,6 +6,7 @@
 //! requests, [`openapi`] renders the live API description.
 
 pub mod audit;
+pub mod budget;
 pub mod changesets;
 pub mod config;
 pub mod enforce;

@@ -90,8 +90,9 @@ admin SPA. Owner self-service (an app user managing their own agents) is left fo
   correct, fail-closed outcome.
 - `$CURRENT_USER` resolves to the owner, so per-owner row rules apply to the owner's agents;
   rules that must distinguish agents need a future `$CURRENT_AGENT` variable.
-- Budgets are stored but not enforced; enforcement (and a run/usage ledger) is follow-up
-  work, as are owner self-service, per-agent IP restrictions and rotating tokens.
+- Budgets are stored but not enforced (since ADR-015 `max_runs_per_day` counts proposals and a new
+  `max_tool_calls_per_day` counts MCP tool calls; both are enforced, `max_tokens_per_day` still is not); a
+  usage history is follow-up work, as are owner self-service, per-agent IP restrictions and rotating tokens.
 
 ## Alternatives considered
 

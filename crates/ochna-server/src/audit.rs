@@ -47,6 +47,14 @@ pub struct ItemWrite<'a> {
     pub full: HashMap<String, Record>,
     /// The change set the write belongs to, if any.
     pub change_set: Option<Uuid>,
+    /// Record the write as this actor instead of `who` (the scheduler acts as
+    /// the system).
+    pub actor: Option<Actor>,
+    /// A content workflow step (`item.publish`, `item.unpublish`,
+    /// `item.schedule`): recorded under this action instead of `item.update`,
+    /// with the item's new status in the summary. The revision is the usual
+    /// full snapshot plus the delta against the previous revision.
+    pub workflow: Option<&'static str>,
 }
 
 /// Record `w` on `conn` (the write's transaction for typed collections, a
@@ -59,11 +67,12 @@ pub async fn record_items(
     if w.ids.is_empty() {
         return Ok(());
     }
-    let action = match w.action {
-        Action::Create => actions::ITEM_CREATE,
-        Action::Update => actions::ITEM_UPDATE,
-        Action::Delete => actions::ITEM_DELETE,
-        Action::Read => return Ok(()),
+    let action = match (w.workflow, w.action) {
+        (Some(wf), _) => wf,
+        (None, Action::Create) => actions::ITEM_CREATE,
+        (None, Action::Update) => actions::ITEM_UPDATE,
+        (None, Action::Delete) => actions::ITEM_DELETE,
+        (None, Action::Read | Action::Publish) => return Ok(()),
     };
     let keys: Vec<String> = w.ids.iter().map(Uuid::to_string).collect();
 
@@ -77,7 +86,7 @@ pub async fn record_items(
         HashMap::new()
     };
 
-    let actor = Actor::from_accountability(w.who);
+    let actor = w.actor.unwrap_or_else(|| Actor::from_accountability(w.who));
     let bulk = keys.len();
     let mut entries = Vec::with_capacity(bulk);
     for key in keys {
@@ -100,6 +109,15 @@ pub async fn record_items(
         }
         if bulk > 1 {
             summary["bulk"] = json!(bulk);
+        }
+        if w.workflow.is_some()
+            && let Some(row) = full.get(&key)
+        {
+            for f in ochna_schema::workflow::FIELDS {
+                if let Some(v) = row.get(f) {
+                    summary[f] = v.clone();
+                }
+            }
         }
         let activity = ActivityRecord::new(actor, action)
             .item(w.collection, key.clone())

@@ -14,6 +14,7 @@ use crate::{
     ddl,
     field::{FieldDef, FieldType},
     model::CollectionDef,
+    workflow,
 };
 
 /// How disruptive a migration step is. Ordered: `Instant < Rewrite < Destructive`.
@@ -357,6 +358,9 @@ fn diff_typed(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Resul
                     OpClass::Instant,
                 );
             }
+            if new.has_workflow() {
+                plan.push(status_index(&table), OpClass::Instant);
+            }
         }
         (Some(old), None) => plan.push(
             Operation::DropTable {
@@ -371,6 +375,9 @@ fn diff_typed(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Resul
                 ));
             }
             diff_fields(&mut plan, old, new)?;
+            if !old.has_workflow() && new.has_workflow() {
+                enable_workflow(&mut plan, &new.table_name());
+            }
             if old.description != new.description || old.agent_hint != new.agent_hint {
                 plan.push(
                     Operation::SetAnnotations {
@@ -385,6 +392,41 @@ fn diff_typed(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Resul
         }
     }
     Ok(plan)
+}
+
+/// The index that serves "only published items" reads.
+fn status_index(table: &str) -> Operation {
+    Operation::AddIndex {
+        table: table.to_string(),
+        column: workflow::STATUS.to_string(),
+        unique: false,
+    }
+}
+
+/// Turning the workflow on for an existing collection: the items that are
+/// already there stay visible, so the `status` column is added with the
+/// default `published` and only afterwards switched to the default `draft`
+/// that new items get. Every step is metadata-only (a constant default is not
+/// a table rewrite on PostgreSQL 11+); the index on an existing table is a
+/// `rewrite` step because it scans the rows.
+fn enable_workflow(plan: &mut Plan, table: &str) {
+    for op in &mut plan.operations {
+        if let Operation::AddColumn { field, .. } = &mut op.operation
+            && field.name == workflow::STATUS
+        {
+            field.default = Some(Value::String(workflow::PUBLISHED.into()));
+        }
+    }
+    plan.push(
+        Operation::SetDefault {
+            table: table.to_string(),
+            column: workflow::STATUS.to_string(),
+            field_type: FieldType::String,
+            default: Some(Value::String(workflow::DRAFT.into())),
+        },
+        OpClass::Instant,
+    );
+    plan.push(status_index(table), OpClass::Rewrite);
 }
 
 fn diff_fields(plan: &mut Plan, old: &CollectionDef, new: &CollectionDef) -> Result<()> {

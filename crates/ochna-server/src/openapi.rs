@@ -643,7 +643,7 @@ fn change_set_paths(paths: &mut Map<String, Value>) {
         "/change-sets".into(),
         json!({
             "get": {
-                "operationId": "listChangeSets", "summary": "List change sets (administrators see all, others their own), newest first", "tags": ["change-sets"],
+                "operationId": "listChangeSets", "summary": "List change sets (administrators and designated approvers see all, others their own), newest first", "tags": ["change-sets"],
                 "parameters": [
                     { "name": "status", "in": "query", "schema": { "type": "string",
                         "enum": ["proposed", "approved", "applied", "rejected", "failed", "undone", "superseded"] } },
@@ -690,6 +690,23 @@ fn change_set_paths(paths: &mut Map<String, Value>) {
         } }),
     );
     paths.insert(
+        "/change-sets/{id}/activity".into(),
+        json!({ "get": {
+            "operationId": "getChangeSetActivity",
+            "summary": "The activity trail of a change set (lifecycle, schema changes, item writes); item write summaries are left out for non-administrators",
+            "tags": ["change-sets"],
+            "parameters": id_param,
+            "responses": {
+                "200": { "description": "activity entries, oldest first", "content": json_content(json!({
+                    "type": "object",
+                    "properties": { "data": { "type": "array", "items": schema_ref("Activity") } },
+                    "required": ["data"],
+                })) },
+                "404": error_response("not found or not visible"),
+            },
+        } }),
+    );
+    paths.insert(
         "/change-sets/{id}/plan".into(),
         json!({ "post": {
             "operationId": "planChangeSet", "summary": "Re-plan a proposed change set against the current schema and permissions", "tags": ["change-sets"],
@@ -711,12 +728,12 @@ fn change_set_paths(paths: &mut Map<String, Value>) {
         "/change-sets/{id}/approve".into(),
         json!({ "post": {
             "operationId": "approveChangeSet",
-            "summary": "Approve and apply in one transaction, with the author's permissions (administrators only)",
+            "summary": "Approve and apply in one transaction, with the author's permissions (administrators, or designated approvers whose role's approve_change_sets covers the risk class; never an agent, never one's own proposal)",
             "tags": ["change-sets"],
             "parameters": id_param,
             "responses": {
                 "200": set_ok("applied"),
-                "403": error_response("administrator access is required"),
+                "403": error_response("not an approver (forbidden), the risk class is above the role's ability (approval_level_too_low) or the caller proposed it (separation_of_duties)"),
                 "409": error_response("not proposed, or the schema moved and the plan changed (details.plan holds the new plan)"),
                 "422": error_response("applying failed and was rolled back; the set is now failed"),
                 "501": error_response("an operation kind that cannot be applied yet (permission), or a publish operation on a collection without a content workflow"),
@@ -796,6 +813,13 @@ fn agent_paths(paths: &mut Map<String, Value>) {
                     ("422", error_response("invalid input")),
                 ]) },
         }),
+    );
+    paths.insert(
+        "/agents/mine".into(),
+        json!({ "get": { "operationId": "listMyAgents",
+            "summary": "The caller's own agents with today's usage (any signed-in person; not for agent tokens)",
+            "tags": ["agents"],
+            "responses": responses(vec![("200", many("agents", "Agent"))]) } }),
     );
     paths.insert(
         "/agents/{id}".into(),
@@ -880,8 +904,15 @@ fn agent_schemas(schemas: &mut Map<String, Value>) {
                 "status": { "type": "string", "enum": ["active", "paused"] },
                 "autonomy_level": autonomy,
                 "cap_role_id": nullable_uuid,
-                "max_runs_per_day": { "type": ["integer", "null"] },
-                "max_tokens_per_day": { "type": ["integer", "null"], "format": "int64" },
+                "max_runs_per_day": { "type": ["integer", "null"], "description": "change set proposals per UTC day (enforced)" },
+                "max_tokens_per_day": { "type": ["integer", "null"], "format": "int64", "description": "stored only: Ochna cannot see model tokens" },
+                "max_tool_calls_per_day": { "type": ["integer", "null"], "description": "MCP tool calls per UTC day (enforced)" },
+                "usage": { "type": "object", "description": "today's counters (UTC day)", "properties": {
+                    "day": { "type": "string", "format": "date" },
+                    "resets_at": { "type": "string", "format": "date-time" },
+                    "proposals": { "type": "integer" }, "tool_calls": { "type": "integer" },
+                    "proposals_denied": { "type": "integer" }, "tool_calls_denied": { "type": "integer" },
+                } },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" },
             },
@@ -900,6 +931,7 @@ fn agent_schemas(schemas: &mut Map<String, Value>) {
                 "cap_role_id": nullable_uuid,
                 "max_runs_per_day": { "type": ["integer", "null"] },
                 "max_tokens_per_day": { "type": ["integer", "null"] },
+                "max_tool_calls_per_day": { "type": ["integer", "null"] },
             },
             "required": ["name"], "additionalProperties": false,
         }),
@@ -916,6 +948,7 @@ fn agent_schemas(schemas: &mut Map<String, Value>) {
                 "cap_role_id": nullable_uuid,
                 "max_runs_per_day": { "type": ["integer", "null"] },
                 "max_tokens_per_day": { "type": ["integer", "null"] },
+                "max_tool_calls_per_day": { "type": ["integer", "null"] },
             },
             "minProperties": 1, "additionalProperties": false,
         }),
@@ -1033,6 +1066,8 @@ fn fixed_schemas(schemas: &mut Map<String, Value>) {
                 } },
                 "admin": { "type": "boolean" },
                 "app_access": { "type": "boolean" },
+                "approve_change_sets": { "type": "string", "enum": ["none", "instant", "rewrite", "destructive"],
+                    "description": "the highest risk class of change set the caller may approve (administrators: destructive, and permission changes)" },
                 "agent": { "type": "object", "description": "present for agent tokens",
                     "properties": {
                         "id": { "type": "string", "format": "uuid" },
@@ -1041,7 +1076,7 @@ fn fixed_schemas(schemas: &mut Map<String, Value>) {
                         "cap_role_id": { "type": ["string", "null"], "format": "uuid" },
                     } },
             },
-            "required": ["id", "email", "role", "admin", "app_access"],
+            "required": ["id", "email", "role", "admin", "app_access", "approve_change_sets"],
         }),
     );
     schemas.insert(
@@ -1311,7 +1346,9 @@ mod tests {
         assert!(doc["paths"]["/items/article/{id}/revisions"]["get"].is_object());
         for p in [
             "/agents",
+            "/agents/mine",
             "/agents/{id}",
+            "/change-sets/{id}/activity",
             "/agents/{id}/tokens",
             "/agents/{id}/tokens/{tid}",
             "/agents/{id}/pause",

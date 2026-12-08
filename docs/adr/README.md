@@ -20,6 +20,7 @@ supersedes an earlier one rather than rewriting it.
 | [012](012-change-sets.md) | Change sets: every agent write is planned, decided, applied in one transaction and undoable | Proposed |
 | [013](013-content-workflow.md) | Content workflow: opt-in draft/publish status, a `publish` permission and scheduled publishing | Proposed |
 | [014](014-omni-publishing.md) | Omnichannel publishing: channels, posts, deliveries, at-least-once with idempotency | Proposed |
+| [015](015-change-set-approvers-and-agent-budgets.md) | Change set approvers who are not administrators, and enforced agent budgets | Proposed |
 | [016](016-resilience.md) | Resilience: schema freshness lease, readiness semantics, 503 for an unavailable database, flex isolation, request timeout | Proposed |
 
 Start a new ADR by copying [template.md](template.md) to the next free number. See

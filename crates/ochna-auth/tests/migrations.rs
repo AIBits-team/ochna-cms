@@ -24,6 +24,7 @@ async fn creates_all_tables_and_is_idempotent() {
         tables(&pool).await,
         [
             "ochna_agent_tokens",
+            "ochna_agent_usage",
             "ochna_agents",
             "ochna_api_tokens",
             "ochna_auth_migrations",

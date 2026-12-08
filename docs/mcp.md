@@ -101,8 +101,8 @@ the REST API would answer, so `forbidden`, `not_found`, `invalid_filter`, `unkno
 | `get_item` | `collection`, `id`, `fields?` | `{item}`; `not_found` if it does not exist or the caller's row filter hides it. |
 | `count_items` | `collection`, `filter?` | `{count}`. |
 | `propose_changes` | `title`, `reason?`, `ops` (change set operations, [change-sets.md](change-sets.md#operations)) | `{id, status, risk, applied, decision, next_step, plan, change_set}`; `plan.ops[]` has per operation `class`, `affected_rows`, `permission` (`allowed`, `reason`, `needs_approver`), `error`, `warnings`, `reversible` and the planner steps (without SQL). |
-| `get_change_set` | `id` | One of the caller's change sets: `{change_set, decision, plan, next_step}`; `not_found` for other people's sets. |
-| `list_change_sets` | `status?` (`proposed`, `applied`, `rejected`, `failed`, `undone`), `limit?` (1 to 100, default 20) | The caller's change sets, newest first (for a person: also their agents'). |
+| `get_change_set` | `id` | One change set the caller may see (their own, or any for administrators and designated approvers): `{change_set, decision, plan, next_step}`; `not_found` otherwise. |
+| `list_change_sets` | `status?` (`proposed`, `applied`, `rejected`, `failed`, `undone`), `limit?` (1 to 100, default 20) | The caller's change sets, newest first (for a person: also their agents'; administrators and designated approvers, [ADR-015](adr/015-change-set-approvers-and-agent-budgets.md), see all). |
 
 The filter is the REST filter language, for example `{"_and": [{"status": {"_eq": "published"}}, {"views": {"_gte":
 10}}]}`. `describe_collection` lists the operators per field.
@@ -190,6 +190,53 @@ The tool description tells the model these rules, and to report a change as done
   "ops": [{"kind": "schema", "action": "create_collection", "name": "products",
            "fields": [{"name": "name", "type": "string", "nullable": false}, {"name": "price", "type": "decimal"}]}]}}
 ```
+
+## Agent budgets
+
+An agent can have daily budgets (UTC day, reset at 00:00 UTC; [ADR-015](adr/015-change-set-approvers-and-agent-budgets.md)):
+
+| Field of the agent | Counted | Enforced |
+| ------------------ | ------- | -------- |
+| `max_runs_per_day` | change set proposals (`propose_changes`, `POST /change-sets`, an undo by the agent); refused ones count | yes |
+| `max_tool_calls_per_day` | MCP `tools/call` requests of any tool | yes |
+| `max_tokens_per_day` | model tokens | no (Ochna cannot see them; stored only) |
+
+`null` is unlimited, `0` refuses everything. A spent budget answers `429 agent_budget_exceeded` over REST and the same
+error as a tool result (`isError`, `error.status` 429) over MCP, with `details: {budget, limit, used, resets_at,
+retry_after}`; an agent should stop and tell the user. The first refusal of a day (and every 100th) is in the activity
+log as `agent.budget_exceeded`. Counters are atomic in PostgreSQL, so the limit is exact across nodes. Today's usage is in
+`GET /agents` and `GET /agents/{id}` (`usage`) for administrators and in `GET /agents/mine` for the owner.
+
+## Manual run with Claude Code
+
+An end-to-end walkthrough of the Phase 3 exit gate with a real agent. Not automated (it needs a live model); the CI test
+for the same flow uses a scripted agent.
+
+1. **Prepare people.** As an administrator, give someone the *reviewer* ability (admin app > Roles > `Approve change sets`
+   = `instant` or higher, or `PATCH /roles/{id}` with `{"approve_change_sets": "instant"}`) and create the Editor who will
+   talk to the agent. Keep the two different people: an approver cannot approve their own agent's changes.
+2. **Create the agent** (admin app > Agents, or `POST /agents`): owner = the Editor, `autonomy_level` `draft` or `edit`,
+   optionally a cap role and budgets (`max_runs_per_day`, `max_tool_calls_per_day`).
+3. **Mint a token:** `curl -X POST $API/agents/$AGENT_ID/tokens -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type:
+   application/json' -d '{"name":"claude-code"}'`; copy `data.token` (`ochna_agt_...`, shown once, 24 hours by default).
+4. **Connect Claude Code:**
+   ```sh
+   claude mcp add --transport http ochna $API/mcp --header "Authorization: Bearer $AGENT_TOKEN"
+   claude mcp list        # ochna should be connected; /mcp inside Claude Code lists the tools
+   ```
+5. **Ask for the change**, for example: "Using ochna, add a text field `subtitle` to the `article` collection. Propose it
+   as a change set and tell me its id." Claude Code calls `describe_schema` / `describe_collection`, then
+   `propose_changes`; the answer has `status: proposed` and the risk class `instant`. The agent must not claim the field
+   exists: only `applied: true` means it is live.
+6. **Review in the admin app** (signed in as the approver): Change sets > open the set, read the plain-language summary,
+   check the schema preview, **Approve**. The field is then in the content form and in REST/GraphQL/SOAP with no restart.
+   Ask Claude Code `get_change_set` to confirm `status: applied`.
+7. **Undo** from the same screen (the *Undo* button; dropping the field needs an administrator or a `destructive`
+   approver).
+
+The admin app's Agent panel (Agent panel in the menu) offers the same conversation without a terminal: it shows your
+agents and budgets, sends the request through a pluggable runner and links the resulting change set to the review screen
+(see [admin/README.md](../admin/README.md#agent-panel)).
 
 ## What is not there yet
 

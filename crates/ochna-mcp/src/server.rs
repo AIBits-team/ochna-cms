@@ -77,6 +77,9 @@ impl OchnaMcp {
         name: &str,
         args: Option<rmcp::model::JsonObject>,
     ) -> Result<Value, ToolError> {
+        if self.tools.iter().any(|t| t.name == name) {
+            self.backend.before_tool(who, name).await?;
+        }
         match name {
             tools::DESCRIBE_SCHEMA => {
                 let _: tools::NoArgs = tools::parse_args(name, args)?;

@@ -1,6 +1,6 @@
 /** Demo data of the mock backend: schema, roles, permissions, users and items. */
-import { MOCK_CREDENTIALS } from './credentials';
-import type { Collection, Item, Permission } from '../api/types';
+import { MOCK_AGENT, MOCK_CREDENTIALS } from './credentials';
+import type { Agent, ApprovalLevel, Collection, Item, Permission } from '../api/types';
 
 export interface MockRole {
   id: string;
@@ -9,6 +9,8 @@ export interface MockRole {
   admin_access: boolean;
   app_access: boolean;
   is_system: boolean;
+  /** The highest risk class of change set this role may approve (ADR-015). */
+  approve_change_sets: ApprovalLevel;
   created_at: string;
   updated_at: string;
 }
@@ -32,9 +34,11 @@ export interface SeedData {
   roles: MockRole[];
   permissions: Record<string, Permission[]>;
   users: MockAccount[];
+  agents: Agent[];
+  agentTokens: Array<{ agent_id: string; secret: string }>;
 }
 
-export { MOCK_CREDENTIALS } from './credentials';
+export { MOCK_CREDENTIALS, MOCK_AGENT } from './credentials';
 
 const T0 = '2026-01-01T09:00:00.000Z';
 
@@ -42,6 +46,9 @@ export const ADMIN_ROLE_ID = '00000000-0000-4000-8000-0000000000a1';
 export const EDITOR_ROLE_ID = '00000000-0000-4000-8000-0000000000e1';
 export const ADMIN_USER_ID = '00000000-0000-4000-8000-0000000000b1';
 export const EDITOR_USER_ID = '00000000-0000-4000-8000-0000000000b2';
+export const REVIEWER_ROLE_ID = '00000000-0000-4000-8000-0000000000e2';
+export const REVIEWER_USER_ID = '00000000-0000-4000-8000-0000000000b3';
+export const DEMO_AGENT_ID = '00000000-0000-4000-8000-0000000000c1';
 
 /** A deterministic uuid for seeded rows. */
 const seedId = (prefix: number, n: number) =>
@@ -56,7 +63,7 @@ const f = (
   def: unknown = null
 ) => ({ id: seedId(0xf1e1d, n), name, type, nullable, unique, default: def });
 
-export function buildSeed(opts: { items?: boolean } = {}): SeedData {
+export function buildSeed(opts: { items?: boolean; demoAgent?: boolean } = {}): SeedData {
   const collections: Collection[] = [
     {
       id: seedId(0xc011, 1),
@@ -113,8 +120,9 @@ export function buildSeed(opts: { items?: boolean } = {}): SeedData {
   }
 
   const roles: MockRole[] = [
-    { id: ADMIN_ROLE_ID, name: 'Administrator', description: 'Full access to everything', admin_access: true, app_access: true, is_system: true, created_at: T0, updated_at: T0 },
-    { id: EDITOR_ROLE_ID, name: 'Editor', description: 'Writes and edits articles', admin_access: false, app_access: true, is_system: false, created_at: T0, updated_at: T0 }
+    { id: ADMIN_ROLE_ID, name: 'Administrator', description: 'Full access to everything', admin_access: true, app_access: true, is_system: true, approve_change_sets: 'destructive', created_at: T0, updated_at: T0 },
+    { id: EDITOR_ROLE_ID, name: 'Editor', description: 'Writes and edits articles', admin_access: false, app_access: true, is_system: false, approve_change_sets: 'none', created_at: T0, updated_at: T0 },
+    { id: REVIEWER_ROLE_ID, name: 'Reviewer', description: 'Reviews and approves change sets, but is not an administrator', admin_access: false, app_access: true, is_system: false, approve_change_sets: 'destructive', created_at: T0, updated_at: T0 }
   ];
 
   const none = { validation: null, presets: null };
@@ -140,6 +148,10 @@ export function buildSeed(opts: { items?: boolean } = {}): SeedData {
       },
       { collection: 'tags', action: 'read', fields: null, filter: null, ...none }
     ],
+    [REVIEWER_ROLE_ID]: [
+      { collection: 'articles', action: 'read', fields: null, filter: null, ...none },
+      { collection: 'tags', action: 'read', fields: null, filter: null, ...none }
+    ],
     public: [
       {
         collection: 'articles',
@@ -153,8 +165,29 @@ export function buildSeed(opts: { items?: boolean } = {}): SeedData {
 
   const users: MockAccount[] = [
     { id: ADMIN_USER_ID, email: MOCK_CREDENTIALS.admin.email, password: MOCK_CREDENTIALS.admin.password, first_name: 'Ada', last_name: 'Admin', status: 'active', role_id: ADMIN_ROLE_ID, created_at: T0, updated_at: T0, last_login_at: null },
-    { id: EDITOR_USER_ID, email: MOCK_CREDENTIALS.editor.email, password: MOCK_CREDENTIALS.editor.password, first_name: 'Eli', last_name: 'Editor', status: 'active', role_id: EDITOR_ROLE_ID, created_at: T0, updated_at: T0, last_login_at: null }
+    { id: EDITOR_USER_ID, email: MOCK_CREDENTIALS.editor.email, password: MOCK_CREDENTIALS.editor.password, first_name: 'Eli', last_name: 'Editor', status: 'active', role_id: EDITOR_ROLE_ID, created_at: T0, updated_at: T0, last_login_at: null },
+    { id: REVIEWER_USER_ID, email: MOCK_CREDENTIALS.reviewer.email, password: MOCK_CREDENTIALS.reviewer.password, first_name: 'Rae', last_name: 'Reviewer', status: 'active', role_id: REVIEWER_ROLE_ID, created_at: T0, updated_at: T0, last_login_at: null }
   ];
 
-  return { collections, items, roles, permissions, users };
+  const agents: Agent[] = [];
+  const agentTokens: SeedData['agentTokens'] = [];
+  if (opts.demoAgent) {
+    agents.push({
+      id: DEMO_AGENT_ID,
+      name: MOCK_AGENT.name,
+      description: 'Demo agent of the editor: proposes changes, a reviewer approves them',
+      owner_user_id: EDITOR_USER_ID,
+      status: 'active',
+      autonomy_level: 'draft',
+      cap_role_id: null,
+      max_runs_per_day: 20,
+      max_tokens_per_day: null,
+      max_tool_calls_per_day: 200,
+      created_at: T0,
+      updated_at: T0
+    });
+    agentTokens.push({ agent_id: DEMO_AGENT_ID, secret: MOCK_AGENT.token });
+  }
+
+  return { collections, items, roles, permissions, users, agents, agentTokens };
 }

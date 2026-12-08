@@ -45,6 +45,12 @@ export async function mockCredentials(): Promise<(typeof import('../mock/credent
   return (await import('../mock/credentials')).MOCK_CREDENTIALS;
 }
 
+/** Mock mode only: the demo agent's fixed token (a real one is shown once when an administrator mints it). */
+export async function mockAgentToken(): Promise<string | null> {
+  if (!isMock || !(import.meta.env.VITE_OCHNA_MOCK === '1' || import.meta.env.DEV)) return null;
+  return (await import('../mock/credentials')).MOCK_AGENT.token;
+}
+
 /** Mock mode only: bump the fake schema version as if someone else changed it. */
 export async function simulateRemoteChange(): Promise<void> {
   if (isMock && loadMock) (await loadMock()).simulateRemoteChange();
@@ -54,6 +60,15 @@ export async function simulateRemoteChange(): Promise<void> {
 export async function expireMockAccessTokens(): Promise<void> {
   if (isMock && loadMock) (await loadMock()).expireAccessTokens();
 }
+
+/**
+ * Where the agent panel reaches the MCP endpoint (`docs/mcp.md`) and how: the fake backend in mock mode,
+ * otherwise the browser's fetch against the server's `/mcp`.
+ */
+export const mcpEndpoint: { url: string; fetch: FetchLike | undefined } = {
+  url: `${isMock ? 'http://mock.ochna.invalid' : baseUrl}/mcp`,
+  fetch: mockFetch
+};
 
 /** The app-wide client: real backend, or the in-memory fake in mock mode. */
 export const api = createClient({

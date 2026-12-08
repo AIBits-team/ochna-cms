@@ -37,6 +37,6 @@ pub use ochna_auth::AutonomyLevel;
 pub use op::{ChangeOp, CollectionPatchJson, FieldPatchJson, OpKind, SchemaOp};
 pub use plan::{Decision, OpPlan, PermissionVerdict, PlanReport, StepPreview, decide};
 pub use service::{
-    ChangeSetService, ListFilter, MAX_OPS, MAX_REASON_CHARS, MAX_TITLE_CHARS, MAX_UNDO_OPS,
-    is_author,
+    Abilities, Ability, ChangeSetService, ListFilter, MAX_OPS, MAX_REASON_CHARS, MAX_TITLE_CHARS,
+    MAX_UNDO_OPS, abilities, check_approval, is_author, level_of,
 };

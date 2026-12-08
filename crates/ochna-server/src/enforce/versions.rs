@@ -919,7 +919,8 @@ async fn resolve_ids(
     let mut op = ReadOp::new(collection);
     op.filter = Some(target_filter(target)?);
     op.fields = Some(vec![FieldSelector::field("id")]);
-    op.limit = ochna_query::MAX_BATCH as u32 + 1;
+    op.limit = ochna_query::MAX_LIMIT;
+    op.total_count = true;
     let scope = Scope {
         filter: cx.scope.filter.clone(),
         ..Scope::default()
@@ -935,7 +936,7 @@ async fn resolve_ids(
         )
         .await
         .map_err(ApiError::Query)?;
-    if out.rows.len() > ochna_query::MAX_BATCH {
+    if out.total_count.unwrap_or(0) > ochna_query::MAX_BATCH as u64 {
         return Err(ApiError::Query(QueryError::LimitExceeded(format!(
             "a collection with a content workflow handles at most {} items per request",
             ochna_query::MAX_BATCH

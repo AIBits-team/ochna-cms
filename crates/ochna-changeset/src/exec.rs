@@ -205,7 +205,7 @@ impl Executor<'_> {
                         savepoint(conn, "RELEASE SAVEPOINT").await?;
                     }
                     plan.reversible = inverse.is_some();
-                    if inverse.is_none() {
+                    if inverse.is_none() && plan.warnings.is_empty() {
                         plan.warnings.push(format!(
                             "irreversible: more than {MAX_INVERSE_ROWS} rows would have to be kept to undo this"
                         ));
@@ -406,6 +406,18 @@ impl Executor<'_> {
                 key,
                 unpublish,
             } => {
+                // Publishing an item that is already published applies its
+                // pending draft version (ADR-017), which has no inverse here.
+                let status = read_row(
+                    conn,
+                    snapshot,
+                    collection,
+                    *key,
+                    Some(&["status".to_string()]),
+                )
+                .await?
+                .and_then(|r| r.get("status").and_then(Json::as_str).map(str::to_string));
+                let publishes_a_draft = !*unpublish && status.as_deref() == Some("published");
                 let rows = self
                     .gate
                     .write(
@@ -434,6 +446,13 @@ impl Executor<'_> {
                     ));
                 }
                 plan.affected_rows = rows.len() as u64;
+                if publishes_a_draft {
+                    plan.warnings.push(
+                        "irreversible: this publishes the pending draft version of an item that is already published; the previous published content is in its revisions"
+                            .to_string(),
+                    );
+                    return Ok((None, false));
+                }
                 // Undo goes back to the other state (an unpublish to
                 // `archived` is not expressible here, so it undoes to draft).
                 Ok((

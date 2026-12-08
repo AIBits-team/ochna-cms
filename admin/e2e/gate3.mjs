@@ -143,7 +143,8 @@ const nav = (name) => page.locator('nav[aria-label=Main]').getByRole('link', { n
 const text = (testid) => page.getByTestId(testid).innerText();
 
 async function signIn({ email, password }) {
-  await page.goto(`${origin}/login`);
+  // The fake backend lives in the page: a reload would reset it, so after a sign-out stay in the app.
+  if (!new URL(page.url(), 'http://x').pathname.startsWith('/login') || page.url() === 'about:blank') await page.goto(`${origin}/login`);
   await page.getByLabel('Email').fill(email);
   await page.getByLabel('Password').fill(password);
   await page.getByTestId('login-submit').click();
@@ -241,6 +242,7 @@ await step('the Editor gives the agent token and asks for a subtitle field', asy
   await page.getByTestId('agent-message').fill('Please add a new text field called subtitle to articles');
   await page.getByTestId('send').click();
   await page.getByTestId('proposal').waitFor();
+  await page.waitForFunction(() => /Waiting for approval/.test(document.querySelector('[data-testid=proposal]')?.textContent ?? ''));
   const reply = await text('agent-reply');
   expect(/proposed adding the field "subtitle"/.test(reply) && /not live yet/.test(reply), `agent reply: ${reply}`);
   const proposal = await text('proposal');
@@ -375,9 +377,9 @@ await step('after the undo the content form has no subtitle and REST agrees', as
 
 await step('responsive: the review screen and the agent panel fit a phone', async () => {
   await page.setViewportSize({ width: 390, height: 800 });
-  await nav('Change sets').or(page.getByRole('button', { name: 'Menu' })).first().click().catch(() => {});
-  await page.getByRole('button', { name: 'Menu' }).click().catch(() => {});
-  await nav('Change sets').click().catch(() => {});
+  await page.getByRole('button', { name: 'Menu' }).click();
+  await nav('Change sets').click();
+  await page.getByTestId('list-empty').or(page.getByTestId('change-set-row').first()).waitFor();
   await page.getByTestId('change-set-row').first().waitFor();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow <= 1, `the list overflows the phone screen by ${overflow}px`);

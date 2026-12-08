@@ -12,6 +12,8 @@
 
   const id = $derived(page.params.id ?? '');
   const POLL_MS = 3000;
+  // A plain copy of the id: the derived value is inert once the route is left, and these functions outlive it.
+  let current = '';
 
   let set = $state<ChangeSet | null>(null);
   let trail = $state<ChangeSetActivity[]>([]);
@@ -33,7 +35,7 @@
   async function loadTrail(target: string) {
     try {
       const t = await api.getChangeSetActivity(target);
-      if (target === id) {
+      if (target === current) {
         trail = t;
         trailError = null;
       }
@@ -43,17 +45,17 @@
   }
 
   async function load(quiet = false) {
-    const target = id;
+    const target = current;
     if (!quiet) loading = true;
     try {
       const s = await api.getChangeSet(target);
-      if (target !== id) return;
+      if (target !== current) return;
       const changed = !set || set.status !== s.status || set.id !== s.id;
       set = s;
       error = null;
       if (changed || !quiet) await loadTrail(target);
     } catch (e) {
-      if (target !== id) return;
+      if (target !== current) return;
       // Keep showing what we have when only a background refresh fails.
       if (!quiet || !set) error = { status: e instanceof ApiError ? e.status : null, message: describeError(e) };
     } finally {
@@ -62,7 +64,7 @@
   }
 
   $effect(() => {
-    void id;
+    current = id;
     set = null;
     trail = [];
     notice = null;
@@ -94,33 +96,36 @@
   }
 
   async function approve() {
-    const done = await run('approve', () => api.approveChangeSet(id));
+    const target = current;
+    const done = await run('approve', () => api.approveChangeSet(target));
     if (!done) return;
     set = done;
     notice = { text: done.status === 'applied' ? 'Approved and applied: the change is live.' : `Approved. The change set is now ${done.status}.` };
-    await loadTrail(id);
+    await loadTrail(target);
     void live.refresh();
   }
 
   async function reject() {
-    const done = await run('reject', () => api.rejectChangeSet(id, rejectNote));
+    const target = current;
+    const done = await run('reject', () => api.rejectChangeSet(target, rejectNote));
     rejecting = false;
     if (!done) return;
     set = done;
     rejectNote = '';
     notice = { text: 'Rejected: nothing was changed.' };
-    await loadTrail(id);
+    await loadTrail(target);
   }
 
   async function undo() {
-    const done = await run('undo', () => api.undoChangeSet(id));
+    const target = current;
+    const done = await run('undo', () => api.undoChangeSet(target));
     undoing = false;
     if (!done) return;
     notice = done.applied
       ? { text: 'Undone: the change was taken back.' }
       : { text: 'The undo was proposed. It waits for someone who may approve it.', href: `/change-sets/${done.change_set.id}`, link: 'Review the undo' };
     await load(true);
-    await loadTrail(id);
+    await loadTrail(target);
     void live.refresh();
   }
 

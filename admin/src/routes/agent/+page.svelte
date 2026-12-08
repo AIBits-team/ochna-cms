@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { ApiError, api, describeError, isMock, mcpEndpoint, mockAgentToken, type Agent, type ChangeSet } from '#lib/api/index.ts';
   import { loadAgentToken, looksLikeAgentToken, saveAgentToken } from '#lib/agent/connection.ts';
   import { McpClient, McpError } from '#lib/agent/mcp.ts';
@@ -49,9 +49,13 @@
   }
 
   // Each agent has its own token; the field follows the selection.
+  // Runs when another agent is selected only: typing in the token field must not reload the stored token.
   $effect(() => {
-    token = selectedId ? loadAgentToken(selectedId) : '';
-    tokenOpen = !!selectedId && !looksLikeAgentToken(token);
+    const stored = selectedId ? loadAgentToken(selectedId) : '';
+    untrack(() => {
+      token = stored;
+      tokenOpen = !!selectedId && !looksLikeAgentToken(stored);
+    });
   });
 
   onMount(() => {

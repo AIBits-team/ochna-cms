@@ -1,0 +1,25 @@
+[package]
+name = "ochna-chaos"
+description = "Chaos harness: three ochna-server processes, fault injection, a write ledger and a verifier (docs/resilience.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "ochna_chaos"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ochna-chaos"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "fs"] }
+
+[lints]
+workspace = true

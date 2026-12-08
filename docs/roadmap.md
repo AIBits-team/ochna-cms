@@ -100,7 +100,7 @@ branch and pull request:
 | Stream | Scope | State |
 | ------ | ----- | ----- |
 | Content workflows | Draft / published states for items, scheduled publish and unpublish, publish permission and approval, revisions integrated with the workflow (ADR-009). Closes the "drafts" and "publish operations" follow-ups of Phase 2.5. | Not started |
-| Omni publishing | `ochna-omni`: channel adapter trait, post scheduler with idempotency and rate limits, token vault, approvals; adapters for **Telegram**, **Facebook Page** and **Mastodon**. | Not started |
+| Omni publishing | `ochna-omni` ([ADR-014](adr/014-omni-publishing.md), [omni.md](omni.md)): channel adapter trait, post scheduler with idempotency and rate limits, token vault, approvals; adapters for **Telegram**, **Facebook Page** and **Mastodon**. | Done against local servers that implement each platform's documented contract (CI). **Not run against the real platforms**: the manual run with real accounts ([omni-runbook.md](omni-runbook.md)) is open. No admin screens yet (needs listed in omni.md); Telegram cannot prevent a duplicate after a lost answer (fails as `outcome_unknown` for a person to resolve). |
 | Agent panel and review | Change-set review screen and agent panel in the admin; approval by people who are not administrators; agent budgets enforced. Closes the Phase 2.5 follow-ups. | Not started |
 | Resilience | A chaos harness (multi-node, fault injection) with the scenarios and pass criteria below, run nightly in CI. | Not started |
 

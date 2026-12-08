@@ -125,6 +125,34 @@ startup. The largest accepted request body is `OCHNA_BODY_LIMIT_BYTES`.
 | `OCHNA_MCP_MAX_RESULT_BYTES` | `65536` | Most bytes of one serialised tool result (at least 1024). Larger results are cut (long strings first, then trailing items) and say so with `truncated` and `notes`. |
 | `OCHNA_MCP_MAX_VALUE_CHARS` | `4000` | Longest string value in a `search_items` result before it is cut (at least 64). |
 
+### Omnichannel publishing
+
+Publishing to Telegram, a Facebook Page and Mastodon (`/omni`, see [omni.md](omni.md) and
+[ADR-014](adr/014-omni-publishing.md)) is **off until `OCHNA_OMNI_SECRET_KEY` is set**; without it `/omni/*` answers
+`503 omni_disabled`. A value that is not valid stops the server at startup. Defaults are in
+`crates/ochna-omni/src/config.rs`. Credentials of channels are never logged or returned.
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `OCHNA_OMNI_SECRET_KEY` | unset (publishing off) | The key that encrypts stored channel credentials (ChaCha20-Poly1305): 32 random bytes as base64 (`openssl rand -base64 32`) or 64 hex digits. Lose it and the stored credentials cannot be read. |
+| `OCHNA_OMNI_SECRET_KEY_PREVIOUS` | empty | Comma-separated older keys that may still decrypt rows; at startup every row is re-encrypted with the current key, after which these can be removed (key rotation). |
+| `OCHNA_OMNI_ENABLED` | `true` | `false`/`0`/`no`/`off` turns the feature off even when a key is set. |
+| `OCHNA_OMNI_WORKER` | `true` | `false` serves the `/omni` routes on this node but does not run the delivery worker (some other node must). |
+| `OCHNA_OMNI_POLL_SECS` | `5` | How often an idle worker looks for due deliveries; a post being approved wakes workers at once (`LISTEN/NOTIFY`). |
+| `OCHNA_OMNI_LEASE_SECS` | `300` | How long a worker owns a delivery in state `sending`. After that the delivery is recovered as "outcome unknown". Keep it above `OCHNA_OMNI_REQUEST_TIMEOUT_SECS` plus the media download time. |
+| `OCHNA_OMNI_CONCURRENCY` | `4` | Deliveries this node sends at the same time (one per channel at most). |
+| `OCHNA_OMNI_MAX_ATTEMPTS` | `8` | Failed attempts before a delivery fails. Rate-limit answers and rejected credentials do not count. |
+| `OCHNA_OMNI_BACKOFF_BASE_SECS` | `30` | First retry delay; it doubles with each failure, with +-20 % jitter. |
+| `OCHNA_OMNI_BACKOFF_MAX_SECS` | `3600` | Longest retry delay (at least the base). |
+| `OCHNA_OMNI_MAX_AGE_SECS` | `86400` | A delivery that is still not sent this long after its scheduled time fails as `expired`. |
+| `OCHNA_OMNI_REQUEST_TIMEOUT_SECS` | `30` | Timeout of one call to a platform. |
+| `OCHNA_OMNI_RATE_PER_MINUTE` | per platform | Default messages per minute per channel when a channel sets none. |
+| `OCHNA_OMNI_MAX_MEDIA_BYTES` | `16777216` (16 MiB) | Largest image Ochna downloads to upload to Mastodon. |
+| `OCHNA_OMNI_TELEGRAM_API_BASE` | `https://api.telegram.org` | Bot API base URL (tests and local mocks). |
+| `OCHNA_OMNI_FACEBOOK_GRAPH_BASE` | `https://graph.facebook.com` | Graph API base URL. |
+| `OCHNA_OMNI_FACEBOOK_API_VERSION` | `v25.0` | Graph API version used in paths. |
+| `OCHNA_OMNI_ALLOW_INSECURE_URLS` | `false` | Allow `http://` and loopback/private addresses in the Mastodon instance URL and media URLs. For local mocks only; never in production (server-side request forgery). |
+
 ### Logging
 
 | Variable | Default | Meaning |

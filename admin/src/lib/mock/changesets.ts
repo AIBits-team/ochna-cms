@@ -158,10 +158,6 @@ export class ChangeSetEngine {
 
   /* ------------------------------------------------------------- plan */
 
-  #collection(name: string): Collection | undefined {
-    return this.host.collections().find((c) => c.name === name);
-  }
-
   #plan(c: Caller, ops: ChangeOp[], undo: boolean): ChangeSetPlan {
     // Dry run on a scratch copy of the schema: later operations see earlier ones.
     const scratch = new Map<string, Field[]>(this.host.collections().map((col) => [col.name, [...col.fields]]));

@@ -3,10 +3,12 @@
   import { page } from '$app/state';
   import {
     ApiError,
+    APPROVAL_LEVELS,
     PERMISSION_ACTIONS,
     PUBLIC_ROLE_ID,
     api,
     describeError,
+    type ApprovalLevel,
     type Permission,
     type PermissionAction,
     type Role
@@ -52,7 +54,7 @@
       saved = sortPermissions(p.map(normalizePermission));
       draft = structuredClone($state.snapshot(saved));
       validity = {};
-      detail = { name: r.name, description: r.description ?? '', admin_access: r.admin_access, app_access: r.app_access };
+      detail = { name: r.name, description: r.description ?? '', admin_access: r.admin_access, app_access: r.app_access, approve_change_sets: r.approve_change_sets ?? 'none' };
     } catch (e) {
       if (mine === seq) loadError = e instanceof ApiError && e.status === 404 ? 'This role does not exist.' : describeError(e);
     } finally {
@@ -65,7 +67,13 @@
   });
 
   /* ---- role details ---- */
-  let detail = $state({ name: '', description: '', admin_access: false, app_access: false });
+  let detail = $state<{ name: string; description: string; admin_access: boolean; app_access: boolean; approve_change_sets: ApprovalLevel }>({ name: '', description: '', admin_access: false, app_access: false, approve_change_sets: 'none' });
+  const APPROVAL_HELP: Record<ApprovalLevel, string> = {
+    none: 'None: cannot approve change sets',
+    instant: 'Instant changes only (for example adding a field)',
+    rewrite: 'Instant and rewrite changes',
+    destructive: 'Everything a person may approve, including removals'
+  };
   let detailBusy = $state(false);
   let detailError = $state<string | null>(null);
   let detailSaved = $state(false);
@@ -74,7 +82,8 @@
       (detail.name !== role.name ||
         detail.description !== (role.description ?? '') ||
         detail.admin_access !== role.admin_access ||
-        detail.app_access !== role.app_access)
+        detail.app_access !== role.app_access ||
+        detail.approve_change_sets !== (role.approve_change_sets ?? 'none'))
   );
 
   async function saveDetail(event: SubmitEvent) {
@@ -88,7 +97,8 @@
         name: detail.name.trim(),
         description: detail.description,
         admin_access: detail.admin_access,
-        app_access: detail.app_access || detail.admin_access
+        app_access: detail.app_access || detail.admin_access,
+        ...(role.is_system ? {} : { approve_change_sets: detail.approve_change_sets })
       });
       detail.app_access = role.app_access;
       detailSaved = true;
@@ -229,6 +239,15 @@
         </div>
         <label class="check"><input type="checkbox" bind:checked={detail.app_access} disabled={detail.admin_access || role.is_system} /> May use the admin app</label>
         <label class="check"><input type="checkbox" bind:checked={detail.admin_access} disabled={role.is_system} /> Administrator</label>
+        <div class="field">
+          <label for="d-approve">May approve change sets</label>
+          <select id="d-approve" bind:value={detail.approve_change_sets} disabled={role.is_system || detail.admin_access} data-testid="role-approve-level">
+            {#each APPROVAL_LEVELS as level (level)}<option value={level}>{APPROVAL_HELP[level]}</option>{/each}
+          </select>
+          <p class="muted small">
+            Reviewers decide the change sets that agents and people propose. Nobody approves their own, and permission changes always need an administrator.
+          </p>
+        </div>
         {#if detailError}<p class="banner err" role="alert">{detailError}</p>{/if}
         {#if detailSaved && !detailDirty}<p class="banner ok" role="status">Role saved.</p>{/if}
         <div class="actions">

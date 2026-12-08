@@ -133,6 +133,7 @@
                 {#if role.admin_access}<span class="tag ok">administrator</span>
                 {:else if role.app_access}<span class="tag">admin app</span>
                 {:else}<span class="tag">API only</span>{/if}
+                {#if !role.admin_access && role.approve_change_sets && role.approve_change_sets !== 'none'}<span class="tag warn" title="May approve change sets up to this risk class">approves: {role.approve_change_sets}</span>{/if}
               </td>
               <td class="row-actions">
                 <a class="button small" href="/roles/{role.id}">{role.admin_access ? 'Open' : 'Permissions'}</a>

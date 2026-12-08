@@ -63,7 +63,7 @@
     }
   }
 
-  function fill(who: 'admin' | 'editor') {
+  function fill(who: 'admin' | 'editor' | 'reviewer') {
     if (!demo) return;
     email = demo[who].email;
     password = demo[who].password;
@@ -140,6 +140,10 @@
         <li>
           <button type="button" class="link" onclick={() => fill('editor')}>Editor</button>
           <code>{demo.editor.email}</code> / <code>{demo.editor.password}</code>
+        </li>
+        <li>
+          <button type="button" class="link" onclick={() => fill('reviewer')}>Reviewer</button>
+          <code>{demo.reviewer.email}</code> / <code>{demo.reviewer.password}</code>
         </li>
       </ul>
     </div>

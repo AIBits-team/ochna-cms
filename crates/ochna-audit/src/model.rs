@@ -16,6 +16,11 @@ pub mod actions {
     pub const ITEM_CREATE: &str = "item.create";
     pub const ITEM_UPDATE: &str = "item.update";
     pub const ITEM_DELETE: &str = "item.delete";
+    /// Content workflow (ADR-013): the status of an item changed, or its
+    /// schedule was set. The item's revision records the new status.
+    pub const ITEM_PUBLISH: &str = "item.publish";
+    pub const ITEM_UNPUBLISH: &str = "item.unpublish";
+    pub const ITEM_SCHEDULE: &str = "item.schedule";
     pub const SCHEMA_APPLY: &str = "schema.apply";
     pub const PERMISSION_CHANGE: &str = "permission.change";
     pub const AUTH_LOGIN: &str = "auth.login";

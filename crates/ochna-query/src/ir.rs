@@ -206,6 +206,35 @@ pub enum Target {
     Filter(Filter),
 }
 
+/// A step of the content workflow (ADR-013) on the items of a collection that
+/// has one. Adapters build it from their protocol's request; the enforcement
+/// point checks the `publish` permission and runs it as an update of the
+/// managed workflow fields (`status`, `published_at`, `publish_at`,
+/// `unpublish_at`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum WorkflowOp {
+    /// `status` becomes `published`, `published_at` the current time and a
+    /// pending `publish_at` is consumed. Items already published are left
+    /// alone.
+    Publish,
+    /// A published item goes back to `draft` (or to `archived`); a pending
+    /// `unpublish_at` is consumed. Items that are not published are left
+    /// alone.
+    Unpublish {
+        #[serde(default)]
+        archive: bool,
+    },
+    /// Set (`Some(Some(t))`), clear (`Some(None)`) or leave alone (`None`)
+    /// the schedule. Timestamps are RFC 3339 and must lie in the future.
+    Schedule {
+        #[serde(default)]
+        publish_at: Option<Option<String>>,
+        #[serde(default)]
+        unpublish_at: Option<Option<String>>,
+    },
+}
+
 /// What the caller's permissions allow (produced by the enforcement point).
 /// `Scope::default()` allows everything.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -50,7 +50,7 @@ Errors use the usual envelope. Specific codes: `change_set_conflict` (409, `deta
 plan), `apply_failed` (422, everything was rolled back, the set is `failed`; `details.seq` is the
 failing operation, `details.cause` the underlying code such as `forbidden`, `conflict`,
 `field_not_allowed`), `invalid_state` (409, for example approving a set that is not proposed),
-`not_supported` (501, permission and publish operations cannot be applied yet).
+`not_supported` (501, permission operations cannot be applied yet).
 
 Inverses hold the before-state of rows, possibly fields the author cannot read, so only
 administrators see them; for others `inverse` is `null` and `inverse_redacted` is `true`.
@@ -115,10 +115,14 @@ produces, and only administrators may use it:
 {"kind": "publish", "collection": "article", "key": "6f1c...", "unpublish": false}
 ```
 
-`permission` mirrors `PUT /roles/{id}/permissions` (`"role": null` is the Public role). Both are
-planned and decided (a permission change always needs a person), but **applying them is not
-supported yet**: approving returns `501 not_supported` and the set becomes `failed`. Ochna has no
-publishing yet, and permission changes need a transactional variant in `ochna-auth`.
+`permission` mirrors `PUT /roles/{id}/permissions` (`"role": null` is the Public role). A permission change is
+planned and decided (it always needs a person), but **applying it is not supported yet**: approving returns `501
+not_supported` and the set becomes `failed`; it needs a transactional variant in `ochna-auth`.
+
+`publish` applies on a collection with a [content workflow](content-workflow.md) ([ADR-013](adr/013-content-workflow.md)):
+it publishes the item (`"unpublish": true` takes it back to `draft`), with the author's `publish` permission, in the set's
+transaction; its inverse is the opposite step. On a collection without a workflow the dry run fails and the set is
+refused. A `schema` operation can create a collection with, or switch on, `"workflow": "draft_publish"`.
 
 ## The plan
 

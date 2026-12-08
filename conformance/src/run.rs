@@ -128,6 +128,26 @@ async fn play_step(world: &World, proto: Proto, step: &Step, norm: &mut Normalis
                 state: None,
             }
         }
+        Action::Tick(as_of) => {
+            let at = chrono::DateTime::parse_from_rfc3339(as_of)
+                .expect("a tick is an RFC 3339 instant")
+                .with_timezone(&chrono::Utc);
+            let outcome = match world.node.enforcer.run_scheduled(at, 100).await {
+                Ok(run) => Raw::Ok {
+                    data: json!({"published": run.published, "unpublished": run.unpublished}),
+                    total_count: None,
+                },
+                Err(e) => Raw::Err {
+                    code: format!("scheduler failed: {e:?}"),
+                    status: 500,
+                },
+            };
+            StepRecord {
+                label: step.label,
+                outcome,
+                state: Some(observe(world, &world.snapshot(), norm).await),
+            }
+        }
         Action::Op(op) => {
             let op = exec::resolve(world, op, &snapshot);
             let raw = exec::run(client, &snapshot, proto, &op).await;

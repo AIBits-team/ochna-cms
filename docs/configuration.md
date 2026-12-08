@@ -111,6 +111,16 @@ while the request is read, so an oversized or hostile document is refused before
 | `OCHNA_SOAP_MAX_DEPTH` | `64` | Deepest element nesting of a request (the envelope counts). At most 256. |
 | `OCHNA_SOAP_MAX_ELEMENTS` | `50000` | Most elements in one request. |
 
+### Content workflow scheduler
+
+Scheduled publication and unpublication ([content-workflow.md](content-workflow.md)). Every node runs the task; items are
+claimed with `FOR UPDATE SKIP LOCKED`, so running it on several nodes is safe and each item is published once.
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `OCHNA_SCHEDULER_INTERVAL_SECS` | `10` | Seconds between passes. `0` turns the scheduler off on this node. The interval is the scheduling granularity. |
+| `OCHNA_SCHEDULER_BATCH` | `100` | Most items one transaction claims, 1 to 1000. A pass repeats until nothing is due. |
+
 ### MCP server
 
 The MCP endpoint (`/mcp`, Streamable HTTP, see [mcp.md](mcp.md)) is on by default and read-only. It takes the same bearer

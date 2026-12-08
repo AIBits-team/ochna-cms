@@ -13,7 +13,9 @@ use std::sync::Arc;
 use ochna_core::{Error, Result};
 use ochna_flex::{AttributePatch, AttributeSpec, CollectionOptions, FlexConfig, FlexStore};
 use ochna_query::QueryError;
-use ochna_schema::{Change, CollectionDef, FieldDef, FlexHook, HookFuture, SchemaSnapshot};
+use ochna_schema::{
+    Change, CollectionDef, FieldDef, FlexHook, HookFuture, SchemaSnapshot, WorkflowMode, workflow,
+};
 use serde_json::Value as Json;
 use tracing::{info, warn};
 
@@ -223,6 +225,36 @@ async fn mirror(
             }
         }
         Change::UpdateCollection { collection, patch } => {
+            // The content workflow (ADR-013) adds or removes its managed
+            // attributes. Items that existed before carry no status: they
+            // read as published (visibility treats a missing status that way).
+            match patch.workflow {
+                Some(WorkflowMode::DraftPublish) => {
+                    for name in workflow::FIELDS {
+                        if let Some(f) = new.and_then(|d| d.field(name)) {
+                            let mut f = f.clone();
+                            if name == workflow::STATUS {
+                                // Required attributes read their default for
+                                // items that stored none: those items existed
+                                // before the workflow, so they are published.
+                                // New items are written as drafts explicitly.
+                                f.default =
+                                    Some(ochna_core::Value::String(workflow::PUBLISHED.into()));
+                            }
+                            ensure_attribute(store, collection, &f).await?;
+                        }
+                    }
+                }
+                Some(WorkflowMode::None) => {
+                    for name in workflow::FIELDS {
+                        match store.retire_attribute(collection, name).await {
+                            Ok(()) | Err(QueryError::UnknownField { .. }) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                None => {}
+            }
             if patch.infer_attributes.is_none() && patch.max_attributes.is_none() {
                 // Annotations only: registry metadata, nothing to mirror.
                 return Ok(());

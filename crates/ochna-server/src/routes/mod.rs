@@ -26,6 +26,7 @@ pub mod agents;
 pub mod auth;
 pub mod change_sets;
 pub mod items;
+pub mod omni;
 pub mod schema;
 pub mod soap;
 
@@ -70,6 +71,7 @@ pub fn router(state: AppState, cors: &CorsPolicy, body_limit: usize) -> Router {
         .merge(admin::routes())
         .merge(activity::routes())
         .merge(agents::routes())
+        .merge(omni::routes())
         .merge(crate::graphql::routes())
         .merge(soap::routes())
         .merge(crate::mcp::routes(&state))

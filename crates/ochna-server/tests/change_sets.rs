@@ -650,7 +650,7 @@ async fn autonomy_levels_decide_auto_apply_for_automation_only() {
 }
 
 #[tokio::test]
-async fn permission_and_publish_ops_wait_for_a_person_and_are_not_applied_yet() {
+async fn permission_ops_wait_for_a_person_and_are_not_applied_yet_and_publish_needs_a_workflow() {
     let env = Env::new().await;
     env.article_collection().await;
     let a = env.article(json!({"title": "a"})).await;
@@ -678,9 +678,16 @@ async fn permission_and_publish_ops_wait_for_a_person_and_are_not_applied_yet() 
         json!([{"kind": "publish", "collection": "article", "key": a}]),
     )
     .await;
-    assert_eq!(d["decision"]["outcome"], "needs_approval");
-    let (s, _) = approve(&env.admin, &set_id(&d)).await;
-    assert_eq!(s, StatusCode::NOT_IMPLEMENTED);
+    // `article` has no content workflow (ADR-013): the dry run fails and the
+    // set is refused. Publish operations on workflow collections apply; see
+    // workflow.rs.
+    assert_eq!(d["decision"]["outcome"], "refused", "{d}");
+    assert!(
+        d["plan"]["ops"][0]["error"]
+            .to_string()
+            .contains("no content workflow"),
+        "{d}"
+    );
     env.cleanup().await;
 }
 

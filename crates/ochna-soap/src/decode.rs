@@ -8,7 +8,7 @@
 //! enforcement point, so SOAP and REST produce the same errors.
 
 use ochna_query::{
-    Condition, Filter, MAX_FILTER_DEPTH, Op, SortSpec, Target,
+    Condition, Filter, MAX_FILTER_DEPTH, Op, SortSpec, Target, WorkflowOp,
     ir::{MAX_SORT_KEYS, Record},
 };
 use ochna_schema::{CollectionDef, SchemaSnapshot};
@@ -124,6 +124,54 @@ pub fn decode(
             Ok(Call::BulkDelete {
                 target: bulk_target(c, op)?,
                 collection,
+            })
+        }
+        Verb::Publish | Verb::Unpublish | Verb::Schedule => {
+            if !c.has_workflow() {
+                return Err(Fault::new(
+                    422,
+                    "workflow_not_enabled",
+                    format!(
+                        "'{}' has no content workflow: turn it on with \"workflow\": \"draft_publish\" on the collection",
+                        c.name
+                    ),
+                ));
+            }
+            let op_kind = match verb {
+                Verb::Publish => {
+                    check_children(op, name, &["id"], &[])?;
+                    WorkflowOp::Publish
+                }
+                Verb::Unpublish => {
+                    check_children(op, name, &["id", "archive"], &[])?;
+                    let archive = match op.child(TNS, "archive") {
+                        Some(e) => boolean(e, "archive")?,
+                        None => false,
+                    };
+                    WorkflowOp::Unpublish { archive }
+                }
+                _ => {
+                    check_children(op, name, &["id", "publishAt", "unpublishAt"], &[])?;
+                    // absent: leave alone; xsi:nil: clear; text: set
+                    let date = |tag: &str| -> Option<Option<String>> {
+                        op.child(TNS, tag).map(|e| {
+                            if is_nil(e) {
+                                None
+                            } else {
+                                Some(e.trimmed().to_string())
+                            }
+                        })
+                    };
+                    WorkflowOp::Schedule {
+                        publish_at: date("publishAt"),
+                        unpublish_at: date("unpublishAt"),
+                    }
+                }
+            };
+            Ok(Call::Workflow {
+                collection,
+                id: item_id(op, name)?,
+                op: op_kind,
             })
         }
     }

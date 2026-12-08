@@ -169,6 +169,7 @@ fn action_of(a: Access) -> Action {
         Access::Create => Action::Create,
         Access::Update => Action::Update,
         Access::Delete => Action::Delete,
+        Access::Publish => Action::Publish,
     }
 }
 
@@ -245,6 +246,12 @@ async fn execute(enforcer: &Enforcer, who: &Accountability, call: Call) -> Resul
                 rows(Vec::new())
             }
         },
+        Call::Workflow { collection, id, op } => {
+            let changed = enforcer
+                .workflow(who, &collection, Target::Id(id), op)
+                .await?;
+            rows(vec![changed.into_iter().next().ok_or_else(not_found_item)?])
+        }
         Call::BulkDelete { collection, target } => match target {
             Some(t) => Reply::Deleted(enforcer.delete(who, &collection, t).await?.len() as u64),
             None => {

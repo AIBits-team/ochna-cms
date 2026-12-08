@@ -172,12 +172,8 @@ impl Executor<'_> {
                 });
                 continue;
             }
-            if let ChangeOp::Permission { .. } | ChangeOp::Publish { .. } = op {
-                let what = if matches!(op, ChangeOp::Permission { .. }) {
-                    "permission changes"
-                } else {
-                    "publishing (Ochna has no publishing yet)"
-                };
+            if let ChangeOp::Permission { .. } = op {
+                let what = "permission changes";
                 if mode == Mode::Apply {
                     return Err(ChangeSetError::NotSupported(format!(
                         "operation {seq}: applying {what} through a change set is not supported yet"
@@ -273,9 +269,7 @@ impl Executor<'_> {
                 collection, data, ..
             } => check(collection, Action::Update, Some(data)),
             ChangeOp::ItemDelete { collection, .. } => check(collection, Action::Delete, None),
-            // No publishing permission exists yet: updating the item is the
-            // closest right.
-            ChangeOp::Publish { collection, .. } => check(collection, Action::Update, None),
+            ChangeOp::Publish { collection, .. } => check(collection, Action::Publish, None),
         }
     }
 
@@ -401,7 +395,51 @@ impl Executor<'_> {
                     false,
                 ))
             }
-            ChangeOp::Permission { .. } | ChangeOp::Publish { .. } => {
+            ChangeOp::Publish {
+                collection,
+                key,
+                unpublish,
+            } => {
+                let rows = self
+                    .gate
+                    .write(
+                        conn,
+                        snapshot.clone(),
+                        self.who,
+                        ItemWrite::Publish {
+                            collection: collection.clone(),
+                            key: *key,
+                            unpublish: *unpublish,
+                        },
+                        self.change_set,
+                    )
+                    .await?;
+                if rows.is_empty() {
+                    return Err(OpFailure::new(
+                        "not_found",
+                        format!(
+                            "item {key} of '{collection}' is not visible to the author or is already {}",
+                            if *unpublish {
+                                "not published"
+                            } else {
+                                "published"
+                            }
+                        ),
+                    ));
+                }
+                plan.affected_rows = rows.len() as u64;
+                // Undo goes back to the other state (an unpublish to
+                // `archived` is not expressible here, so it undoes to draft).
+                Ok((
+                    Some(vec![ChangeOp::Publish {
+                        collection: collection.clone(),
+                        key: *key,
+                        unpublish: !*unpublish,
+                    }]),
+                    false,
+                ))
+            }
+            ChangeOp::Permission { .. } => {
                 Err(OpFailure::new("not_supported", "not supported yet"))
             }
         }
@@ -432,6 +470,7 @@ impl Executor<'_> {
                     patch: CollectionPatchJson {
                         description: patch.description.as_ref().map(|_| c.description.clone()),
                         agent_hint: patch.agent_hint.as_ref().map(|_| c.agent_hint.clone()),
+                        workflow: patch.workflow.map(|_| c.workflow),
                     },
                 })])
             }
@@ -666,6 +705,7 @@ async fn inverse_of_drop_collection(
         fields: c.fields.iter().map(without_id).collect(),
         description: c.description.clone(),
         agent_hint: c.agent_hint.clone(),
+        workflow: c.workflow,
     })];
     inv.extend(rows.into_iter().map(|data| ChangeOp::ItemRestore {
         collection: c.name.clone(),

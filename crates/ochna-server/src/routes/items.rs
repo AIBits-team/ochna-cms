@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post, put},
 };
 use ochna_auth::Action;
 use ochna_query::{Filter, QueryError, Record, SortSpec, Target};
@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::parse_uuid;
 use crate::{
-    enforce::{ReadParams, not_found_item},
+    enforce::{ReadParams, WorkflowOp, not_found_item},
     error::ApiError,
     extract::{ApiJson, ApiQuery, Auth},
     state::AppState,
@@ -35,6 +35,15 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/items/{collection}/{id}",
             get(get_item).patch(update_item).delete(delete_item),
+        )
+        // Content workflow (ADR-013): collections with `workflow: draft_publish`.
+        .route("/items/{collection}/publish", post(publish_many))
+        .route("/items/{collection}/unpublish", post(unpublish_many))
+        .route("/items/{collection}/{id}/publish", post(publish_item))
+        .route("/items/{collection}/{id}/unpublish", post(unpublish_item))
+        .route(
+            "/items/{collection}/{id}/schedule",
+            put(schedule_item).delete(unschedule_item),
         )
 }
 
@@ -263,6 +272,144 @@ async fn delete_many(
         None => st.enforcer().authorize(&who, &collection, Action::Delete)?,
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------- workflow
+
+/// `?to=archived` on unpublish: the item goes to `archived` instead of `draft`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnpublishQuery {
+    to: Option<String>,
+}
+
+impl UnpublishQuery {
+    fn op(&self) -> Result<WorkflowOp, ApiError> {
+        match self.to.as_deref() {
+            None | Some("draft") => Ok(WorkflowOp::Unpublish { archive: false }),
+            Some("archived") => Ok(WorkflowOp::Unpublish { archive: true }),
+            Some(other) => Err(ApiError::invalid_value(
+                "to",
+                format!("'{other}' is not a status to unpublish to (expected draft or archived)"),
+            )),
+        }
+    }
+}
+
+async fn one_item(
+    st: &AppState,
+    who: &ochna_auth::Accountability,
+    collection: &str,
+    id: &str,
+    op: WorkflowOp,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(id, "item")?;
+    let rows = st
+        .enforcer()
+        .workflow(who, collection, Target::Id(id), op)
+        .await?;
+    let row = rows.into_iter().next().ok_or_else(not_found_item)?;
+    Ok(Json(json!({ "data": row })))
+}
+
+async fn publish_item(
+    Auth(who): Auth,
+    State(st): State<AppState>,
+    Path((collection, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    one_item(&st, &who, &collection, &id, WorkflowOp::Publish).await
+}
+
+async fn unpublish_item(
+    Auth(who): Auth,
+    State(st): State<AppState>,
+    Path((collection, id)): Path<(String, String)>,
+    ApiQuery(q): ApiQuery<UnpublishQuery>,
+) -> Result<Json<Value>, ApiError> {
+    one_item(&st, &who, &collection, &id, q.op()?).await
+}
+
+/// Distinguishes an absent key (leave alone) from an explicit `null` (clear).
+fn double_option<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(d)?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduleBody {
+    #[serde(default, deserialize_with = "double_option")]
+    publish_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    unpublish_at: Option<Option<String>>,
+}
+
+async fn schedule_item(
+    Auth(who): Auth,
+    State(st): State<AppState>,
+    Path((collection, id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<ScheduleBody>,
+) -> Result<Json<Value>, ApiError> {
+    let op = WorkflowOp::Schedule {
+        publish_at: body.publish_at,
+        unpublish_at: body.unpublish_at,
+    };
+    one_item(&st, &who, &collection, &id, op).await
+}
+
+async fn unschedule_item(
+    Auth(who): Auth,
+    State(st): State<AppState>,
+    Path((collection, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let op = WorkflowOp::Schedule {
+        publish_at: Some(None),
+        unpublish_at: Some(None),
+    };
+    one_item(&st, &who, &collection, &id, op).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkWorkflowBody {
+    keys: Option<Vec<Uuid>>,
+    filter: Option<Value>,
+}
+
+async fn many(
+    st: &AppState,
+    who: &ochna_auth::Accountability,
+    collection: &str,
+    body: BulkWorkflowBody,
+    op: WorkflowOp,
+) -> Result<Json<Value>, ApiError> {
+    let Some(target) = bulk_target(body.keys, body.filter)? else {
+        st.enforcer().authorize(who, collection, Action::Publish)?;
+        return Ok(Json(json!({ "data": [] })));
+    };
+    let rows = st.enforcer().workflow(who, collection, target, op).await?;
+    Ok(Json(json!({ "data": rows })))
+}
+
+async fn publish_many(
+    Auth(who): Auth,
+    State(st): State<AppState>,
+    Path(collection): Path<String>,
+    ApiJson(body): ApiJson<BulkWorkflowBody>,
+) -> Result<Json<Value>, ApiError> {
+    many(&st, &who, &collection, body, WorkflowOp::Publish).await
+}
+
+async fn unpublish_many(
+    Auth(who): Auth,
+    State(st): State<AppState>,
+    Path(collection): Path<String>,
+    ApiQuery(q): ApiQuery<UnpublishQuery>,
+    ApiJson(body): ApiJson<BulkWorkflowBody>,
+) -> Result<Json<Value>, ApiError> {
+    many(&st, &who, &collection, body, q.op()?).await
 }
 
 #[cfg(test)]

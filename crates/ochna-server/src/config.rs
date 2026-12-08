@@ -84,6 +84,9 @@ pub struct ServerOptions {
     /// The flex database (`OCHNA_FLEX_*`). `None`: flex collections are not
     /// available and creating one is refused.
     pub flex: Option<ochna_flex::FlexConfig>,
+    /// Omnichannel publishing (`OCHNA_OMNI_*`). `None` (no
+    /// `OCHNA_OMNI_SECRET_KEY`): `/omni` answers `503 omni_disabled`.
+    pub omni: Option<ochna_omni::OmniSettings>,
 }
 
 impl ServerOptions {
@@ -98,6 +101,7 @@ impl ServerOptions {
             soap: ochna_soap::SoapConfig::default(),
             mcp: ochna_mcp::McpOptions::default(),
             flex: None,
+            omni: None,
         }
     }
 
@@ -179,6 +183,8 @@ impl ServerOptions {
             None => None,
         };
 
+        let omni = ochna_omni::OmniSettings::from_lookup(&get).map_err(Error::Config)?;
+
         Ok(ServerOptions {
             auth,
             cors,
@@ -188,6 +194,7 @@ impl ServerOptions {
             soap,
             mcp,
             flex,
+            omni,
         })
     }
 }

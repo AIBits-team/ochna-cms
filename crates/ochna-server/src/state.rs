@@ -27,6 +27,10 @@ pub struct AppState {
     pub mcp: Arc<McpOptions>,
     /// The flex database; `None` when `OCHNA_FLEX_DATABASE_URL` is not set.
     pub flex: Option<Arc<FlexRuntime>>,
+    /// Omnichannel publishing; `None` when `OCHNA_OMNI_SECRET_KEY` is not set.
+    pub omni: Option<ochna_omni::Omni>,
+    /// This node runs the delivery worker.
+    pub omni_worker: bool,
 }
 
 impl AppState {
@@ -52,6 +56,8 @@ impl AppState {
             soap: Arc::new(SoapService::default()),
             mcp: crate::mcp::default_options(),
             flex: None,
+            omni: None,
+            omni_worker: false,
         }
     }
 
@@ -71,6 +77,13 @@ impl AppState {
         // The GraphQL backend has its own enforcer: rebuild it around the store.
         let options = self.graphql.options().clone();
         self.with_graphql(options)
+    }
+
+    /// Serve `/omni` from this engine.
+    pub fn with_omni(mut self, omni: Option<ochna_omni::Omni>, worker: bool) -> Self {
+        self.omni = omni;
+        self.omni_worker = worker;
+        self
     }
 
     /// Use these GraphQL options (limits, introspection, playground).

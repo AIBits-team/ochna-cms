@@ -1841,6 +1841,7 @@ dependencies = [
  "ochna-flex",
  "ochna-graphql",
  "ochna-mcp",
+ "ochna-omni",
  "ochna-query",
  "ochna-schema",
  "ochna-soap",

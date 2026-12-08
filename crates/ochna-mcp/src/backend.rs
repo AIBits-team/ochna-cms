@@ -105,6 +105,13 @@ pub trait Backend: Send + Sync + 'static {
         params: ReadParams,
     ) -> Result<Output, ToolError>;
 
+    /// Called once before every tool call (any tool) of an authenticated
+    /// caller: a backend with daily budgets counts the call here and refuses
+    /// it (`Err`) when the budget is spent. The default allows everything.
+    async fn before_tool(&self, _who: &Accountability, _tool: &str) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     /// Submit a change set as `who` (ADR-012): `ops` in the change set
     /// operation JSON (`docs/change-sets.md`). The backend stores, plans and
     /// decides it, and applies it only when the decision allows it for this

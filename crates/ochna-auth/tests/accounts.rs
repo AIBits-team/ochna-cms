@@ -14,6 +14,7 @@ fn new_role(name: &str) -> NewRole {
         description: "d".into(),
         admin_access: false,
         app_access: true,
+        ..Default::default()
     }
 }
 

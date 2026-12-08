@@ -103,8 +103,10 @@ pub(crate) struct Executor<'a> {
     /// The author: every operation runs with this scope, except operations
     /// whose verdict says an approver is needed (see [`Self::approver`]).
     pub who: &'a Accountability,
-    /// The human administrator approving the apply, if any. Supplies the
-    /// rights for operations the author may only propose.
+    /// The person approving the apply, if any. The service has already
+    /// checked that they may approve this set (an administrator, or a
+    /// designated approver whose ability covers its risk class, ADR-015);
+    /// they supply the rights for operations the author may only propose.
     pub approver: Option<&'a Accountability>,
     /// The set being applied (`None` in a dry run): recorded with every
     /// write in the activity log.
@@ -147,13 +149,13 @@ impl Executor<'_> {
             if mode == Mode::Apply
                 && plan.permission.allowed
                 && plan.permission.needs_approver
-                && !self.approver.is_some_and(is_human_admin)
+                && self.approver.is_none()
             {
                 return Err(ChangeSetError::ApplyFailed {
                     seq: Some(seq),
                     code: "forbidden".into(),
                     message: format!(
-                        "operation {seq} needs a human administrator's approval: {}",
+                        "operation {seq} needs a person's approval: {}",
                         plan.permission.reason.clone().unwrap_or_default()
                     ),
                 });
@@ -259,8 +261,8 @@ impl Executor<'_> {
             // amendment). Everyone else needs the rights themselves.
             ChangeOp::Schema(_) if !admin && self.who.is_agent() => {
                 PermissionVerdict::approver_needed(
-                    "schema changes need an administrator: this agent is not one, so a \
-                     human administrator's approval applies them",
+                    "schema changes need an administrator: this agent is not one, so the \
+                     approval of a person who may approve this change applies them",
                 )
             }
             ChangeOp::Schema(_) => admin_only("schema changes"),
@@ -511,7 +513,7 @@ impl Executor<'_> {
 /// Class known without running anything (schema operations get the
 /// planner's class once they run; this is the conservative fallback for a
 /// schema operation that fails in the dry run).
-fn static_class(op: &ChangeOp) -> OpClass {
+pub(crate) fn static_class(op: &ChangeOp) -> OpClass {
     match op {
         ChangeOp::ItemDelete { .. } => OpClass::Destructive,
         ChangeOp::Schema(SchemaOp::DropCollection { .. } | SchemaOp::DropField { .. }) => {

@@ -99,13 +99,14 @@ impl AuthService {
     pub async fn create_role(&self, new: NewRole) -> Result<Role> {
         let name = validate_role_name(&new.name)?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO ochna_roles (name, description, admin_access, app_access) \
-             VALUES ($1, $2, $3, $4) RETURNING {ROLE_COLUMNS}"
+            "INSERT INTO ochna_roles (name, description, admin_access, app_access, \
+             approve_change_sets) VALUES ($1, $2, $3, $4, $5) RETURNING {ROLE_COLUMNS}"
         )))
         .bind(&name)
         .bind(new.description.trim())
         .bind(new.admin_access)
         .bind(new.app_access)
+        .bind(new.approve_change_sets.as_str())
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {
@@ -143,7 +144,8 @@ impl AuthService {
             "UPDATE ochna_roles SET name = COALESCE($2, name), \
              description = COALESCE($3, description), \
              admin_access = COALESCE($4, admin_access), \
-             app_access = COALESCE($5, app_access), updated_at = now() \
+             app_access = COALESCE($5, app_access), \
+             approve_change_sets = COALESCE($6, approve_change_sets), updated_at = now() \
              WHERE id = $1 RETURNING {ROLE_COLUMNS}"
         )))
         .bind(id)
@@ -151,6 +153,7 @@ impl AuthService {
         .bind(upd.description.as_deref().map(str::trim))
         .bind(upd.admin_access)
         .bind(upd.app_access)
+        .bind(upd.approve_change_sets.map(|l| l.as_str()))
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {

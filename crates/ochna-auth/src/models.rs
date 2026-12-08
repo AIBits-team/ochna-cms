@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     accountability::AutonomyLevel,
+    approval::ApprovalLevel,
     error::{AuthError, Result},
     secret::SecretString,
 };
@@ -31,6 +32,9 @@ pub struct Role {
     pub app_access: bool,
     /// Built-in role: cannot be deleted, renamed or demoted.
     pub is_system: bool,
+    /// The highest risk class of change set holders of this role may approve
+    /// (ADR-015). Administrators approve everything regardless.
+    pub approve_change_sets: ApprovalLevel,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -45,6 +49,7 @@ impl Role {
             admin_access: false,
             app_access: false,
             is_system: true,
+            approve_change_sets: ApprovalLevel::None,
             created_at: DateTime::<Utc>::UNIX_EPOCH,
             updated_at: DateTime::<Utc>::UNIX_EPOCH,
         }
@@ -62,14 +67,15 @@ impl Role {
             admin_access: row.try_get("admin_access")?,
             app_access: row.try_get("app_access")?,
             is_system: row.try_get("is_system")?,
+            approve_change_sets: row.try_get::<String, _>("approve_change_sets")?.parse()?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
     }
 }
 
-pub(crate) const ROLE_COLUMNS: &str =
-    "id, name, description, admin_access, app_access, is_system, created_at, updated_at";
+pub(crate) const ROLE_COLUMNS: &str = "id, name, description, admin_access, app_access, \
+     is_system, approve_change_sets, created_at, updated_at";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NewRole {
@@ -80,6 +86,8 @@ pub struct NewRole {
     pub admin_access: bool,
     #[serde(default)]
     pub app_access: bool,
+    #[serde(default)]
+    pub approve_change_sets: ApprovalLevel,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -88,6 +96,7 @@ pub struct RoleUpdate {
     pub description: Option<String>,
     pub admin_access: Option<bool>,
     pub app_access: Option<bool>,
+    pub approve_change_sets: Option<ApprovalLevel>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,10 +323,12 @@ pub struct Agent {
     pub autonomy_level: AutonomyLevel,
     /// Role whose permissions cap the agent; `None` = owner's role only.
     pub cap_role_id: Option<Uuid>,
-    /// Stored only (not enforced yet).
+    /// Change set proposals per UTC day (enforced, ADR-015); `None` = unlimited.
     pub max_runs_per_day: Option<i32>,
-    /// Stored only (not enforced yet).
+    /// Stored only: Ochna cannot see the tokens an agent spends elsewhere.
     pub max_tokens_per_day: Option<i64>,
+    /// MCP tool calls per UTC day (enforced, ADR-015); `None` = unlimited.
+    pub max_tool_calls_per_day: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -336,6 +347,7 @@ impl Agent {
             cap_role_id: row.try_get("cap_role_id")?,
             max_runs_per_day: row.try_get("max_runs_per_day")?,
             max_tokens_per_day: row.try_get("max_tokens_per_day")?,
+            max_tool_calls_per_day: row.try_get("max_tool_calls_per_day")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
@@ -343,7 +355,8 @@ impl Agent {
 }
 
 pub(crate) const AGENT_COLUMNS: &str = "id, name, description, owner_user_id, status, \
-     autonomy_level, cap_role_id, max_runs_per_day, max_tokens_per_day, created_at, updated_at";
+     autonomy_level, cap_role_id, max_runs_per_day, max_tokens_per_day, max_tool_calls_per_day, \
+     created_at, updated_at";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NewAgent {
@@ -360,6 +373,8 @@ pub struct NewAgent {
     pub max_runs_per_day: Option<i32>,
     #[serde(default)]
     pub max_tokens_per_day: Option<i64>,
+    #[serde(default)]
+    pub max_tool_calls_per_day: Option<i32>,
 }
 
 /// Partial update; for nullable fields `Some(None)` clears the value.
@@ -373,6 +388,7 @@ pub struct AgentUpdate {
     pub cap_role_id: Option<Option<Uuid>>,
     pub max_runs_per_day: Option<Option<i32>>,
     pub max_tokens_per_day: Option<Option<i64>>,
+    pub max_tool_calls_per_day: Option<Option<i32>>,
 }
 
 impl AgentUpdate {
@@ -385,6 +401,7 @@ impl AgentUpdate {
             && self.cap_role_id.is_none()
             && self.max_runs_per_day.is_none()
             && self.max_tokens_per_day.is_none()
+            && self.max_tool_calls_per_day.is_none()
     }
 }
 

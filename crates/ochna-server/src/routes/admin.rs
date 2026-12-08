@@ -10,8 +10,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use ochna_auth::{
-    Action, NewRole, NewUser, PermissionInput, Role, RoleUpdate, SecretString, UserStatus,
-    UserUpdate, validate_password,
+    Action, ApprovalLevel, NewRole, NewUser, PermissionInput, Role, RoleUpdate, SecretString,
+    UserStatus, UserUpdate, validate_password,
 };
 use ochna_query::Filter;
 use serde::{Deserialize, Deserializer};
@@ -92,6 +92,9 @@ struct CreateRoleBody {
     admin_access: bool,
     #[serde(default)]
     app_access: bool,
+    /// The highest risk class of change set the role may approve (ADR-015).
+    #[serde(default)]
+    approve_change_sets: ApprovalLevel,
 }
 
 async fn create_role(
@@ -106,6 +109,7 @@ async fn create_role(
             description: b.description,
             admin_access: b.admin_access,
             app_access: b.app_access,
+            approve_change_sets: b.approve_change_sets,
         })
         .await?;
     Ok((StatusCode::CREATED, data(role_json(&role))))
@@ -130,6 +134,7 @@ struct UpdateRoleBody {
     description: Option<String>,
     admin_access: Option<bool>,
     app_access: Option<bool>,
+    approve_change_sets: Option<ApprovalLevel>,
 }
 
 async fn update_role(
@@ -147,6 +152,7 @@ async fn update_role(
         && b.description.is_none()
         && b.admin_access.is_none()
         && b.app_access.is_none()
+        && b.approve_change_sets.is_none()
     {
         return Err(ApiError::invalid_operation("nothing to update"));
     }
@@ -159,6 +165,7 @@ async fn update_role(
                 description: b.description,
                 admin_access: b.admin_access,
                 app_access: b.app_access,
+                approve_change_sets: b.approve_change_sets,
             },
         )
         .await?;

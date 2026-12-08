@@ -477,7 +477,7 @@ not end to end. If it fails for you, please open an issue. Details in
 | `DATABASE_URL is required` | `export DATABASE_URL=...` from step 2 in the shell that starts the server. |
 | `Address already in use` | Something else holds port 8080. Set `OCHNA_BIND=127.0.0.1:8081`, and `VITE_OCHNA_URL` for the admin. |
 | Connection refused or timeout to PostgreSQL | Is it running (`docker compose ps`, `infra/dev-postgres.sh status`)? Is it the same port as in `DATABASE_URL`? |
-| `TLS upgrade required ... built without TLS support` | The server is built without TLS to PostgreSQL. Use a URL without `sslmode=require`, on a trusted network or through a local proxy. |
+| `error with configuration: ... tls` or `certificate verify failed` with `sslmode=verify-full` | The server's certificate is not trusted by this machine. Install the CA into the system store or pass `sslrootcert=/path/ca.pem`; use `sslmode=require` to encrypt without verifying. |
 | Admin shows a network error or `CORS` in the browser console | Start the server with `OCHNA_CORS_ORIGINS=http://localhost:5173` (the exact origin of the admin, no path), or use `OCHNA_DEV_INSECURE=1`. |
 | `401 token_expired` | The 15 minute access token ended; log in again or `POST /auth/refresh`. |
 | `403 forbidden` / `401 unauthenticated` on `/items/...` | The role has no permission for that collection and action: step 7. |

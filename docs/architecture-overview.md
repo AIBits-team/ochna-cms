@@ -134,4 +134,4 @@ Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-pha
 - Embedding the admin in the server binary (so that one process serves both the API and the UI).
 - Relations between collections (`501 not_supported`), file storage, content workflows and
   publishing, plugins. See the [roadmap](roadmap.md).
-- TLS to PostgreSQL (the sqlx build has no TLS feature) and TLS termination (use a reverse proxy).
+- TLS termination in the server (use a reverse proxy). TLS to PostgreSQL works (rustls, system certificate store).

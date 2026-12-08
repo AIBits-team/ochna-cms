@@ -50,7 +50,7 @@ Where it stands:
 | The 15-minute install gate | **Not measured**: the quickstart exists and every step was run, but nobody has timed a newcomer. Building the server from source takes a few minutes the first time |
 | Release artifacts (prebuilt binaries, published image, npm package) | **Not done**: no releases exist |
 
-Known gaps inside Phase 1: no TLS to PostgreSQL (the sqlx build has no TLS feature), no
+Known gaps inside Phase 1: no
 relations between collections, the login throttle is per node, and the ADRs are still
 `Proposed`.
 

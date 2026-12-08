@@ -8,7 +8,7 @@
 //! enforcement point, so SOAP and REST produce the same errors.
 
 use ochna_query::{
-    Condition, Filter, MAX_FILTER_DEPTH, Op, SortSpec, Target, WorkflowOp,
+    Condition, Filter, ItemVersion, MAX_FILTER_DEPTH, Op, SortSpec, Target, WorkflowOp,
     ir::{MAX_SORT_KEYS, Record},
 };
 use ochna_schema::{CollectionDef, SchemaSnapshot};
@@ -50,10 +50,19 @@ pub fn decode(
             check_children(
                 op,
                 name,
-                &["fields", "filter", "sort", "limit", "offset", "totalCount"],
+                &[
+                    "fields",
+                    "filter",
+                    "sort",
+                    "limit",
+                    "offset",
+                    "totalCount",
+                    "version",
+                ],
                 &["sort"],
             )?;
             let mut args = ListArgs {
+                version: item_version(op)?,
                 fields: fields_list(op)?,
                 filter: op.child(TNS, "filter").map(|f| filter(c, f)).transpose()?,
                 ..ListArgs::default()
@@ -80,11 +89,12 @@ pub fn decode(
             Ok(Call::List { collection, args })
         }
         Verb::Get => {
-            check_children(op, name, &["id", "fields"], &[])?;
+            check_children(op, name, &["id", "fields", "version"], &[])?;
             Ok(Call::Get {
                 collection,
                 id: item_id(op, name)?,
                 fields: fields_list(op)?,
+                version: item_version(op)?,
             })
         }
         Verb::Create => {
@@ -97,11 +107,12 @@ pub fn decode(
             Ok(Call::Create { collection, items })
         }
         Verb::Update => {
-            check_children(op, name, &["id", "data"], &[])?;
+            check_children(op, name, &["id", "data", "expectedDraftVersion"], &[])?;
             Ok(Call::Update {
                 collection,
                 id: item_id(op, name)?,
                 patch: record(c, required(op, name, "data")?)?,
+                expected_draft_version: expected_version(op)?,
             })
         }
         Verb::Delete => {
@@ -126,7 +137,7 @@ pub fn decode(
                 collection,
             })
         }
-        Verb::Publish | Verb::Unpublish | Verb::Schedule => {
+        Verb::Publish | Verb::Unpublish | Verb::Schedule | Verb::Draft | Verb::Discard => {
             if !c.has_workflow() {
                 return Err(Fault::new(
                     422,
@@ -138,9 +149,26 @@ pub fn decode(
                 ));
             }
             let op_kind = match verb {
-                Verb::Publish => {
+                Verb::Draft => {
                     check_children(op, name, &["id"], &[])?;
-                    WorkflowOp::Publish
+                    return Ok(Call::Draft {
+                        collection,
+                        id: item_id(op, name)?,
+                    });
+                }
+                Verb::Discard => {
+                    check_children(op, name, &["id", "expectedDraftVersion"], &[])?;
+                    return Ok(Call::Discard {
+                        collection,
+                        id: item_id(op, name)?,
+                        expected_draft_version: expected_version(op)?,
+                    });
+                }
+                Verb::Publish => {
+                    check_children(op, name, &["id", "expectedDraftVersion"], &[])?;
+                    WorkflowOp::Publish {
+                        expected_draft_version: expected_version(op)?,
+                    }
                 }
                 Verb::Unpublish => {
                     check_children(op, name, &["id", "archive"], &[])?;
@@ -231,6 +259,30 @@ fn number<T: std::str::FromStr>(e: &Element, name: &str) -> Result<T, Fault> {
     e.trimmed()
         .parse::<T>()
         .map_err(|_| Fault::invalid_request(format!("'{name}' must be a non-negative integer")))
+}
+
+/// The optional `version` element: `published` (default) or `draft`.
+fn item_version(op: &Element) -> Result<ItemVersion, Fault> {
+    match op.child(TNS, "version") {
+        None => Ok(ItemVersion::Published),
+        Some(e) => ItemVersion::parse(e.trimmed()).ok_or_else(|| {
+            Fault::invalid_value("version", "version must be 'published' or 'draft'")
+        }),
+    }
+}
+
+/// The optional `expectedDraftVersion` element.
+fn expected_version(op: &Element) -> Result<Option<i64>, Fault> {
+    op.child(TNS, "expectedDraftVersion")
+        .map(|e| {
+            e.trimmed().parse::<i64>().map_err(|_| {
+                Fault::invalid_value(
+                    "expectedDraftVersion",
+                    "expectedDraftVersion must be an integer",
+                )
+            })
+        })
+        .transpose()
 }
 
 fn boolean(e: &Element, name: &str) -> Result<bool, Fault> {

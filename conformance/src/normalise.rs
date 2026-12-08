@@ -27,7 +27,7 @@ pub const NORMALISATIONS: &[(&str, &str)] = &[
     ),
     (
         "system timestamps",
-        "`created_at`, `updated_at` and (content workflow) `published_at` are the server's clock and compare as `<ts>`; `publish_at` and `unpublish_at` are set by the caller and compare as instants",
+        "`created_at`, `updated_at` and (content workflow) `published_at` are the server's clock and compare as `<ts>`; `publish_at` and `unpublish_at` are set by the caller and compare as instants; in the description of a pending draft version (ADR-017) the `version` token and the actors (`created_by`, `updated_by`) compare as `<v>` and `<actor>`",
     ),
     (
         "bigint, integer",
@@ -154,6 +154,14 @@ impl Normaliser {
                 },
                 "created_at" | "updated_at" | "published_at" if !v.is_null() => {
                     Json::String("<ts>".into())
+                }
+                // what is pending on an item (ADR-017): the version token comes
+                // from a sequence and the actors are real ids
+                "version" if obj.contains_key("changed_fields") => Json::String("<v>".into()),
+                "created_by" | "updated_by"
+                    if obj.contains_key("changed_fields") && !v.is_null() =>
+                {
+                    Json::String("<actor>".into())
                 }
                 _ => {
                     let ty = def

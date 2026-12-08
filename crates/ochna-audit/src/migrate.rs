@@ -27,10 +27,16 @@ pub struct Step {
 
 /// All steps, in order. Never edit a released step: append a new one (an edit
 /// changes its checksum and `migrate` refuses to continue).
-pub const STEPS: &[Step] = &[Step {
-    name: "0001_activity_revisions",
-    sql: include_str!("../migrations/0001_activity_revisions.sql"),
-}];
+pub const STEPS: &[Step] = &[
+    Step {
+        name: "0001_activity_revisions",
+        sql: include_str!("../migrations/0001_activity_revisions.sql"),
+    },
+    Step {
+        name: "0002_item_drafts",
+        sql: include_str!("../migrations/0002_item_drafts.sql"),
+    },
+];
 
 /// Hex sha256 of a step's SQL.
 pub fn checksum(sql: &str) -> String {

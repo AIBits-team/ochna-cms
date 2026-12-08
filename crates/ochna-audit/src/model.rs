@@ -21,6 +21,11 @@ pub mod actions {
     pub const ITEM_PUBLISH: &str = "item.publish";
     pub const ITEM_UNPUBLISH: &str = "item.unpublish";
     pub const ITEM_SCHEDULE: &str = "item.schedule";
+    /// Content versions (ADR-017): an edit of a published item was saved as a
+    /// pending draft version (the published item is unchanged), or a pending
+    /// draft version was discarded.
+    pub const ITEM_DRAFT: &str = "item.draft";
+    pub const ITEM_DRAFT_DISCARD: &str = "item.draft_discard";
     pub const SCHEMA_APPLY: &str = "schema.apply";
     pub const PERMISSION_CHANGE: &str = "permission.change";
     pub const AUTH_LOGIN: &str = "auth.login";

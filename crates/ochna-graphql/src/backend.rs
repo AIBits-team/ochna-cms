@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use ochna_auth::{Accountability, Action};
-use ochna_query::{Filter, Output, Record, SortSpec, Target, WorkflowOp};
+use ochna_query::{Filter, ItemVersion, Output, Record, SortSpec, Target, WorkflowOp};
 use ochna_schema::SchemaSnapshot;
 use serde_json::{Value, json};
 
@@ -83,6 +83,8 @@ pub struct ReadParams {
     pub limit: Option<u32>,
     pub offset: u64,
     pub total_count: bool,
+    /// `Draft` shows pending draft versions (ADR-017).
+    pub version: ItemVersion,
 }
 
 /// The operations the adapter performs, all of them through the enforcement
@@ -121,6 +123,58 @@ pub trait Backend: Send + Sync + 'static {
         collection: &str,
         target: Target,
     ) -> Result<Vec<Record>, GqlError>;
+
+    /// [`update`](Backend::update) for one item that also checks
+    /// `expected_draft_version` against its pending draft version (ADR-017).
+    async fn update_with(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        target: Target,
+        patch: Record,
+        expected_draft_version: Option<i64>,
+    ) -> Result<Vec<Record>, GqlError> {
+        if expected_draft_version.is_some() {
+            return Err(GqlError::new(
+                501,
+                "not_supported",
+                "this backend has no draft versions",
+            ));
+        }
+        self.update(who, collection, target, patch).await
+    }
+
+    /// What is pending on one item (ADR-017).
+    async fn draft_info(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        _id: uuid::Uuid,
+    ) -> Result<Record, GqlError> {
+        let _ = (who, collection);
+        Err(GqlError::new(
+            501,
+            "not_supported",
+            "this backend has no draft versions",
+        ))
+    }
+
+    /// Discard the pending draft version of one item (ADR-017); returns the
+    /// published item.
+    async fn discard_draft(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        _id: uuid::Uuid,
+        _expected_draft_version: Option<i64>,
+    ) -> Result<Record, GqlError> {
+        let _ = (who, collection);
+        Err(GqlError::new(
+            501,
+            "not_supported",
+            "this backend has no draft versions",
+        ))
+    }
 
     /// Publish, unpublish or schedule items (the `publish` permission;
     /// ADR-013). Returns the items that changed; for one item that is already

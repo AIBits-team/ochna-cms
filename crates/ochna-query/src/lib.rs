@@ -26,6 +26,6 @@ pub use filter::{
     Condition, Filter, MAX_FILTER_CONDITIONS, MAX_FILTER_DEPTH, MAX_IN_VALUES, Op, VarContext,
 };
 pub use ir::{
-    CreateOp, DEFAULT_LIMIT, DeleteOp, FieldSelector, MAX_BATCH, MAX_LIMIT, Operation, Output,
-    ReadOp, Record, Scope, SortSpec, Target, UpdateOp, WorkflowOp,
+    CreateOp, DEFAULT_LIMIT, DeleteOp, FieldSelector, ItemVersion, MAX_BATCH, MAX_LIMIT, Operation,
+    Output, ReadOp, Record, Scope, SortSpec, Target, UpdateOp, WorkflowOp,
 };

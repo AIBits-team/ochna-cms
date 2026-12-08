@@ -73,11 +73,14 @@ pub enum Verb {
     Publish,
     Unpublish,
     Schedule,
+    /// Content versions (ADR-017): what is pending on an item, and dropping it.
+    Draft,
+    Discard,
 }
 
 impl Verb {
     /// Every verb a request may name.
-    pub const ALL: [Verb; 10] = [
+    pub const ALL: [Verb; 12] = [
         Verb::List,
         Verb::Get,
         Verb::Create,
@@ -88,6 +91,8 @@ impl Verb {
         Verb::Publish,
         Verb::Unpublish,
         Verb::Schedule,
+        Verb::Draft,
+        Verb::Discard,
     ];
 
     /// The verbs every collection has.
@@ -102,7 +107,13 @@ impl Verb {
     ];
 
     /// The verbs of a collection with a content workflow.
-    pub const WORKFLOW: [Verb; 3] = [Verb::Publish, Verb::Unpublish, Verb::Schedule];
+    pub const WORKFLOW: [Verb; 5] = [
+        Verb::Publish,
+        Verb::Unpublish,
+        Verb::Schedule,
+        Verb::Draft,
+        Verb::Discard,
+    ];
 
     pub fn is_workflow(self) -> bool {
         Verb::WORKFLOW.contains(&self)
@@ -120,6 +131,8 @@ impl Verb {
             Verb::Publish => "publish",
             Verb::Unpublish => "unpublish",
             Verb::Schedule => "schedule",
+            Verb::Draft => "draft",
+            Verb::Discard => "discard",
         }
     }
 
@@ -131,6 +144,7 @@ impl Verb {
             Verb::Update | Verb::BulkUpdate => Access::Update,
             Verb::Delete | Verb::BulkDelete => Access::Delete,
             Verb::Publish | Verb::Unpublish | Verb::Schedule => Access::Publish,
+            Verb::Draft | Verb::Discard => Access::Draft,
         }
     }
 }

@@ -103,6 +103,38 @@ pub(crate) fn page_args(a: &ObjectAccessor<'_>) -> Result<(Option<u32>, u64), Gq
     Ok((limit, offset))
 }
 
+/// An optional `BigInt` argument (a number or a numeric string).
+pub(crate) fn opt_i64_arg(a: &ObjectAccessor<'_>, name: &str) -> Result<Option<i64>, GqlError> {
+    match a.get(name) {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => {
+            if let Ok(n) = v.i64() {
+                return Ok(Some(n));
+            }
+            v.string()
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(Some)
+                .ok_or_else(|| GqlError::invalid_value(name, format!("{name} must be an integer")))
+        }
+    }
+}
+
+/// The optional `version: ItemVersion` argument.
+pub(crate) fn version_arg(a: &ObjectAccessor<'_>) -> Result<ochna_query::ItemVersion, GqlError> {
+    match a.get("version") {
+        None => Ok(ochna_query::ItemVersion::Published),
+        Some(v) if v.is_null() => Ok(ochna_query::ItemVersion::Published),
+        Some(v) => {
+            let name = v.enum_name().map_err(arg_err)?;
+            ochna_query::ItemVersion::parse(name).ok_or_else(|| {
+                GqlError::invalid_value("version", "version must be PUBLISHED or DRAFT")
+            })
+        }
+    }
+}
+
 /// An input object (`XCreateInput` / `XUpdateInput`) as an item. Fields that
 /// are absent stay absent; an explicit `null` is sent as `null`. A `BigInt`
 /// given as a numeric string is turned into a number, because the IR (like

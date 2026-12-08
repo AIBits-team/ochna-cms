@@ -21,7 +21,7 @@
 
 use std::future::Future;
 
-use ochna_query::{Target, WorkflowOp, ir::Record};
+use ochna_query::{ItemVersion, Target, WorkflowOp, ir::Record};
 use ochna_schema::SchemaSnapshot;
 use serde_json::{Value, json};
 
@@ -151,13 +151,34 @@ pub fn rest_request(call: &Call) -> HttpRequest {
         Call::List { args, .. } => {
             json_request("GET", format!("/items/{c}{}", list_query(args)), None)
         }
-        Call::Get { id, fields, .. } => {
-            let q = fields
-                .as_ref()
-                .map(|f| format!("?fields={}", csv_fields(f)))
-                .unwrap_or_default();
-            json_request("GET", format!("/items/{c}/{id}{q}"), None)
+        Call::Get {
+            id,
+            fields,
+            version,
+            ..
+        } => {
+            let mut q = Vec::new();
+            if let Some(f) = fields {
+                q.push(format!("fields={}", csv_fields(f)));
+            }
+            if *version == ItemVersion::Draft {
+                q.push("version=draft".to_string());
+            }
+            json_request("GET", format!("/items/{c}/{id}{}", query_string(&q)), None)
         }
+        Call::Draft { id, .. } => json_request("GET", format!("/items/{c}/{id}/draft"), None),
+        Call::Discard {
+            id,
+            expected_draft_version,
+            ..
+        } => json_request(
+            "DELETE",
+            format!(
+                "/items/{c}/{id}/draft{}",
+                expected_query(*expected_draft_version)
+            ),
+            None,
+        ),
         Call::Create { items, .. } => json_request(
             "POST",
             format!("/items/{c}"),
@@ -165,9 +186,14 @@ pub fn rest_request(call: &Call) -> HttpRequest {
                 items.iter().cloned().map(Value::Object).collect(),
             )),
         ),
-        Call::Update { id, patch, .. } => json_request(
+        Call::Update {
+            id,
+            patch,
+            expected_draft_version,
+            ..
+        } => json_request(
             "PATCH",
-            format!("/items/{c}/{id}"),
+            format!("/items/{c}/{id}{}", expected_query(*expected_draft_version)),
             Some(Value::Object(patch.clone())),
         ),
         Call::Delete { id, .. } => json_request("DELETE", format!("/items/{c}/{id}"), None),
@@ -182,7 +208,16 @@ pub fn rest_request(call: &Call) -> HttpRequest {
             Some(target_json(target.as_ref())),
         ),
         Call::Workflow { id, op, .. } => match op {
-            WorkflowOp::Publish => json_request("POST", format!("/items/{c}/{id}/publish"), None),
+            WorkflowOp::Publish {
+                expected_draft_version,
+            } => json_request(
+                "POST",
+                format!(
+                    "/items/{c}/{id}/publish{}",
+                    expected_query(*expected_draft_version)
+                ),
+                None,
+            ),
             WorkflowOp::Unpublish { archive } => json_request(
                 "POST",
                 format!(
@@ -215,6 +250,20 @@ pub fn rest_request(call: &Call) -> HttpRequest {
             }
         },
     }
+}
+
+fn query_string(q: &[String]) -> String {
+    if q.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", q.join("&"))
+    }
+}
+
+fn expected_query(expected: Option<i64>) -> String {
+    expected
+        .map(|n| format!("?expected_draft_version={n}"))
+        .unwrap_or_default()
 }
 
 fn target_json(target: Option<&Target>) -> Value {
@@ -251,11 +300,10 @@ fn list_query(a: &ListArgs) -> String {
     if a.total_count {
         q.push("meta=total_count".into());
     }
-    if q.is_empty() {
-        String::new()
-    } else {
-        format!("?{}", q.join("&"))
+    if a.version == ItemVersion::Draft {
+        q.push("version=draft".into());
     }
+    query_string(&q)
 }
 
 /// Read a REST response to `call` as an [`Outcome`].
@@ -308,6 +356,10 @@ pub fn soap_outcome(snapshot: &SchemaSnapshot, call: &Call, reply: &HttpReply) -
     match parse_response(snapshot, call.collection(), &reply.body) {
         Ok(Reply::Rows { rows, total_count }) => Outcome::Rows { rows, total_count },
         Ok(Reply::Deleted(_)) => Outcome::Deleted,
+        Ok(Reply::Draft(info)) => Outcome::Rows {
+            rows: vec![info],
+            total_count: None,
+        },
         Err(f) => Outcome::Failed {
             status: f.status,
             code: f.code,
@@ -333,6 +385,7 @@ mod tests {
                 limit: Some(5),
                 offset: 10,
                 total_count: true,
+                version: ItemVersion::Published,
             },
         });
         assert_eq!(list.method, "GET");
@@ -355,6 +408,7 @@ mod tests {
             collection: "article".into(),
             id,
             fields: None,
+            version: ItemVersion::Published,
         });
         assert_eq!(get.path, format!("/items/article/{id}"));
     }

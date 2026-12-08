@@ -206,6 +206,28 @@ pub enum Target {
     Filter(Filter),
 }
 
+/// Which version of an item a read returns (ADR-017). `Published` is what
+/// readers see. `Draft` overlays the pending draft version of items that have
+/// one on top of the published item, for callers who may update or publish.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemVersion {
+    #[default]
+    Published,
+    Draft,
+}
+
+impl ItemVersion {
+    /// `published` or `draft` (case-insensitive).
+    pub fn parse(s: &str) -> Option<ItemVersion> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "published" => Some(ItemVersion::Published),
+            "draft" => Some(ItemVersion::Draft),
+            _ => None,
+        }
+    }
+}
+
 /// A step of the content workflow (ADR-013) on the items of a collection that
 /// has one. Adapters build it from their protocol's request; the enforcement
 /// point checks the `publish` permission and runs it as an update of the
@@ -215,9 +237,15 @@ pub enum Target {
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum WorkflowOp {
     /// `status` becomes `published`, `published_at` the current time and a
-    /// pending `publish_at` is consumed. Items already published are left
-    /// alone.
-    Publish,
+    /// pending `publish_at` is consumed. An item that is already published
+    /// is left alone unless it has a pending draft version (ADR-017), which
+    /// then becomes the published content. With `expected_draft_version` the
+    /// publish only happens if the item's pending draft still has exactly
+    /// that version (`0`: no draft), otherwise it is a `409`; for one item.
+    Publish {
+        #[serde(default)]
+        expected_draft_version: Option<i64>,
+    },
     /// A published item goes back to `draft` (or to `archived`); a pending
     /// `unpublish_at` is consumed. Items that are not published are left
     /// alone.

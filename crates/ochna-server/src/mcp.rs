@@ -192,6 +192,7 @@ impl Backend for ServerBackend {
             limit: p.limit,
             offset: p.offset,
             total_count: p.total_count,
+            ..Default::default()
         };
         match self.enforcer.read(who, collection, params).await {
             Ok(o) => Ok(o),

@@ -94,14 +94,39 @@ paused agent can neither propose nor have its pending sets applied.
 
 ## Phase 3 - Content, publishing, AI panel (months 5-8)
 
-Content workflows and publishing, an AI/agent panel in the admin, and resilience work.
+Content workflows and publishing, an AI/agent panel in the admin, and resilience work. Four work streams, each with its own
+branch and pull request:
 
-**Exit gate:**
+| Stream | Scope | State |
+| ------ | ----- | ----- |
+| Content workflows | Draft / published states for items, scheduled publish and unpublish, publish permission and approval, revisions integrated with the workflow (ADR-009). Closes the "drafts" and "publish operations" follow-ups of Phase 2.5. | Not started |
+| Omni publishing | `ochna-omni`: channel adapter trait, post scheduler with idempotency and rate limits, token vault, approvals; adapters for **Telegram**, **Facebook Page** and **Mastodon**. | Not started |
+| Agent panel and review | Change-set review screen and agent panel in the admin; approval by people who are not administrators; agent budgets enforced. Closes the Phase 2.5 follow-ups. | Not started |
+| Resilience | A chaos harness (multi-node, fault injection) with the scenarios and pass criteria below, run nightly in CI. | Not started |
 
-- a chaos test passes (TODO: define the failure scenarios and pass criteria);
-- a post is published to three platforms (TODO: name the platforms);
-- a non-developer adds a field through the agent panel (TODO: define the acceptance
-  procedure).
+**Exit gate** (all three must hold):
+
+1. **Chaos test passes.** An automated harness runs three server nodes against one PostgreSQL (plus the Flex database) under a
+   mixed load: reads, writes and schema changes over REST, GraphQL and SOAP, with a client that records every write the
+   server acknowledged. It injects, one at a time and then in a random sequence: (a) `kill -9` of a node, (b) a PostgreSQL
+   restart (all connections dropped), (c) a node frozen for 10 seconds (`SIGSTOP`/`SIGCONT`), (d) a schema change
+   issued while another node is down, which then rejoins, (e) the Flex database unavailable. Pass criteria:
+   - no acknowledged write is lost and no row is corrupted (the recorded writes are compared with the database afterwards);
+   - the registry and the physical tables never disagree, and no half-applied schema change is visible;
+   - during (c) and (e), requests to unaffected collections on the other nodes keep succeeding (at most 1 % errors);
+   - within 5 seconds of recovery all nodes serve the same schema version and `/ready` is green again;
+   - a failed node never serves stale schema after it rejoins.
+2. **A post is published to three platforms: Telegram, Facebook Page and Mastodon.** One scheduled post, approved by a
+   person, is delivered once to each platform (retries never duplicate it; a platform outage only delays that platform) and its
+   result is recorded. CI proves this against local servers that implement each platform's real API contract; a runbook
+   (`docs/omni-runbook.md`) describes the manual run with real accounts, which needs credentials the project owner supplies.
+3. **A non-developer adds a field through the agent panel.** Acceptance procedure: a person with an Editor role, no
+   administrator rights and no command line, opens the agent panel in the admin and asks for a new text field on an existing
+   collection; the agent proposes it through MCP as a change set; the review screen shows a plain-language summary and
+   the risk class; a designated approver (not necessarily an administrator) approves it in the screen; the field then
+   appears in the content form and in REST, GraphQL and SOAP, without restarting anything; undo from the same screen removes it
+   again. Automated as a browser end-to-end test with a scripted agent (no live model in CI); the manual run with Claude
+   Code over MCP is described in `docs/mcp.md`.
 
 ## Phase 4 - Ecosystem and 1.0 (months 8-12)
 

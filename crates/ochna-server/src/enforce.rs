@@ -37,7 +37,8 @@ use crate::{
 
 mod workflow;
 
-pub use workflow::{ScheduleRun, WorkflowOp};
+pub use ochna_query::WorkflowOp;
+pub use workflow::{MAX_SCHEDULE_BATCH, ScheduleRun};
 
 /// System columns a client may never set.
 pub const RESERVED_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];

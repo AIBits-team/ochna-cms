@@ -16,33 +16,12 @@ use serde_json::Map;
 
 use super::*;
 
-/// What a workflow request does to the targeted items.
-#[derive(Debug, Clone, PartialEq)]
-pub enum WorkflowOp {
-    /// `status` becomes `published`, `published_at` the current time and a
-    /// pending `publish_at` is consumed. Items already published are left
-    /// alone.
-    Publish,
-    /// A published item goes back to `draft` (or to `archived`); a pending
-    /// `unpublish_at` is consumed. Items that are not published are left
-    /// alone.
-    Unpublish { archive: bool },
-    /// Set (`Some(Some(t))`), clear (`Some(None)`) or leave alone (`None`)
-    /// the schedule. Timestamps are RFC 3339 and must lie in the future.
-    Schedule {
-        publish_at: Option<Option<String>>,
-        unpublish_at: Option<Option<String>>,
-    },
-}
-
-impl WorkflowOp {
-    /// The activity action recorded for the step.
-    pub fn activity(&self) -> &'static str {
-        match self {
-            WorkflowOp::Publish => ochna_audit::actions::ITEM_PUBLISH,
-            WorkflowOp::Unpublish { .. } => ochna_audit::actions::ITEM_UNPUBLISH,
-            WorkflowOp::Schedule { .. } => ochna_audit::actions::ITEM_SCHEDULE,
-        }
+/// The activity action recorded for a step.
+fn activity_of(op: &WorkflowOp) -> &'static str {
+    match op {
+        WorkflowOp::Publish => ochna_audit::actions::ITEM_PUBLISH,
+        WorkflowOp::Unpublish { .. } => ochna_audit::actions::ITEM_UNPUBLISH,
+        WorkflowOp::Schedule { .. } => ochna_audit::actions::ITEM_SCHEDULE,
     }
 }
 
@@ -420,7 +399,7 @@ impl Applied {
             full: self.full.clone(),
             change_set,
             actor,
-            workflow: Some(op.activity()),
+            workflow: Some(activity_of(op)),
         })
     }
 }

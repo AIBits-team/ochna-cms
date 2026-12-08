@@ -17,6 +17,7 @@
 use serde_json::Value as Json;
 
 pub use ochna_graphql::parity::{BulkTarget, ListOp, LogicalOp as Op};
+pub use ochna_query::WorkflowOp;
 
 /// The four ways of reaching the node. SOAP 1.1 and 1.2 share an adapter but
 /// not their wire format, so both are run.
@@ -52,6 +53,8 @@ pub struct CollectionSpec {
     pub name: &'static str,
     /// The `fields` array of the request.
     pub fields: Json,
+    /// Created with `"workflow": "draft_publish"` (ADR-013).
+    pub workflow: bool,
 }
 
 /// A role and its permissions (`PUT /roles/{id}/permissions`). The name
@@ -104,7 +107,23 @@ impl Fixture {
     }
 
     pub fn collection(mut self, name: &'static str, fields: Json) -> Self {
-        self.collections.push(CollectionSpec { name, fields });
+        self.collections.push(CollectionSpec {
+            name,
+            fields,
+            workflow: false,
+        });
+        self
+    }
+
+    /// A collection with the draft/publish content workflow (ADR-013). Seed
+    /// rows of it must give `status` (a seed row is inserted raw, without the
+    /// column default).
+    pub fn workflow_collection(mut self, name: &'static str, fields: Json) -> Self {
+        self.collections.push(CollectionSpec {
+            name,
+            fields,
+            workflow: true,
+        });
         self
     }
 
@@ -195,6 +214,10 @@ pub struct Admin {
 pub enum Action {
     Op(Op),
     Admin(Admin),
+    /// One run of the node's scheduler with a controlled clock: every
+    /// scheduled publication or unpublication due at this instant (RFC 3339)
+    /// is applied. The wall clock never decides a scenario.
+    Tick(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +258,17 @@ impl Step {
                 path: path.into(),
                 body,
             }),
+            expect: Expect::Ok,
+            diverge: Vec::new(),
+        }
+    }
+
+    /// Run the scheduler as if the time were `as_of` (RFC 3339).
+    pub fn tick(label: &'static str, as_of: &'static str) -> Step {
+        Step {
+            label,
+            who: "admin",
+            action: Action::Tick(as_of),
             expect: Expect::Ok,
             diverge: Vec::new(),
         }
@@ -435,6 +469,44 @@ pub fn delete_where(collection: &str, filter: Json) -> Op {
     }
 }
 
+pub fn publish(collection: &str, id: &str, fields: &[&str]) -> Op {
+    Op::Workflow {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+        step: WorkflowOp::Publish,
+    }
+}
+
+/// Unpublish to `draft`, or to `archived` with `archive`.
+pub fn unpublish(collection: &str, id: &str, archive: bool, fields: &[&str]) -> Op {
+    Op::Workflow {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+        step: WorkflowOp::Unpublish { archive },
+    }
+}
+
+/// Schedule: `None` leaves a date alone, `Some(None)` clears it.
+pub fn schedule(
+    collection: &str,
+    id: &str,
+    publish_at: Option<Option<&str>>,
+    unpublish_at: Option<Option<&str>>,
+    fields: &[&str],
+) -> Op {
+    Op::Workflow {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+        step: WorkflowOp::Schedule {
+            publish_at: publish_at.map(|d| d.map(String::from)),
+            unpublish_at: unpublish_at.map(|d| d.map(String::from)),
+        },
+    }
+}
+
 /// The collection an operation addresses.
 pub fn collection_of(op: &Op) -> &str {
     match op {
@@ -445,7 +517,8 @@ pub fn collection_of(op: &Op) -> &str {
         | Op::Update { collection, .. }
         | Op::UpdateMany { collection, .. }
         | Op::Delete { collection, .. }
-        | Op::DeleteMany { collection, .. } => collection,
+        | Op::DeleteMany { collection, .. }
+        | Op::Workflow { collection, .. } => collection,
     }
 }
 

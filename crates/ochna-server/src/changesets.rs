@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     audit::SchemaAudit,
-    enforce::{Enforcer, reject_reserved},
+    enforce::{Enforcer, WorkflowOp, reject_reserved},
     error::ApiError,
 };
 
@@ -45,6 +45,33 @@ impl ItemGate for Enforcer {
         write: ItemWrite,
         change_set: Option<Uuid>,
     ) -> Result<Vec<Record>, GateError> {
+        if let ItemWrite::Publish {
+            collection,
+            key,
+            unpublish,
+        } = write
+        {
+            let op = if unpublish {
+                WorkflowOp::Unpublish { archive: false }
+            } else {
+                WorkflowOp::Publish
+            };
+            return match self
+                .workflow_in(
+                    conn,
+                    snapshot,
+                    who,
+                    &collection,
+                    Target::Id(key),
+                    op,
+                    change_set,
+                )
+                .await
+            {
+                Ok(rows) => Ok(rows),
+                Err(e) => Err(gate_error(e).await),
+            };
+        }
         let (collection, action, op) = match write {
             ItemWrite::Create { collection, data } => {
                 reject_reserved(&data).map_err(gate_error_sync)?;
@@ -74,6 +101,7 @@ impl ItemGate for Enforcer {
                 });
                 (collection, Action::Delete, op)
             }
+            ItemWrite::Publish { .. } => unreachable!("handled above"),
         };
         match self
             .write_in(conn, snapshot, who, &collection, action, op, change_set)

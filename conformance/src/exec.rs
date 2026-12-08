@@ -71,6 +71,7 @@ pub fn resolve(world: &World, op: &Op, snapshot: &SchemaSnapshot) -> Op {
             sub(data);
         }
         Op::DeleteMany { target: t, .. } => target(t),
+        Op::Workflow { id, .. } => sub_s(id),
     }
     let all = |collection: &str| {
         let mut out: Vec<String> = ochna_schema::ident::SYSTEM_COLUMNS
@@ -90,6 +91,7 @@ pub fn resolve(world: &World, op: &Op, snapshot: &SchemaSnapshot) -> Op {
         | Op::CreateMany { fields, .. }
         | Op::Update { fields, .. }
         | Op::UpdateMany { fields, .. }
+        | Op::Workflow { fields, .. }
             if fields == &["*"] =>
         {
             *fields = all(&c)
@@ -219,7 +221,9 @@ fn from_soap(op: &Op, o: SoapOutcome) -> Raw {
                     total_count,
                 },
                 Op::Get { .. } => ok(rows.into_iter().next().map_or(Json::Null, Json::Object)),
-                Op::Create { fields, .. } | Op::Update { fields, .. } => {
+                Op::Create { fields, .. }
+                | Op::Update { fields, .. }
+                | Op::Workflow { fields, .. } => {
                     ok(rows.first().map_or(Json::Null, |r| project(r, fields)))
                 }
                 Op::CreateMany { fields, .. } | Op::UpdateMany { fields, .. } => ok(Json::Array(
@@ -330,6 +334,16 @@ pub fn to_call(op: &Op) -> Result<Call, String> {
         } => Call::BulkDelete {
             collection: collection.clone(),
             target: target(t)?,
+        },
+        Op::Workflow {
+            collection,
+            id,
+            step,
+            ..
+        } => Call::Workflow {
+            collection: collection.clone(),
+            id: uuid(id)?,
+            op: step.clone(),
         },
     })
 }

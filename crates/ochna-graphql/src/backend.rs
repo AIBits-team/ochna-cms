@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use ochna_auth::{Accountability, Action};
-use ochna_query::{Filter, Output, Record, SortSpec, Target};
+use ochna_query::{Filter, Output, Record, SortSpec, Target, WorkflowOp};
 use ochna_schema::SchemaSnapshot;
 use serde_json::{Value, json};
 
@@ -121,6 +121,24 @@ pub trait Backend: Send + Sync + 'static {
         collection: &str,
         target: Target,
     ) -> Result<Vec<Record>, GqlError>;
+
+    /// Publish, unpublish or schedule items (the `publish` permission;
+    /// ADR-013). Returns the items that changed; for one item that is already
+    /// in the requested state, the item itself.
+    async fn workflow(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        _target: Target,
+        _op: WorkflowOp,
+    ) -> Result<Vec<Record>, GqlError> {
+        let _ = (who, collection);
+        Err(GqlError::new(
+            501,
+            "not_supported",
+            "this backend has no content workflow",
+        ))
+    }
 
     /// May the caller attempt `action` on `collection` at all? Used by
     /// requests that turn out to be no-ops (an empty id list).

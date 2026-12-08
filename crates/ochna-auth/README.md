@@ -37,7 +37,7 @@ match auth.policy().resolve(&who, "articles", Action::Read) {
 | `ochna_auth_migrations` | `(name, applied_at, checksum)`: steps applied by this crate |
 | `ochna_roles` | `id, name (unique, case-insensitive), description, admin_access, app_access, is_system, created_at, updated_at` |
 | `ochna_users` | `id, email (stored lower-case, unique, CHECK email = lower(email)), password_hash (argon2id PHC, NULL for invited), first_name, last_name, status (active/suspended/invited), role_id -> roles (RESTRICT, nullable), created_at, updated_at, last_login_at` |
-| `ochna_permissions` | `id, role_id -> roles (CASCADE; NULL = Public), collection, action (create/read/update/delete), fields text[] (NULL = all), filter jsonb (object, opaque), validation jsonb, presets jsonb`; unique `(role_id, collection, action) NULLS NOT DISTINCT` |
+| `ochna_permissions` | `id, role_id -> roles (CASCADE; NULL = Public), collection, action (create/read/update/delete/publish), fields text[] (NULL = all), filter jsonb (object, opaque), validation jsonb, presets jsonb`; unique `(role_id, collection, action) NULLS NOT DISTINCT` |
 | `ochna_api_tokens` | `id, user_id, name, token_hash bytea (sha256, unique), prefix, created_at, expires_at, last_used_at, revoked_at` |
 | `ochna_refresh_tokens` | `id, user_id, token_hash bytea (sha256, unique), family_id, expires_at, revoked_at, replaced_by, created_at, user_agent, ip` |
 

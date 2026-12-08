@@ -6,6 +6,7 @@ mod fixtures;
 mod lists;
 mod perms;
 mod schema;
+mod workflow;
 mod writes;
 
 use crate::scenario::Scenario;
@@ -20,8 +21,9 @@ pub fn all() -> Vec<Scenario> {
     v.extend(perms::scenarios());
     v.extend(perms::matrix_scenarios());
     v.extend(schema::scenarios());
+    v.extend(workflow::scenarios());
     // Report order: a group's scenarios stay together whichever module wrote them.
-    const ORDER: [&str; 6] = ["list", "get", "write", "err", "perm", "schema"];
+    const ORDER: [&str; 7] = ["list", "get", "write", "err", "perm", "schema", "workflow"];
     v.sort_by_key(|s| {
         ORDER
             .iter()

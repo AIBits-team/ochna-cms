@@ -11,34 +11,95 @@
 use std::sync::Arc;
 
 use ochna_core::{Error, Result};
+use std::time::Duration;
+
 use ochna_flex::{AttributePatch, AttributeSpec, CollectionOptions, FlexConfig, FlexStore};
 use ochna_query::QueryError;
-use ochna_schema::{Change, CollectionDef, FieldDef, FlexHook, HookFuture, SchemaSnapshot};
+use ochna_schema::{
+    Change, CollectionDef, FieldDef, FlexHook, HookFuture, SchemaService, SchemaSnapshot,
+};
 use serde_json::Value as Json;
 use tracing::{info, warn};
 
 /// The node's connection to the flex database.
 pub struct FlexRuntime {
     store: FlexStore,
+    /// Apply the flex migrations when (re)connecting.
+    migrate: bool,
 }
 
+/// How often the flex database is probed once it is up.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
+
 impl FlexRuntime {
-    /// Connect (running the flex migrations unless configured otherwise) and
-    /// start the registry listener, so a registry change made by any node
-    /// clears this node's cache at once.
-    pub async fn connect(cfg: &FlexConfig) -> Result<Arc<FlexRuntime>> {
-        let pool = ochna_flex::connect(cfg).await?;
+    /// Open the flex pool (lazily, so the node starts even when the flex
+    /// database is down), apply the migrations, start the registry listener
+    /// (a registry change made by any node clears this node's cache at once)
+    /// and repair what `schema` declares. When the database cannot be
+    /// reached the node does **not** fail: flex requests answer `503
+    /// flex_unavailable` and the same steps are retried in the background
+    /// until they succeed. Typed collections never depend on this.
+    pub async fn connect(cfg: &FlexConfig, schema: &SchemaService) -> Result<Arc<FlexRuntime>> {
+        let pool = ochna_flex::lazy_pool(cfg)?;
         let store = FlexStore::new(pool, cfg.registry_ttl);
-        store
-            .listen()
-            .await
-            .map_err(|e| Error::Config(format!("flex registry listener: {e}")))?;
-        Ok(Arc::new(FlexRuntime { store }))
+        let rt = Arc::new(FlexRuntime {
+            store,
+            migrate: cfg.migrate,
+        });
+        match rt.bring_up(schema).await {
+            Ok(()) => {
+                rt.store.set_available(true);
+                rt.store.spawn_health_probe(HEALTH_INTERVAL);
+            }
+            Err(e) => {
+                warn!(error = %e, "flex database not usable yet; flex collections answer 503 until it is");
+                rt.store.set_available(false);
+                let (rt, schema) = (rt.clone(), schema.clone());
+                tokio::spawn(async move {
+                    let mut delay = Duration::from_millis(500);
+                    loop {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                        match rt.bring_up(&schema).await {
+                            Ok(()) => {
+                                rt.store.set_available(true);
+                                rt.store.spawn_health_probe(HEALTH_INTERVAL);
+                                return;
+                            }
+                            Err(e) => warn!(error = %e, "flex database still not usable"),
+                        }
+                    }
+                });
+            }
+        }
+        Ok(rt)
+    }
+
+    /// Migrations, registry listener, repair of an interrupted mirror.
+    async fn bring_up(&self, schema: &SchemaService) -> Result<()> {
+        if self.migrate {
+            ochna_flex::migrate(self.store.pool()).await?;
+        } else {
+            sqlx::query("SELECT 1").execute(self.store.pool()).await?;
+        }
+        self.store.listen().await.map_err(map_query)?;
+        // Create what a previous, interrupted mirror left out.
+        match self.reconcile(&schema.snapshot()).await {
+            Err(Error::Database(e)) if ochna_db::is_unavailable(&e) => Err(Error::Database(e)),
+            Err(e) => {
+                tracing::error!(error = %e, "reconciling flex collections failed");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
     }
 
     /// Use an existing store (tests, embedding).
     pub fn from_store(store: FlexStore) -> Arc<FlexRuntime> {
-        Arc::new(FlexRuntime { store })
+        Arc::new(FlexRuntime {
+            store,
+            migrate: false,
+        })
     }
 
     pub fn store(&self) -> &FlexStore {

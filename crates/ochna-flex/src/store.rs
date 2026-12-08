@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -105,6 +105,9 @@ struct Inner {
     cache: Cache,
     /// Longest an inference transaction waits for the collection lock, in ms.
     inference_lock_timeout_ms: AtomicU64,
+    /// Whether the flex database is believed reachable (see
+    /// [`FlexStore::is_available`]).
+    available: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -128,8 +131,51 @@ impl FlexStore {
                 pool,
                 cache: Cache::new(registry_ttl),
                 inference_lock_timeout_ms: AtomicU64::new(5000),
+                available: AtomicBool::new(true),
             }),
         }
+    }
+
+    /// Whether the flex database is believed reachable. Requests are failed
+    /// at once (instead of waiting for a pooled connection) while it is not.
+    /// Starts `true`; flipped by [`set_available`](Self::set_available) (the
+    /// server does so when a connection fails) and restored by
+    /// [`spawn_health_probe`](Self::spawn_health_probe).
+    pub fn is_available(&self) -> bool {
+        self.inner.available.load(Ordering::Relaxed)
+    }
+
+    pub fn set_available(&self, available: bool) {
+        let was = self.inner.available.swap(available, Ordering::Relaxed);
+        if was && !available {
+            tracing::warn!("flex database unreachable: flex requests fail fast until it answers");
+        } else if !was && available {
+            tracing::info!("flex database reachable again");
+        }
+    }
+
+    /// Check the database every `interval` with a trivial query and keep
+    /// [`is_available`](Self::is_available) current. The task ends when the
+    /// store is dropped.
+    pub fn spawn_health_probe(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(inner) = weak.upgrade() else { return };
+                let probe = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    sqlx::query("SELECT 1").execute(&inner.pool),
+                )
+                .await;
+                let ok = matches!(probe, Ok(Ok(_)));
+                let store = FlexStore { inner };
+                // a failed probe never overrides a bring-up that is still running
+                if ok != store.is_available() {
+                    store.set_available(ok);
+                }
+            }
+        })
     }
 
     /// How long a write that has to define inferred attributes waits for the
@@ -159,10 +205,12 @@ impl FlexStore {
         let weak = Arc::downgrade(&self.inner);
         Ok(tokio::spawn(async move {
             loop {
-                let msg = l.recv().await;
+                let msg = l.try_recv().await;
                 let Some(inner) = weak.upgrade() else { return };
                 match msg {
-                    Ok(n) => inner.cache.invalidate(n.payload()),
+                    Ok(Some(n)) => inner.cache.invalidate(n.payload()),
+                    // Reconnected under us: notifications may have been missed.
+                    Ok(None) => inner.cache.clear(),
                     Err(e) => {
                         // The connection was lost; notifications may be missed.
                         tracing::warn!("flex registry listener: {e}");

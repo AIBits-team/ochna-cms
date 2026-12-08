@@ -14,7 +14,15 @@
 //!
 //! Any failure rolls everything back together: Postgres has transactional DDL.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use ochna_core::{Error, Result, Value};
 use serde::Serialize;
@@ -185,6 +193,52 @@ pub struct SchemaService {
     handle: SchemaHandle,
     node_id: String,
     flex: Option<Arc<dyn FlexHook>>,
+    freshness: Arc<Freshness>,
+}
+
+/// When this node last compared its schema version with the database's.
+///
+/// A node learns of changes through `NOTIFY`, which is lost while its
+/// listener is disconnected and arrives late when the whole process was
+/// stopped (SIGSTOP, a VM pause, a long GC-like stall). [`SchemaService::ensure_fresh`]
+/// closes that gap: a request that finds the last comparison older than the
+/// lease makes one itself before it is served.
+struct Freshness {
+    epoch: Instant,
+    /// Milliseconds since `epoch` of the last successful version check, plus one
+    /// (zero: never).
+    verified_ms: AtomicU64,
+    lease: std::sync::RwLock<Duration>,
+    /// One check at a time; requests that arrive meanwhile wait for its result.
+    gate: tokio::sync::Mutex<()>,
+}
+
+impl Freshness {
+    fn new() -> Self {
+        Freshness {
+            epoch: Instant::now(),
+            verified_ms: AtomicU64::new(0),
+            lease: std::sync::RwLock::new(Duration::from_secs(1)),
+            gate: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn mark(&self) {
+        let ms = self.epoch.elapsed().as_millis() as u64 + 1;
+        self.verified_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    fn age(&self) -> Option<Duration> {
+        let v = self.verified_ms.load(Ordering::Relaxed);
+        if v == 0 {
+            return None;
+        }
+        Some(self.epoch.elapsed().saturating_sub(Duration::from_millis(v - 1)))
+    }
+
+    fn lease(&self) -> Duration {
+        *self.lease.read().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 impl SchemaService {
@@ -201,6 +255,11 @@ impl SchemaService {
             handle: SchemaHandle::new(snapshot),
             node_id: node_id.into(),
             flex: None,
+            freshness: {
+                let f = Freshness::new();
+                f.mark();
+                Arc::new(f)
+            },
         })
     }
 
@@ -209,6 +268,38 @@ impl SchemaService {
     pub fn with_flex_hook(mut self, hook: Arc<dyn FlexHook>) -> Self {
         self.flex = Some(hook);
         self
+    }
+
+    /// How long this node may serve requests without comparing its schema
+    /// version with the database's (see [`ensure_fresh`](Self::ensure_fresh);
+    /// zero turns the check off). The default is one second.
+    pub fn with_lease(self, lease: Duration) -> Self {
+        *self
+            .freshness
+            .lease
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = lease;
+        self
+    }
+
+    /// Make sure the snapshot is not behind the database before a request is
+    /// served: when the last comparison is older than the lease, compare now
+    /// (one `SELECT` of the version counter) and reload if behind. One check
+    /// runs at a time; concurrent callers wait for it. Returns an error only
+    /// when the database could not be asked, which callers treat as "serve
+    /// with what you have" (the request will fail by itself if the database
+    /// is really gone).
+    pub async fn ensure_fresh(&self) -> Result<()> {
+        let lease = self.freshness.lease();
+        if lease.is_zero() || self.freshness.age().is_some_and(|a| a < lease) {
+            return Ok(());
+        }
+        let _one_at_a_time = self.freshness.gate.lock().await;
+        // somebody else checked while we waited
+        if self.freshness.age().is_some_and(|a| a < lease) {
+            return Ok(());
+        }
+        self.refresh_if_stale().await.map(|_| ())
     }
 
     /// Whether flex collections can be created and changed on this node.
@@ -237,11 +328,13 @@ impl SchemaService {
     pub async fn refresh_if_stale(&self) -> Result<bool> {
         let db_version = store::current_version(&self.pool).await?;
         if db_version <= self.handle.version() {
+            self.freshness.mark();
             return Ok(false);
         }
         let snapshot = store::load_snapshot(&self.pool).await?;
         let version = snapshot.version;
         let swapped = self.handle.swap_if_newer(snapshot);
+        self.freshness.mark();
         if swapped {
             info!(node = %self.node_id, version, "schema snapshot swapped");
         }

@@ -97,6 +97,9 @@ pub struct Window {
     pub start_ms: u64,
     pub end_ms: u64,
     pub node: usize,
+    /// Requests to this node are left out of the availability budget (the
+    /// harness itself restarts it during the window).
+    pub skip_node: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -446,6 +449,7 @@ async fn exec_fault(env: &mut Env, p: &Planned) {
             start_ms,
             end_ms: t_recover.0,
             node: p.node,
+            skip_node: None,
         });
     }
     // recovered: every node ready, one schema version, within the bound
@@ -853,6 +857,7 @@ async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
         start_ms,
         end_ms,
         node: usize::MAX,
+        skip_node: (p.variant == 2).then_some(p.node),
     });
     // flex must serve again on every node
     for node in 0..NODES {
@@ -912,7 +917,7 @@ fn analyse_windows(env: &Env, cfg: &Config) {
                 let pool: Vec<_> = samples
                     .iter()
                     .filter(in_window)
-                    .filter(|s| model::is_unaffected(s.coll))
+                    .filter(|s| model::is_unaffected(s.coll) && Some(s.node) != w.skip_node)
                     .collect();
                 budget(env, "(e) flex database down", &pool, cfg);
                 let flex: Vec<_> = samples.iter().filter(in_window).filter(|s| s.coll == FLEX).collect();

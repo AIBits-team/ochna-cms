@@ -25,6 +25,7 @@ pub mod admin;
 pub mod agents;
 pub mod auth;
 pub mod change_sets;
+pub mod expand;
 pub mod items;
 pub mod omni;
 pub mod schema;

@@ -179,8 +179,10 @@ fn item_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
     let id_param = json!({ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } });
     let fields_param = json!({ "name": "fields", "in": "query", "description": "comma separated field names; `*` = all readable", "schema": { "type": "string" } });
 
+    let expand_param = json!({ "name": "expand", "in": "query", "description": "comma separated relations to embed: `<collection>` for a many-to-one through a `uuid` field `<collection>_id`, `<source>_by_<field>` for the reverse (one level; the related collection's permissions apply)", "schema": { "type": "string" } });
     let list_params = json!([
         fields_param,
+        expand_param,
         { "name": "filter", "in": "query", "description": "filter expression (URL encoded JSON)", "schema": { "type": "string" } },
         { "name": "sort", "in": "query", "description": "comma separated, leading `-` = descending", "schema": { "type": "string" } },
         { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 100 } },
@@ -284,7 +286,7 @@ fn item_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
                 "operationId": format!("get_{name}"),
                 "summary": format!("Get one {name} item"),
                 "tags": tag,
-                "parameters": [fields_param],
+                "parameters": [fields_param, expand_param],
                 "responses": {
                     "200": { "description": "the item", "content": json_content(json!({
                         "type": "object", "properties": { "data": item }, "required": ["data"],

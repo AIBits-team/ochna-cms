@@ -40,6 +40,8 @@ pub struct Config {
     /// How long fault (c) freezes a node (the gate says 10 s).
     pub freeze: Duration,
     pub kinds: Vec<FaultKind>,
+    /// Overrides how long (a), (d), (e), (f) and long (b) outages last.
+    pub hold: Option<Duration>,
     pub rps: u64,
     pub workdir: Option<PathBuf>,
     pub keep: bool,
@@ -57,6 +59,7 @@ impl Config {
             profile: Profile::Smoke,
             freeze: Duration::from_secs(4),
             kinds: FaultKind::GATE.to_vec(),
+            hold: None,
             rps: 80,
             workdir: None,
             keep: false,
@@ -77,6 +80,7 @@ impl Config {
                 k.push(FaultKind::Term);
                 k
             },
+            hold: None,
             rps: 80,
             workdir: None,
             keep: false,
@@ -232,9 +236,16 @@ async fn run_inner(
     let api = cluster::login(&cluster.addrs(), 0).await?;
     let shared = Arc::new(Shared::new(api.clone()));
     shared.log("three nodes up, administrator logged in");
-    setup_collections(&api).await?;
+    setup_collections(&shared, &api, &pg.url()).await?;
 
-    let plan = make_plan(cfg.seed, cfg.profile, cfg.duration, cfg.freeze, &cfg.kinds, NODES);
+    let mut plan = make_plan(cfg.seed, cfg.profile, cfg.duration, cfg.freeze, &cfg.kinds, NODES);
+    if let Some(h) = cfg.hold {
+        for p in &mut plan {
+            if p.kind != FaultKind::Freeze && !(p.kind == FaultKind::PgRestart && p.variant != 3) {
+                p.hold = h;
+            }
+        }
+    }
     shared.log(format!("fault plan for seed {}:", cfg.seed));
     for (i, p) in plan.iter().enumerate() {
         shared.log(format!("  #{i} {p}"));
@@ -344,7 +355,7 @@ async fn run_inner(
     Ok(report)
 }
 
-async fn setup_collections(api: &Api) -> Result<(), String> {
+async fn setup_collections(shared: &Shared, api: &Api, main_url: &str) -> Result<(), String> {
     let typed_fields = |unique: bool| {
         json!([
             {"name": "tok", "type": "string", "nullable": false, "unique": unique},
@@ -372,11 +383,16 @@ async fn setup_collections(api: &Api) -> Result<(), String> {
     if !matches!(r, Res::Ok(_)) {
         return Err(format!("cannot create the flex collection: {}", r.describe()));
     }
+    verify::wait_converged(api, main_url, Duration::from_secs(10))
+        .await
+        .map_err(|(_, why)| format!("the nodes do not converge after the setup: {why}"))?;
     // every node must serve a write to each collection before the run starts
     for node in 0..NODES {
         for coll in model::ALL_DATA {
-            let doc = Doc::make(&format!("warm-{node}-{coll}"), 1);
+            let tok = format!("warm-{node}-{coll}");
+            let doc = Doc::make(&tok, 1);
             let r = api.create(node, Proto::Rest, coll, &doc).await;
+            shared.record_probe(coll, &tok, 1, node, if matches!(r, Res::Ok(_)) { Outcome::Acked } else { Outcome::Unknown });
             if !matches!(r, Res::Ok(_)) {
                 return Err(format!("warm-up write to {coll} via node {} failed: {}", node + 1, r.describe()));
             }
@@ -433,7 +449,8 @@ async fn exec_fault(env: &mut Env, p: &Planned) {
         });
     }
     // recovered: every node ready, one schema version, within the bound
-    env.ctl.pause().await;
+    // Convergence is judged while the schema worker keeps going: a commit
+    // between two looks only delays the next look by 50 ms.
     let since = t_recover.1.elapsed();
     let budget = CONVERGENCE_BOUND.saturating_sub(since);
     match verify::wait_converged(&env.shared.api, &env.main_url, budget).await {
@@ -464,7 +481,6 @@ async fn exec_fault(env: &mut Env, p: &Planned) {
             }
         }
     }
-    env.ctl.resume();
     let _ = end_ms;
 }
 
@@ -559,12 +575,19 @@ async fn fault_pg_restart(env: &mut Env, p: &Planned) -> (u64, Instant) {
     let how = match p.variant {
         0 => "pg_ctl restart -m fast",
         1 => "pg_ctl restart -m immediate (crash recovery)",
+        3 => "stop, stay down for the hold time, start",
         _ => "terminate every backend (server stays up)",
     };
     sh.log(format!("PostgreSQL: {how}"));
     let r = match p.variant {
         0 => env.pg.restart(StopMode::Fast).await,
         1 => env.pg.restart(StopMode::Immediate).await,
+        3 => async {
+            env.pg.stop(StopMode::Fast).await?;
+            tokio::time::sleep(p.hold).await;
+            env.pg.start().await
+        }
+        .await,
         _ => terminate_backends(&env.main_url).await,
     };
     if let Err(e) = r {
@@ -676,6 +699,17 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
         let mut body = Doc::make(&tok, 1).to_json();
         body[&field] = json!("served");
         let r = sh.api.json(node, "POST", &format!("/items/{EVOLVING}"), Some(&body)).await;
+        sh.record_probe(
+            EVOLVING,
+            &tok,
+            1,
+            node,
+            match &r {
+                Res::Ok(_) => Outcome::Acked,
+                Res::Rejected { .. } | Res::NotSent(_) => Outcome::NotApplied,
+                Res::Unknown(_) => Outcome::Unknown,
+            },
+        );
         match r {
             Res::Ok(_) => {}
             other => sh.violation(
@@ -683,7 +717,6 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
                 format!("node {} refuses a write using {EVOLVING}.{field}, added while it was down: {}", node + 1, other.describe()),
             ),
         }
-        // not in the ledger on purpose: the row is not part of the load
     }
     (end_ms, t_recover)
 }
@@ -786,10 +819,17 @@ fn analyse_windows(env: &Env, cfg: &Config) {
                 let flex: Vec<_> = samples.iter().filter(in_window).filter(|s| s.coll == FLEX).collect();
                 let failed = flex.iter().filter(|s| s.error).count();
                 let slowest = flex.iter().filter(|s| s.error).map(|s| s.latency_ms).max().unwrap_or(0);
+                let slowest_any = flex.iter().map(|s| s.latency_ms).max().unwrap_or(0);
                 let line = format!(
-                    "(e) flex requests during the outage: {} sent, {failed} failed, slowest failure {slowest} ms",
+                    "(e) flex requests during the outage: {} sent, {failed} failed, slowest failure {slowest} ms, slowest of all {slowest_any} ms",
                     flex.len()
                 );
+                if slowest_any > 3000 {
+                    sh.violation(
+                        "slow_request_during_outage",
+                        format!("a flex request sent while the flex database was down took {slowest_any} ms (it should fail fast, or at least answer within a few seconds)"),
+                    );
+                }
                 sh.log(&line);
                 if slowest > 5000 {
                     sh.violation(

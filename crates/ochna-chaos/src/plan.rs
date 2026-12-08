@@ -81,7 +81,7 @@ pub struct Planned {
     pub quiet: Duration,
     /// How long the fault lasts (down time, freeze, outage), where it has one.
     pub hold: Duration,
-    /// Kind-specific: (b) 0 fast, 1 immediate, 2 terminate backends;
+    /// Kind-specific: (b) 0 fast, 1 immediate, 2 terminate backends, 3 stopped for `hold`;
     /// (d) 0 kill -9, 1 freeze; (e) 0 fast, 1 immediate.
     pub variant: u8,
 }
@@ -101,11 +101,24 @@ impl std::fmt::Display for Planned {
     }
 }
 
-fn one(rng: &mut Rng, kind: FaultKind, nodes: usize, freeze: Duration, quiet: (u64, u64)) -> Planned {
+fn one(
+    rng: &mut Rng,
+    kind: FaultKind,
+    nodes: usize,
+    freeze: Duration,
+    quiet: (u64, u64),
+    long_outages: bool,
+) -> Planned {
     let node = rng.below(nodes);
     let (hold, variant) = match kind {
         FaultKind::Kill | FaultKind::Term => (Duration::from_millis(rng.range(1000, 3000)), 0),
-        FaultKind::PgRestart => (Duration::ZERO, rng.below(3) as u8),
+        FaultKind::PgRestart => {
+            // 0 fast, 1 immediate, 2 terminate backends; in the long profile also
+            // 3: stopped for several seconds (longer than a pool's acquire timeout)
+            let v = rng.below(if long_outages { 4 } else { 3 }) as u8;
+            let hold = if v == 3 { rng.range(3000, 14000) } else { 0 };
+            (Duration::from_millis(hold), v)
+        }
         FaultKind::Freeze => (freeze, 0),
         FaultKind::SchemaWhileDown => (Duration::from_millis(rng.range(3000, 5000)), rng.below(2) as u8),
         FaultKind::FlexDown => (Duration::from_millis(rng.range(3000, 6000)), rng.below(2) as u8),
@@ -140,21 +153,21 @@ pub fn make_plan(
             let mut order = kinds.to_vec();
             rng.shuffle(&mut order);
             for k in order {
-                plan.push(one(&mut rng, k, nodes, freeze, (1200, 2200)));
+                plan.push(one(&mut rng, k, nodes, freeze, (1200, 2200), false));
             }
         }
         Profile::Full => {
             let mut used = Duration::ZERO;
             // one at a time, in the order of the gate
             for k in kinds {
-                let p = one(&mut rng, *k, nodes, freeze, (2500, 4000));
+                let p = one(&mut rng, *k, nodes, freeze, (2500, 4000), true);
                 used += estimate(&p);
                 plan.push(p);
             }
             // then a random sequence
             loop {
                 let k = *rng.pick(kinds);
-                let p = one(&mut rng, k, nodes, freeze, (800, 3500));
+                let p = one(&mut rng, k, nodes, freeze, (800, 3500), true);
                 if used + estimate(&p) > duration {
                     break;
                 }

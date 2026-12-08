@@ -14,6 +14,7 @@ ochna-chaos: chaos test of three ochna-server processes (docs/resilience.md)
   --profile P       full (default): every fault once, then a random sequence; smoke: every gate fault once, short
   --faults LIST     comma separated: a,b,c,d,e,f (kill, pg, freeze, schema, flex, term); default all (smoke: a-e)
   --freeze SECS     how long fault (c) freezes a node (default 10; smoke 4)
+  --hold SECS       override how long the node-down / outage faults last
   --rps N           requests per second of the load (default 80)
   --workdir DIR     where logs and the ledger go (default: a temp directory)
   --keep            keep the work directory also when the run passes
@@ -69,6 +70,7 @@ fn main() -> ExitCode {
                 cfg.freeze = Duration::from_secs(val().parse().unwrap_or(10));
                 freeze_set = true;
             }
+            "--hold" => cfg.hold = Some(Duration::from_secs(val().parse().unwrap_or(3))),
             "--rps" => cfg.rps = val().parse().unwrap_or(80),
             "--workdir" => cfg.workdir = Some(PathBuf::from(val())),
             "--keep" => cfg.keep = true,

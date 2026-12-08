@@ -165,7 +165,7 @@ pub fn expected(events: &[SchemaEvent]) -> Expected {
             let entry = e
                 .collections
                 .entry(ev.coll.clone())
-                .or_insert((Tri::No, BTreeMap::new()));
+                .or_insert((Tri::Maybe, BTreeMap::new()));
             match ev.op.as_str() {
                 "create_collection" => {
                     entry.0 = Tri::Maybe;
@@ -189,7 +189,7 @@ pub fn expected(events: &[SchemaEvent]) -> Expected {
         let entry = e
             .collections
             .entry(ev.coll.clone())
-            .or_insert((Tri::No, BTreeMap::new()));
+            .or_insert((Tri::Maybe, BTreeMap::new()));
         match ev.op.as_str() {
             "create_collection" => {
                 entry.0 = Tri::Yes;
@@ -282,10 +282,12 @@ impl Change {
 
 /// Send `change` to `node` and record it in the schema ledger.
 pub async fn perform(shared: &Shared, ctl: &SchemaCtl, node: usize, change: &Change) -> SchemaEvent {
+    let started = std::time::Instant::now();
     let r = shared
         .api
         .json(node, change.method, &change.path, change.body.as_ref())
         .await;
+    let took = started.elapsed().as_millis();
     let (outcome, version) = match &r {
         Res::Ok(v) => (Outcome::Acked, version_of(v)),
         Res::Rejected { .. } | Res::NotSent(_) => (Outcome::NotApplied, None),
@@ -319,7 +321,7 @@ pub async fn perform(shared: &Shared, ctl: &SchemaCtl, node: usize, change: &Cha
         field: change.field.clone(),
         outcome,
         version,
-        detail: r.describe(),
+        detail: format!("{} in {took} ms", r.describe()),
     };
     ctl.record(shared, ev.clone());
     ev

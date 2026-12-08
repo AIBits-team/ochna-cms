@@ -88,6 +88,22 @@ impl Shared {
         self.samples.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// Record a write the harness itself made outside the load (setup,
+    /// probes), so that the verifier knows the row.
+    pub fn record_probe(&self, coll: &str, tok: &str, n: i64, node: usize, outcome: crate::ledger::Outcome) {
+        self.ledger.record(crate::ledger::Event {
+            seq: 0,
+            t_ms: self.now_ms(),
+            coll: coll.to_string(),
+            tok: tok.to_string(),
+            op: crate::ledger::Op::Create { n },
+            outcome,
+            proto: "rest",
+            node,
+            detail: "harness probe".into(),
+        });
+    }
+
     pub fn log(&self, msg: impl AsRef<str>) {
         eprintln!("[{:>7.1}s] {}", self.now_ms() as f64 / 1000.0, msg.as_ref());
     }

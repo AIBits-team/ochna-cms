@@ -177,7 +177,11 @@ fn operations(snapshot: &SchemaSnapshot) -> Vec<(Verb, &str)> {
         .collections
         .values()
         .flat_map(|c| {
-            let workflow = c.has_workflow().then_some(Verb::WORKFLOW).into_iter().flatten();
+            let workflow = c
+                .has_workflow()
+                .then_some(Verb::WORKFLOW)
+                .into_iter()
+                .flatten();
             Verb::CORE
                 .into_iter()
                 .chain(workflow)

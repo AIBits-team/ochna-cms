@@ -10,7 +10,14 @@ use serde_json::json;
 
 use crate::scenario::*;
 
-const F: &[&str] = &["id", "title", "status", "published_at", "publish_at", "unpublish_at"];
+const F: &[&str] = &[
+    "id",
+    "title",
+    "status",
+    "published_at",
+    "publish_at",
+    "unpublish_at",
+];
 const S: &[&str] = &["id", "status"];
 
 const FAR: &str = "2099-01-01T00:00:00Z";
@@ -128,6 +135,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario::new("workflow.schedule", "scheduled publication and unpublication, run by the scheduler with a controlled clock", posts())
             .step(Step::op("a past date is refused", "edith", schedule("post", "$row:draft", Some(Some("2001-01-01T00:00:00Z")), None, F)).fails("invalid_value", 400))
             .step(Step::op("unpublish_at must follow publish_at", "edith", schedule("post", "$row:draft", Some(Some(FARTHER)), Some(Some(FAR)), F)).fails("invalid_value", 400))
+            .step(Step::op("a published item cannot be scheduled for publication", "edith", schedule("post", "$row:live", Some(Some(FAR)), None, F)).fails("invalid_state", 409))
             .step(Step::op("schedule a draft", "edith", schedule("post", "$row:draft", Some(Some(FAR)), None, F)).expect(Expect::Rows(1)))
             .step(Step::tick("before the date nothing is due", BEFORE_FAR))
             .step(Step::op("still a draft", "rex", list("post", S).count().op()).expect(Expect::Total(2)))

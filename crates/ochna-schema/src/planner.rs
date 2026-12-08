@@ -696,7 +696,11 @@ mod tests {
         new.workflow = crate::model::WorkflowMode::None;
         new.fields.retain(|f| !workflow::is_managed(&f.name));
         let plan = diff(Some(&old), Some(&new)).unwrap();
-        assert!(plan.operations.iter().all(|o| o.operation.kind() == "drop_column"));
+        assert!(
+            plan.operations
+                .iter()
+                .all(|o| o.operation.kind() == "drop_column")
+        );
         assert_eq!(plan.class(), OpClass::Destructive);
         assert!(plan.requires_confirmation());
     }

@@ -70,10 +70,7 @@ impl Enforcer {
         snapshot: &SchemaSnapshot,
         collection: &str,
     ) -> Result<Option<Filter>, ApiError> {
-        let Some(def) = snapshot
-            .collection(collection)
-            .filter(|c| c.has_workflow())
-        else {
+        let Some(def) = snapshot.collection(collection).filter(|c| c.has_workflow()) else {
             return Ok(None);
         };
         if who.is_effective_admin() {
@@ -99,7 +96,11 @@ impl Enforcer {
             }
         }
         let filter = Filter::Or(branches);
-        Ok(if filter.is_empty() { None } else { Some(filter) })
+        Ok(if filter.is_empty() {
+            None
+        } else {
+            Some(filter)
+        })
     }
 
     // ------------------------------------------------- publish / unpublish
@@ -142,7 +143,9 @@ impl Enforcer {
             return Err(ApiError::http(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_supported",
-                format!("'{collection}' is a flex collection: scheduled publishing is not supported there yet"),
+                format!(
+                    "'{collection}' is a flex collection: scheduled publishing is not supported there yet"
+                ),
             ));
         }
         // Rows the step would not change stay untouched (and are not logged).
@@ -221,7 +224,9 @@ impl Enforcer {
             return Err(ApiError::http(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_supported",
-                format!("'{collection}' is a flex collection; change sets cannot write flex collections yet"),
+                format!(
+                    "'{collection}' is a flex collection; change sets cannot write flex collections yet"
+                ),
             ));
         }
         let applied = apply(&mut *conn, &cx, who, collection, target, &op).await?;
@@ -324,7 +329,11 @@ impl Enforcer {
         }
         let mut vars = VarContext::anonymous();
         vars.now = as_of;
-        let touched: Vec<String> = patch.keys().cloned().chain(scope.presets.keys().cloned()).collect();
+        let touched: Vec<String> = patch
+            .keys()
+            .cloned()
+            .chain(scope.presets.keys().cloned())
+            .collect();
         let out = ochna_query::execute_in(
             &mut tx,
             snapshot,
@@ -337,12 +346,12 @@ impl Enforcer {
             vars.clone(),
         )
         .await
-        .map_err(|e| ApiError::Query(e))?;
+        .map_err(ApiError::Query)?;
         let changed = row_ids(&out.rows)?;
         let backend = Backend::Typed(self.schema.pool().clone());
         let full = full_rows(&backend, &mut tx, snapshot, &vars, collection, &changed)
             .await
-            .map_err(|e| ApiError::Query(e))?;
+            .map_err(ApiError::Query)?;
         let who = Accountability::anonymous();
         record_items(
             &self.audit,
@@ -476,7 +485,10 @@ fn patch_of(op: &WorkflowOp) -> Result<Record, ApiError> {
             patch.insert(PUBLISH_AT.into(), Value::Null);
         }
         WorkflowOp::Unpublish { archive } => {
-            patch.insert(STATUS.into(), json!(if *archive { ARCHIVED } else { DRAFT }));
+            patch.insert(
+                STATUS.into(),
+                json!(if *archive { ARCHIVED } else { DRAFT }),
+            );
             patch.insert(UNPUBLISH_AT.into(), Value::Null);
         }
         WorkflowOp::Schedule {
@@ -511,7 +523,10 @@ fn patch_of(op: &WorkflowOp) -> Result<Record, ApiError> {
 fn parse_future(field: &str, raw: &str) -> Result<DateTime<Utc>, ApiError> {
     let at = DateTime::parse_from_rfc3339(raw)
         .map_err(|_| {
-            ApiError::invalid_value(field, format!("{field} must be an RFC 3339 timestamp, for example 2027-01-31T09:00:00Z"))
+            ApiError::invalid_value(
+                field,
+                format!("{field} must be an RFC 3339 timestamp, for example 2027-01-31T09:00:00Z"),
+            )
         })?
         .with_timezone(&Utc);
     if at <= Utc::now() {
@@ -563,17 +578,18 @@ async fn current_row(
     op.limit = 1;
     // The permission's own row filter, without the step's precondition.
     let mut scope = cx.scope.clone();
-    scope.filter = cx
-        .perm
-        .filter
-        .as_ref()
-        .map(Filter::from_json)
-        .transpose()?;
+    scope.filter = cx.perm.filter.as_ref().map(Filter::from_json).transpose()?;
     let rows = cx
         .backend
-        .run_in(conn, &cx.snapshot, Operation::Read(op), scope, cx.vars.clone())
+        .run_in(
+            conn,
+            &cx.snapshot,
+            Operation::Read(op),
+            scope,
+            cx.vars.clone(),
+        )
         .await
-        .map_err(|e| ApiError::Query(e))?
+        .map_err(ApiError::Query)?
         .rows;
     Ok(rows)
 }

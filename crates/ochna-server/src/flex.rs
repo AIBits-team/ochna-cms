@@ -238,9 +238,8 @@ async fn mirror(
                                 // items that stored none: those items existed
                                 // before the workflow, so they are published.
                                 // New items are written as drafts explicitly.
-                                f.default = Some(ochna_core::Value::String(
-                                    workflow::PUBLISHED.into(),
-                                ));
+                                f.default =
+                                    Some(ochna_core::Value::String(workflow::PUBLISHED.into()));
                             }
                             ensure_attribute(store, collection, &f).await?;
                         }

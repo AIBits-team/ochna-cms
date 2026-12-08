@@ -912,47 +912,51 @@ fn add_workflow_mutations(
     w: &crate::names::WorkflowNames,
 ) -> Object {
     let object = n.object.as_str();
-    let one = |name: &str, doc: String, op: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError>| {
-        let cname = coll.name.clone();
-        Field::new(name, TypeRef::named(object), move |ctx| {
-            let cname = cname.clone();
-            FieldFuture::new(async move {
-                let rc = ctx.data::<RequestCtx>()?;
-                let id = uuid_arg(&ctx.args, "id")?;
-                let rows = rc
-                    .backend
-                    .workflow(&rc.who, &cname, Target::Id(id), op(&ctx)?)
-                    .await?;
-                if rows.is_empty() {
-                    return Err(GqlError::not_found("item not found").into());
-                }
-                one_row(rows)
+    let one =
+        |name: &str, doc: String, op: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError>| {
+            let cname = coll.name.clone();
+            Field::new(name, TypeRef::named(object), move |ctx| {
+                let cname = cname.clone();
+                FieldFuture::new(async move {
+                    let rc = ctx.data::<RequestCtx>()?;
+                    let id = uuid_arg(&ctx.args, "id")?;
+                    let rows = rc
+                        .backend
+                        .workflow(&rc.who, &cname, Target::Id(id), op(&ctx)?)
+                        .await?;
+                    if rows.is_empty() {
+                        return Err(GqlError::not_found("item not found").into());
+                    }
+                    one_row(rows)
+                })
             })
-        })
-        .description(doc)
-        .argument(InputValue::new("id", TypeRef::named_nn("UUID")))
-    };
-    let many = |name: &str, doc: String, op: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError>| {
-        let cname = coll.name.clone();
-        Field::new(name, TypeRef::named_nn_list(object), move |ctx| {
-            let cname = cname.clone();
-            FieldFuture::new(async move {
-                let rc = ctx.data::<RequestCtx>()?;
-                let op = op(&ctx)?;
-                let Some(target) = bulk_target(&ctx)? else {
-                    rc.backend.authorize(&rc.who, &cname, Action::Publish).await?;
-                    return Ok(Some(FieldValue::list(Vec::<FieldValue>::new())));
-                };
-                let rows = rc.backend.workflow(&rc.who, &cname, target, op).await?;
-                Ok(Some(FieldValue::list(
-                    rows.into_iter().map(|r| FieldValue::owned_any(Arc::new(r))),
-                )))
+            .description(doc)
+            .argument(InputValue::new("id", TypeRef::named_nn("UUID")))
+        };
+    let many =
+        |name: &str, doc: String, op: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError>| {
+            let cname = coll.name.clone();
+            Field::new(name, TypeRef::named_nn_list(object), move |ctx| {
+                let cname = cname.clone();
+                FieldFuture::new(async move {
+                    let rc = ctx.data::<RequestCtx>()?;
+                    let op = op(&ctx)?;
+                    let Some(target) = bulk_target(&ctx)? else {
+                        rc.backend
+                            .authorize(&rc.who, &cname, Action::Publish)
+                            .await?;
+                        return Ok(Some(FieldValue::list(Vec::<FieldValue>::new())));
+                    };
+                    let rows = rc.backend.workflow(&rc.who, &cname, target, op).await?;
+                    Ok(Some(FieldValue::list(
+                        rows.into_iter().map(|r| FieldValue::owned_any(Arc::new(r))),
+                    )))
+                })
             })
-        })
-        .description(doc)
-        .argument(InputValue::new("keys", TypeRef::named_nn_list("UUID")))
-        .argument(InputValue::new("filter", TypeRef::named(&n.filter)))
-    };
+            .description(doc)
+            .argument(InputValue::new("keys", TypeRef::named_nn_list("UUID")))
+            .argument(InputValue::new("filter", TypeRef::named(&n.filter)))
+        };
     let publish: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError> =
         |_| Ok(WorkflowOp::Publish);
     let unpublish: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError> = |ctx| {

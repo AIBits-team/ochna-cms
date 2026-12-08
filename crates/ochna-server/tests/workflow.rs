@@ -65,11 +65,8 @@ impl Wf {
         env.permissions(&writer_role, all(&["read", "create", "update"]))
             .await;
         let editor_role = env.role("editor").await;
-        env.permissions(
-            &editor_role,
-            all(&["read", "create", "update", "publish"]),
-        )
-        .await;
+        env.permissions(&editor_role, all(&["read", "create", "update", "publish"]))
+            .await;
         let (_, viewer) = env.user("viewer", Some(&viewer_role)).await;
         let (_, writer) = env.user("writer", Some(&writer_role)).await;
         let (_, editor) = env.user("editor", Some(&editor_role)).await;
@@ -131,7 +128,13 @@ async fn a_collection_opts_in_and_gets_managed_fields() {
         .collect();
     assert_eq!(
         names,
-        ["title", "status", "published_at", "publish_at", "unpublish_at"]
+        [
+            "title",
+            "status",
+            "published_at",
+            "publish_at",
+            "unpublish_at"
+        ]
     );
     // a collection without workflow stays as it was
     env.collection("plain", json!([{"name": "title", "type": "string"}]))
@@ -170,13 +173,21 @@ async fn a_collection_opts_in_and_gets_managed_fields() {
             .admin
             .post("/items/post", json!({"title": "x", field: value.clone()}))
             .await;
-        assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_value"), "{field}");
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::BAD_REQUEST, "invalid_value"),
+            "{field}"
+        );
         assert_eq!(b["error"]["details"]["field"], field);
         let (s, b) = env
             .admin
             .patch(&format!("/items/post/{id}"), json!({ field: value }))
             .await;
-        assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_value"), "{field}");
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::BAD_REQUEST, "invalid_value"),
+            "{field}"
+        );
     }
     // ... and cannot be altered or dropped one by one
     let (s, b) = env
@@ -187,7 +198,10 @@ async fn a_collection_opts_in_and_gets_managed_fields() {
         )
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
-    let (s, _) = env.admin.delete("/schema/collections/post/fields/status").await;
+    let (s, _) = env
+        .admin
+        .delete("/schema/collections/post/fields/status")
+        .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     env.cleanup().await;
 }
@@ -197,11 +211,8 @@ async fn enabling_on_an_existing_collection_keeps_its_items_published() {
     let env = Env::new().await;
     env.collection("page", json!([{"name": "title", "type": "string"}]))
         .await;
-    env.permissions(
-        "public",
-        json!([{"collection": "page", "action": "read"}]),
-    )
-    .await;
+    env.permissions("public", json!([{"collection": "page", "action": "read"}]))
+        .await;
     for t in ["a", "b"] {
         let (s, _) = env.admin.post("/items/page", json!({"title": t})).await;
         assert_eq!(s, StatusCode::CREATED);
@@ -228,11 +239,13 @@ async fn enabling_on_an_existing_collection_keeps_its_items_published() {
     let (_, pubb) = env.anon.get("/items/page").await;
     assert_eq!(titles(&pubb), ["a", "b"]);
     let (_, all) = env.admin.get("/items/page").await;
-    assert!(all["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|r| r["status"] == "published" && r["published_at"].is_null()));
+    assert!(
+        all["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "published" && r["published_at"].is_null())
+    );
     // ... new ones are drafts
     let (_, c) = env.admin.post("/items/page", json!({"title": "c"})).await;
     assert_eq!(c["data"]["status"], "draft");
@@ -256,7 +269,10 @@ async fn enabling_on_an_existing_collection_keeps_its_items_published() {
         .admin
         .patch("/schema/collections/page", json!({"workflow": "none"}))
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "confirmation_required"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "confirmation_required")
+    );
     let (s, _) = env
         .admin
         .patch(
@@ -278,7 +294,10 @@ async fn drafts_are_visible_to_editors_only() {
     let w = Wf::new().await;
     let draft = w.create("draft").await;
     let live = w.create("live").await;
-    let (s, _) = w.editor.post(&format!("/items/post/{live}/publish"), json!({})).await;
+    let (s, _) = w
+        .editor
+        .post(&format!("/items/post/{live}/publish"), json!({}))
+        .await;
     assert_eq!(s, StatusCode::OK);
 
     // anonymous (Public role) and a read-only role see published items only
@@ -286,17 +305,28 @@ async fn drafts_are_visible_to_editors_only() {
         let (s, b) = c.get("/items/post?meta=total_count").await;
         assert_eq!(s, StatusCode::OK, "{who}: {b}");
         assert_eq!(titles(&b), ["live"], "{who}");
-        assert_eq!(b["meta"]["total_count"], 1, "{who}: the count follows visibility");
+        assert_eq!(
+            b["meta"]["total_count"], 1,
+            "{who}: the count follows visibility"
+        );
         let (s, b) = c.get(&format!("/items/post/{draft}")).await;
         assert_eq!((s, code(&b)), (StatusCode::NOT_FOUND, "not_found"), "{who}");
         // asking for drafts explicitly does not reveal them
         let (_, b) = c
-            .get(&list_uri("post", &json!({"status": "draft"}), "meta=total_count"))
+            .get(&list_uri(
+                "post",
+                &json!({"status": "draft"}),
+                "meta=total_count",
+            ))
             .await;
         assert_eq!(titles(&b), Vec::<String>::new(), "{who}");
         assert_eq!(b["meta"]["total_count"], 0);
         let (_, b) = c
-            .get(&list_uri("post", &json!({"status": {"_in": ["draft", "published"]}}), ""))
+            .get(&list_uri(
+                "post",
+                &json!({"status": {"_in": ["draft", "published"]}}),
+                "",
+            ))
             .await;
         assert_eq!(titles(&b), ["live"], "{who}");
     }
@@ -315,7 +345,11 @@ async fn drafts_are_visible_to_editors_only() {
     // an explicit status filter narrows what the caller may see; sorting by it works
     let (_, b) = w
         .writer
-        .get(&list_uri("post", &json!({"status": "draft"}), "sort=-title"))
+        .get(&list_uri(
+            "post",
+            &json!({"status": "draft"}),
+            "sort=-title",
+        ))
         .await;
     assert_eq!(titles(&b), ["draft"]);
     let (_, b) = w.writer.get("/items/post?sort=status,title").await;
@@ -339,7 +373,10 @@ async fn a_row_limited_editor_sees_only_their_own_drafts() {
     .await;
     let (s, _) = env
         .admin
-        .patch("/schema/collections/note?confirm=true", json!({"workflow": "draft_publish"}))
+        .patch(
+            "/schema/collections/note?confirm=true",
+            json!({"workflow": "draft_publish"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     let role = env.role("author").await;
@@ -397,7 +434,10 @@ async fn publishing_needs_the_publish_permission() {
     assert_eq!((s, code(&b)), (StatusCode::UNAUTHORIZED, "unauthenticated"));
     for c in [&w.writer, &w.viewer] {
         let (s, _) = c
-            .put(&format!("{uri}/schedule"), json!({"publish_at": in_future(3600)}))
+            .put(
+                &format!("{uri}/schedule"),
+                json!({"publish_at": in_future(3600)}),
+            )
             .await;
         assert_eq!(s, StatusCode::FORBIDDEN);
         let (s, _) = c.post("/items/post/publish", json!({"keys": [id]})).await;
@@ -418,10 +458,7 @@ async fn publishing_needs_the_publish_permission() {
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["data"]["status"], "published");
     // a writer may still edit the live item (update is its own right)
-    let (s, _) = w
-        .writer
-        .patch(&uri, json!({"title": "hello world"}))
-        .await;
+    let (s, _) = w.writer.patch(&uri, json!({"title": "hello world"})).await;
     assert_eq!(s, StatusCode::OK);
 
     // unpublish needs the same permission and goes back to draft
@@ -434,10 +471,16 @@ async fn publishing_needs_the_publish_permission() {
     assert_eq!(titles(&b), Vec::<String>::new());
     // ... or to archived
     w.editor.post(&format!("{uri}/publish"), json!({})).await;
-    let (s, b) = w.editor.post(&format!("{uri}/unpublish?to=archived"), json!({})).await;
+    let (s, b) = w
+        .editor
+        .post(&format!("{uri}/unpublish?to=archived"), json!({}))
+        .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["data"]["status"], "archived");
-    let (s, b) = w.editor.post(&format!("{uri}/unpublish?to=nope"), json!({})).await;
+    let (s, b) = w
+        .editor
+        .post(&format!("{uri}/unpublish?to=nope"), json!({}))
+        .await;
     assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_value"));
     // unknown item
     let (s, b) = w
@@ -460,7 +503,10 @@ async fn publishing_needs_the_publish_permission() {
             json!({}),
         )
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::UNPROCESSABLE_ENTITY, "workflow_not_enabled"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "workflow_not_enabled")
+    );
     w.env.cleanup().await;
 }
 
@@ -488,7 +534,12 @@ async fn the_publish_permission_filter_limits_what_can_be_published() {
     let (s, _) = c.post(&format!("/items/post/{a}/publish"), json!({})).await;
     assert_eq!(s, StatusCode::OK);
     // bulk: only matching rows change
-    let (s, r) = c.post("/items/post/unpublish", json!({"filter": {"title": {"_neq": "zzz"}}})).await;
+    let (s, r) = c
+        .post(
+            "/items/post/unpublish",
+            json!({"filter": {"title": {"_neq": "zzz"}}}),
+        )
+        .await;
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(r["data"].as_array().unwrap().len(), 1);
     assert_eq!(w.status(&b).await, "draft");
@@ -498,7 +549,11 @@ async fn the_publish_permission_filter_limits_what_can_be_published() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bulk_publish_by_keys_and_filter() {
     let w = Wf::new().await;
-    let ids = [w.create("a").await, w.create("b").await, w.create("c").await];
+    let ids = [
+        w.create("a").await,
+        w.create("b").await,
+        w.create("c").await,
+    ];
     let (s, r) = w
         .editor
         .post("/items/post/publish", json!({"keys": [ids[0], ids[1]]}))
@@ -513,13 +568,26 @@ async fn bulk_publish_by_keys_and_filter() {
     assert_eq!(r["data"].as_array().unwrap().len(), 0);
     let (_, r) = w
         .editor
-        .post("/items/post/publish", json!({"filter": {"status": "draft"}}))
+        .post(
+            "/items/post/publish",
+            json!({"filter": {"status": "draft"}}),
+        )
         .await;
     assert_eq!(r["data"].as_array().unwrap().len(), 1);
-    let (_, r) = w.editor.post("/items/post/publish", json!({"keys": []})).await;
+    let (_, r) = w
+        .editor
+        .post("/items/post/publish", json!({"keys": []}))
+        .await;
     assert_eq!(r["data"], json!([]));
-    let (s, _) = w.writer.post("/items/post/publish", json!({"keys": []})).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "an empty list still needs the permission");
+    let (s, _) = w
+        .writer
+        .post("/items/post/publish", json!({"keys": []}))
+        .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "an empty list still needs the permission"
+    );
     let (s, _) = w.editor.post("/items/post/publish", json!({})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (_, l) = w.env.anon.get("/items/post").await;
@@ -533,7 +601,9 @@ async fn bulk_publish_by_keys_and_filter() {
 async fn publishing_is_in_the_revisions_and_the_activity_log() {
     let w = Wf::new().await;
     let id = w.create("hello").await;
-    w.editor.post(&format!("/items/post/{id}/publish"), json!({})).await;
+    w.editor
+        .post(&format!("/items/post/{id}/publish"), json!({}))
+        .await;
     w.editor
         .post(&format!("/items/post/{id}/unpublish"), json!({}))
         .await;
@@ -573,10 +643,16 @@ async fn publishing_is_in_the_revisions_and_the_activity_log() {
             ("item.unpublish", "user")
         ]
     );
-    let publish = entries.iter().find(|e| e["action"] == "item.publish").unwrap();
+    let publish = entries
+        .iter()
+        .find(|e| e["action"] == "item.publish")
+        .unwrap();
     assert_eq!(publish["summary"]["status"], "published");
     // who published: the editor, not the admin who created it
-    let create = entries.iter().find(|e| e["action"] == "item.create").unwrap();
+    let create = entries
+        .iter()
+        .find(|e| e["action"] == "item.create")
+        .unwrap();
     assert_ne!(publish["actor"]["id"], create["actor"]["id"]);
     // the filter `item.*` finds the workflow steps too
     let (_, b) = w.env.admin.get("/activity?action=item.publish").await;
@@ -650,7 +726,12 @@ async fn scheduled_publish_and_unpublish_run_on_the_clock() {
     let kinds: Vec<(&str, &str)> = {
         let mut k: Vec<_> = entries
             .iter()
-            .map(|e| (e["action"].as_str().unwrap(), e["actor"]["kind"].as_str().unwrap()))
+            .map(|e| {
+                (
+                    e["action"].as_str().unwrap(),
+                    e["actor"]["kind"].as_str().unwrap(),
+                )
+            })
             .collect();
         k.sort();
         k
@@ -675,13 +756,28 @@ async fn invalid_schedules_are_refused() {
     let w = Wf::new().await;
     let id = w.create("x").await;
     let uri = format!("/items/post/{id}/schedule");
-    let (s, b) = w.editor.put(&uri, json!({"publish_at": "2001-01-01T00:00:00Z"})).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_value"), "{b}");
+    let (s, b) = w
+        .editor
+        .put(&uri, json!({"publish_at": "2001-01-01T00:00:00Z"}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "invalid_value"),
+        "{b}"
+    );
     assert_eq!(b["error"]["details"]["field"], "publish_at");
     let (s, b) = w.editor.put(&uri, json!({"publish_at": "tomorrow"})).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_value"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "invalid_value"),
+        "{b}"
+    );
     let (s, b) = w.editor.put(&uri, json!({})).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_operation"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "invalid_operation"),
+        "{b}"
+    );
     let (s, b) = w
         .editor
         .put(
@@ -689,14 +785,30 @@ async fn invalid_schedules_are_refused() {
             json!({"publish_at": in_future(7200), "unpublish_at": in_future(3600)}),
         )
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_value"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "invalid_value"),
+        "{b}"
+    );
     assert_eq!(b["error"]["details"]["field"], "unpublish_at");
     // publish_at on a published item
-    w.editor.post(&format!("/items/post/{id}/publish"), json!({})).await;
-    let (s, b) = w.editor.put(&uri, json!({"publish_at": in_future(3600)})).await;
-    assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "invalid_state"), "{b}");
+    w.editor
+        .post(&format!("/items/post/{id}/publish"), json!({}))
+        .await;
+    let (s, b) = w
+        .editor
+        .put(&uri, json!({"publish_at": in_future(3600)}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "invalid_state"),
+        "{b}"
+    );
     // unpublish_at is fine, and a schedule can be cleared
-    let (s, _) = w.editor.put(&uri, json!({"unpublish_at": in_future(3600)})).await;
+    let (s, _) = w
+        .editor
+        .put(&uri, json!({"unpublish_at": in_future(3600)}))
+        .await;
     assert_eq!(s, StatusCode::OK);
     let (s, b) = w.editor.delete(&uri).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -758,14 +870,18 @@ async fn two_nodes_race_for_the_same_due_items_and_each_is_published_once() {
         .into_iter()
         .map(|r| r.unwrap().published)
         .sum();
-    assert_eq!(published, N as u64, "every item is published by exactly one run");
+    assert_eq!(
+        published, N as u64,
+        "every item is published by exactly one run"
+    );
 
     let pool = db.pool(2).await;
-    let n_published: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM c_post WHERE status = 'published' AND publish_at IS NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let n_published: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM c_post WHERE status = 'published' AND publish_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(n_published, N as i64);
     // one publish activity and one publish revision per item, no duplicates
     let publishes: i64 =
@@ -805,7 +921,10 @@ async fn the_background_task_publishes_by_itself() {
                    "fields": [{"name": "title", "type": "string"}]}),
         )
         .await;
-    let (_, b) = env.admin.post("/items/post", json!({"title": "soon"})).await;
+    let (_, b) = env
+        .admin
+        .post("/items/post", json!({"title": "soon"}))
+        .await;
     let id = b["data"]["id"].as_str().unwrap().to_string();
     let (s, b) = env
         .admin
@@ -862,15 +981,21 @@ async fn flex_collections_publish_and_hide_drafts_but_do_not_schedule() {
     let (_, b) = editor.get("/items/page").await;
     assert_eq!(titles(&b), ["one"]);
 
-    let (s, b) = editor.post(&format!("/items/page/{id}/publish"), json!({})).await;
+    let (s, b) = editor
+        .post(&format!("/items/page/{id}/publish"), json!({}))
+        .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["data"]["status"], "published");
     let (_, b) = env.anon.get("/items/page").await;
     assert_eq!(titles(&b), ["one"]);
     // the status cannot be written directly
-    let (s, b) = editor.patch(&format!("/items/page/{id}"), json!({"status": "draft"})).await;
+    let (s, b) = editor
+        .patch(&format!("/items/page/{id}"), json!({"status": "draft"}))
+        .await;
     assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_value"));
-    let (s, _) = editor.post(&format!("/items/page/{id}/unpublish"), json!({})).await;
+    let (s, _) = editor
+        .post(&format!("/items/page/{id}/unpublish"), json!({}))
+        .await;
     assert_eq!(s, StatusCode::OK);
     let (_, b) = env.anon.get("/items/page").await;
     assert_eq!(titles(&b), Vec::<String>::new());
@@ -882,7 +1007,10 @@ async fn flex_collections_publish_and_hide_drafts_but_do_not_schedule() {
             json!({"publish_at": in_future(3600)}),
         )
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::NOT_IMPLEMENTED, "not_supported"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::NOT_IMPLEMENTED, "not_supported")
+    );
     env.cleanup().await;
 }
 
@@ -905,7 +1033,10 @@ async fn enabling_the_workflow_on_a_flex_collection_keeps_its_items_visible() {
 
     let (s, b) = env
         .admin
-        .patch("/schema/collections/page", json!({"workflow": "draft_publish", "confirm": true}))
+        .patch(
+            "/schema/collections/page",
+            json!({"workflow": "draft_publish", "confirm": true}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     // the existing item has no status yet and stays visible
@@ -991,10 +1122,15 @@ async fn an_agent_below_the_publish_level_cannot_publish_directly() {
     let (s, b) = edit.post(&format!("{uri}/unpublish"), json!({})).await;
     assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "autonomy_too_low"));
     let (s, b) = edit
-        .put(&format!("{uri}/schedule"), json!({"publish_at": in_future(3600)}))
+        .put(
+            &format!("{uri}/schedule"),
+            json!({"publish_at": in_future(3600)}),
+        )
         .await;
     assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "autonomy_too_low"));
-    let (s, b) = edit.post("/items/post/publish", json!({"keys": [id]})).await;
+    let (s, b) = edit
+        .post("/items/post/publish", json!({"keys": [id]}))
+        .await;
     assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "autonomy_too_low"));
     assert_eq!(w.status(&id).await, "draft");
 
@@ -1015,14 +1151,21 @@ async fn a_publish_operation_in_a_change_set_applies_and_undoes() {
     let publisher = agent(&w, "pubbot", "publish").await;
     let propose = |c: Client, op: Value| async move {
         let (s, b) = c
-            .post("/change-sets", json!({"title": "t", "reason": "r", "ops": [op]}))
+            .post(
+                "/change-sets",
+                json!({"title": "t", "reason": "r", "ops": [op]}),
+            )
             .await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         b["data"].clone()
     };
 
     // level edit: a publish operation waits for a person
-    let d = propose(edit, json!({"kind": "publish", "collection": "post", "key": id})).await;
+    let d = propose(
+        edit,
+        json!({"kind": "publish", "collection": "post", "key": id}),
+    )
+    .await;
     assert_eq!(d["decision"]["outcome"], "needs_approval", "{d}");
     assert_eq!(d["applied"], false);
     assert_eq!(w.status(&id).await, "draft");

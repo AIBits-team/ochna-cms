@@ -57,7 +57,15 @@ impl ItemGate for Enforcer {
                 WorkflowOp::Publish
             };
             return match self
-                .workflow_in(conn, snapshot, who, &collection, Target::Id(key), op, change_set)
+                .workflow_in(
+                    conn,
+                    snapshot,
+                    who,
+                    &collection,
+                    Target::Id(key),
+                    op,
+                    change_set,
+                )
                 .await
             {
                 Ok(rows) => Ok(rows),

@@ -25,9 +25,8 @@ use uuid::Uuid;
 use crate::{
     field::{FieldDef, FieldType, validate_default},
     model::{CollectionDef, SchemaHandle, SchemaSnapshot, WorkflowMode},
-    workflow,
     planner::{self, CompiledOp, OpClass, Plan},
-    store,
+    store, workflow,
 };
 
 /// Postgres NOTIFY channel used to announce new schema versions.
@@ -597,10 +596,11 @@ fn add_workflow_fields(def: &mut CollectionDef) -> Result<()> {
             def.name
         )));
     }
-    def.fields.extend(workflow::fields().into_iter().map(|mut f| {
-        f.id = Uuid::new_v4();
-        f
-    }));
+    def.fields
+        .extend(workflow::fields().into_iter().map(|mut f| {
+            f.id = Uuid::new_v4();
+            f
+        }));
     Ok(())
 }
 

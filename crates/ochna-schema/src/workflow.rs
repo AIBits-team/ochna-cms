@@ -116,7 +116,12 @@ mod tests {
         assert!(missing.validate().is_err());
 
         let mut wrong = ok.clone();
-        wrong.fields.iter_mut().find(|f| f.name == STATUS).unwrap().field_type = FieldType::Text;
+        wrong
+            .fields
+            .iter_mut()
+            .find(|f| f.name == STATUS)
+            .unwrap()
+            .field_type = FieldType::Text;
         assert!(wrong.validate().is_err());
 
         // a clash with a user's own field of the same name fails as a duplicate

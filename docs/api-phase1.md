@@ -141,6 +141,12 @@ invisible are skipped silently.
 
 Body `{"keys": [...]}` or `{"filter": {...}}`. `204` whatever number of rows matched. Same rules as above.
 
+### Content workflow routes
+
+Collections created with (or later given) `"workflow": "draft_publish"` have a status, hide drafts from read-only callers
+and add `POST /items/{c}/{id}/publish`, `POST /items/{c}/{id}/unpublish`, `PUT|DELETE /items/{c}/{id}/schedule` and the
+bulk `POST /items/{c}/publish|unpublish`, guarded by the `publish` permission. See [content-workflow.md](content-workflow.md).
+
 ### Write checks inside one transaction
 
 Every create/update runs in **one transaction** together with its checks; a failed check rolls the whole operation back
@@ -186,7 +192,7 @@ envelope.
   "validation": null, "presets": {"owner": "$CURRENT_USER"} }
 ```
 
-`action` is `create|read|update|delete`; `fields: null` = all fields (`[]` = none); `filter`, `validation`, `presets`
+`action` is `create|read|update|delete|publish` (`publish` only matters for collections with a [content workflow](content-workflow.md)); `fields: null` = all fields (`[]` = none); `filter`, `validation`, `presets`
 are `null` or objects (`filter` and `validation` must parse as filters, `presets` is an object of field -> value).
 `id` and `role_id` are accepted and ignored in the input, so a GET result can be PUT back. Duplicate
 `(collection, action)`: `409 duplicate_permission`. Changes apply on this node immediately and on every other node
@@ -233,7 +239,7 @@ keyed by collection name.
 ### `GET /activity` (admin only)
 
 Newest first, `{data: [activity], meta?}`. An activity: `id`, `at`, `actor` (`{kind, id, on_behalf_of}`; `kind` is
-`user`, `agent`, `token`, `anonymous` or `system`), `action` (`item.create`, `item.update`, `item.delete`,
+`user`, `agent`, `token`, `anonymous` or `system`), `action` (`item.create`, `item.update`, `item.delete`, `item.publish`, `item.unpublish`, `item.schedule` (content workflow, see [content-workflow.md](content-workflow.md)),
 `schema.apply`), `collection`, `item`, `change_set_id`, `ip`, `summary` (`fields` changed, `bulk: n` for bulk writes,
 or the schema `change`, `class`, `operations`, `schema_version`), `revision_id`.
 
@@ -294,7 +300,7 @@ auth endpoints, `GET /users/me`, and the shared `Error` schema. It is cached per
 the version changes. Collection routes are literal paths (`/items/article`), so one document describes exactly what
 exists. Field type mapping: `string`,`text` -> string; `integer` -> integer (int32); `bigint` -> integer (int64);
 `boolean` -> boolean; `decimal` -> string (`format: decimal`); `timestamp` -> string (`date-time`); `uuid` -> string
-(`uuid`); `json` -> any value. Nullable fields are `type: [T, "null"]`. Administration endpoints are not included.
+(`uuid`); `json` -> any value. Nullable fields are `type: [T, "null"]`. The workflow routes (`publish`, `unpublish`, `schedule`, bulk) appear only for collections with a content workflow, whose managed fields (`status`, ...) are read-only in the schemas. Administration endpoints are not included.
 
 ## Errors
 

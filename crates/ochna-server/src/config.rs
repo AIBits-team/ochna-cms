@@ -50,7 +50,8 @@ impl SchedulerOptions {
                 }),
             }
         };
-        let secs = number("OCHNA_SCHEDULER_INTERVAL_SECS")?.unwrap_or(DEFAULT_SCHEDULER_INTERVAL_SECS);
+        let secs =
+            number("OCHNA_SCHEDULER_INTERVAL_SECS")?.unwrap_or(DEFAULT_SCHEDULER_INTERVAL_SECS);
         let batch = match number("OCHNA_SCHEDULER_BATCH")? {
             None => DEFAULT_SCHEDULER_BATCH,
             Some(n) if (1..=1000).contains(&n) => n as u32,
@@ -384,7 +385,8 @@ mod tests {
             ("OCHNA_SCHEDULER_BATCH", "1001"),
         ] {
             assert!(
-                ServerOptions::from_lookup(lookup(&[("OCHNA_JWT_SECRET", SECRET), (k, v)])).is_err(),
+                ServerOptions::from_lookup(lookup(&[("OCHNA_JWT_SECRET", SECRET), (k, v)]))
+                    .is_err(),
                 "{k}={v}"
             );
         }

@@ -133,6 +133,11 @@ it publishes the item (`"unpublish": true` takes it back to `draft`), with the a
 transaction; its inverse is the opposite step. On a collection without a workflow the dry run fails and the set is
 refused. A `schema` operation can create a collection with, or switch on, `"workflow": "draft_publish"`.
 
+Since [ADR-017](adr/017-content-versions.md) an `item_update` of a *published* item in a typed workflow collection saves a
+pending draft version (activity `item.draft`, tagged with the change set), and a `publish` operation of an already
+published item applies that version. That publish is **irreversible**: the plan says so, `undo` does not restore the
+previous published content (it is in the item's revisions).
+
 ## The plan
 
 ```json
@@ -179,7 +184,8 @@ what the change costs: a `rewrite` step rewrites the table inside the dry run (t
 5. `edit`: `auto_apply` if every operation is an item create/update/restore or an `instant` schema step;
 6. `publish`: like `edit`, publish operations included.
 
-`rewrite` schema steps always need a person. Ochna has no draft storage yet: a `draft` write is a
+`rewrite` schema steps always need a person. Except for published items of a typed workflow
+collection (where an update is a real pending version, ADR-017), Ochna has no draft storage: a `draft` write is a
 normal write that the author promises is a draft, so treat `draft` as a narrower `edit`.
 
 The level belongs to the author's account and is never taken from the request: it is the agent

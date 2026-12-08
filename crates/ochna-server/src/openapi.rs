@@ -9,6 +9,10 @@ use axum::body::Bytes;
 use ochna_schema::{CollectionDef, FieldDef, FieldType, SchemaSnapshot};
 use serde_json::{Map, Value, json};
 
+#[path = "openapi_omni.rs"]
+mod omni_doc;
+use omni_doc::omni_paths;
+
 /// Cache of the rendered document, keyed by schema version.
 #[derive(Default)]
 pub struct OpenApiCache {
@@ -1014,6 +1018,7 @@ pub fn build(snapshot: &SchemaSnapshot) -> Value {
     fixed_paths(&mut paths);
     change_set_paths(&mut paths);
     agent_paths(&mut paths);
+    omni_paths(&mut paths);
     let mut schemas = Map::new();
     fixed_schemas(&mut schemas);
     agent_schemas(&mut schemas);

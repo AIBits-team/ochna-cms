@@ -28,6 +28,10 @@ production, and no releases exist yet.
   ([docs/content-workflow.md](docs/content-workflow.md)).
 - **Admin UI.** Content browser and editor, collection builder with plan review, roles and
   permission matrix, users and API tokens, plus a mock mode that needs no server.
+- **Omnichannel publishing.** Publish one approved, scheduled post to Telegram, a Facebook Page and Mastodon
+  (`/omni`): encrypted channel credentials, per-channel rate limits and back-off, retries that do not duplicate, results
+  recorded. Tested against local servers that follow each platform's API; not yet run against the real platforms
+  ([docs/omni.md](docs/omni.md), [runbook](docs/omni-runbook.md)). Off until `OCHNA_OMNI_SECRET_KEY` is set.
 - **JavaScript/TypeScript SDK** with generated types (`sdks/js`, not published yet).
 - **Local tooling.** docker compose for PostgreSQL, a no-Docker PostgreSQL script, `just`
   recipes, a server container image, and CI with PostgreSQL 16.

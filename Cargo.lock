@@ -1578,6 +1578,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ochna-chaos"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "ochna-conformance"
 version = "0.0.1"
 dependencies = [

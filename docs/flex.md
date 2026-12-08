@@ -38,14 +38,19 @@ POST /schema/collections
   (for example a type conversion that fails on stored values) the registry change is rolled back and nothing changed. The
   main registry (`GET /schema`) stays the source of truth for the **declared** fields and is what GraphQL, SOAP and OpenAPI
   are generated from.
-- `unique` is not supported on flex fields (a unique attribute would need an index per attribute; ADR-008 lists it as
-  deferred): `422 validation_error`.
+- `unique` is supported ([ADR-018](adr/018-flex-unique-promotion-and-relations.md)): each unique attribute gets a partial unique
+  index (`flex_u_<attribute id>` on its value table) created and dropped in the same flex transaction as the flag, so the
+  database enforces it under concurrency. A violation is `409 conflict` with the same constraint name as a typed collection
+  (`c_<collection>_<field>_key`); several entities without a value do not collide. Turning it on over duplicates is refused (`409`)
+  and changes nothing; building the index takes a `SHARE` lock on that type's value table (writers of that type wait). Same
+  limit as typed: a very long value (btree entry over about 2.7 kB) cannot be indexed.
 - Adding, renaming, retyping and dropping fields work as for typed collections (`POST/PATCH/DELETE
   /schema/collections/{name}/fields...`), with the same classification and `confirm` rules (a type change is `rewrite`, a drop
   is `destructive`). The difference is the cost: no DDL; a type change converts the stored values in one transaction
   (allowed conversions are listed in ADR-008 section 4), a drop deletes the values. The plan of a flex change has no SQL; its
   description starts with "flex, no DDL".
-- `PATCH /schema/collections/{name}` changes `infer_attributes` and `max_attributes` ([api-phase0.md](api-phase0.md)).
+- `PATCH /schema/collections/{name}` changes `infer_attributes` and `max_attributes` ([api-phase0.md](api-phase0.md)), and
+  `mode: "typed"` promotes the collection (see "Promotion").
 - Dropping the collection deletes its items from the flex database as well.
 - The schema version, the `NOTIFY` that makes other nodes reload their snapshot and the version journal work exactly as for typed
   changes; the flex registry has its own version and notification inside the flex database (ADR-008 section 7). A flex change made
@@ -93,13 +98,13 @@ agree with REST; the OpenAPI schemas of both are identical apart from the name.
 Known limits of that:
 
 - Only **declared** fields exist for these adapters (see inference above).
-- The OpenAPI document lists `409` ("unique constraint violated") on flex write operations even though flex has no unique fields.
+- The OpenAPI document marks the storage mode of a collection with the extension `x-ochna-mode` (`typed` | `flex`) on its schemas.
 - `_icontains`-style operators and the like are exposed by GraphQL per field type as for typed collections, and behave the same.
 
 ## Operations
 
 - The flex database is a second thing to back up and migrate. Flex data and typed data are in different databases, so there is no
-  transaction across them; a flex collection never references typed data (no relations, see below).
+  transaction across them; relations between flex and typed collections therefore have no integrity guarantee (see "Relations").
 - **Mirror repair.** The flex side of a schema change commits before the registry transaction does. If the registry commit then
   fails (lost connection), the flex side is ahead. At startup the server compares every flex collection of the registry with the
   flex database and creates what is missing (the collection, declared attributes, the settings). This is deliberately
@@ -108,13 +113,50 @@ Known limits of that:
   name is created later).
 - Changing `OCHNA_FLEX_DATABASE_URL` to a different database does not move data; the startup repair would create empty collections.
 
+## Promotion: a flex collection becomes typed
+
+```http
+PATCH /schema/collections/note?confirm=true
+{ "mode": "typed" }
+```
+
+The plan class is `rewrite` (so `?confirm=true` is required; `?dry_run=true` shows the plan: `promote_collection`,
+`create_table`, `add_index`). The registry, the new `c_<name>` table and the copied items change in **one registry
+transaction**; the flex data are removed after it commits. Ids, timestamps, workflow state, revisions, the activity log and
+permissions carry over unchanged, and unique attributes become ordinary unique indexes. Details and the failure analysis are in
+[ADR-018](adr/018-flex-unique-promotion-and-relations.md); what to know in practice:
+
+- **Writers to that collection wait** while it is copied (the flex collection is locked against writes; reads continue). It is
+  one transaction, so promote a very large collection in a quiet period.
+- It is refused (`422`) while the collection has **inferred attributes** (declare them first, they would have no column), when
+  the flex database is unreachable (`503 database_unavailable`, nothing changes), and inside a change set.
+- Any failure (a value that violates the typed constraints, a lost connection) rolls back and leaves the flex collection as it
+  was. If cleaning the flex data fails after a successful commit, an unused leftover remains in the flex database; it is harmless.
+- **Typed to flex is not supported**, and a single attribute cannot be promoted on its own (that is the hybrid mode below).
+
+## Relations
+
+Relations are by convention, the same as for typed collections: a `uuid` field named `<collection>_id` references that
+collection. `author_id` on `post` gives `post.author` (many-to-one) and `author.post_by_author_id` (one-to-many). They work in
+every combination of typed and flex collections.
+
+- **GraphQL**: the relation fields, batched per request, through the enforcement point.
+- **REST**: `GET /items/post?expand=author` and `GET /items/author/{id}?expand=post_by_author_id` embed the related items (one
+  level, one batched read per relation). The related items are read with **the caller's own permissions on the related
+  collection** (field list, row filter, workflow visibility); a relation the caller cannot read is `403`.
+- **No integrity.** There are no foreign keys: a dangling id reads as `null` (or an empty list), deleting a referenced item does
+  not cascade or fail. This is true for any relation that touches a flex collection (two databases).
+- Not done: SOAP has no relation traversal, there are no filters across a relation (`author.name`), and `expand` is not nested.
+
 ## Not in this slice (out of scope, documented)
 
-- **Relations** between collections, and **hybrid collections** (typed core fields plus flex extras on one id): the field type set has
-  no relation type yet; hybrid is described in ADR-008 "Deferred".
-- **Promotion** of a flex attribute to a typed column, or converting a whole collection between modes: the mode of an existing
-  collection cannot be changed (`422 validation_error` from the planner).
-- Unique fields, multi-valued attributes, full-text/trigram indexes on flex data, entity change events, the gRPC `ochna.flex.v1`
+- **Hybrid collections** (typed core fields plus flex extras on one id) are **not built**. The design (id-matched extras, reads
+  merged by `id = ANY`, a saga for writes that cannot be one transaction) is in [ADR-018](adr/018-flex-unique-promotion-and-relations.md)
+  as a proposal; it needs a reconciler for typed rows whose flex part failed to write.
+- Promotion in the other direction (typed to flex), promotion of a single attribute, and online (non-blocking) promotion.
+- Multi-valued attributes, full-text/trigram indexes on flex data, entity change events, the gRPC `ochna.flex.v1`
   service, and an optimistic-concurrency API.
 - Showing inferred attributes in the schema, GraphQL, SOAP and OpenAPI.
-- Admin UI support for choosing the mode (the admin SPA, its mock backend and the JS SDK do not know `mode` yet; typed collections keep working).
+- Foreign-key integrity, SOAP relation traversal, nested expansion and filters across relations.
+- Admin UI for choosing the mode: the admin's TypeScript types and the JS SDK (types and codegen) know `mode` now, but the
+  admin has no screen to pick it or to start a promotion.

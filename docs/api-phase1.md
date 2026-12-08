@@ -105,6 +105,7 @@ Query parameters (all optional):
 | `limit` | 0..1000, default 100 (`400 limit_exceeded` above) |
 | `offset` | default 0 |
 | `meta` | `total_count` (or `*`; anything else is `400 invalid_request`) adds `meta.total_count`: rows matching filter and permission, ignoring limit/offset |
+| `expand` | comma separated relation names (the convention of [graphql.md](graphql.md#relations): `author`, `article_by_author_id`) whose items are embedded in each row: an object or `null` for many-to-one, an array for one-to-many. One level; one batched read per relation, with the caller's permissions on the related collection (`403` if the relation is not readable; `400 invalid_request` for an unknown name). Works across typed and flex collections ([flex.md](flex.md#relations)). |
 
 `200 {"data": [item, ...], "meta"?: {"total_count": 42}}`. Requesting (or filtering/sorting on) a field the role may not
 read is `403 field_not_allowed`.
@@ -117,8 +118,8 @@ Body: one object or an array of objects (1 to 1000, all or nothing). `201 {"data
 
 ### `GET /items/{collection}/{id}`
 
-`200 {"data": item}`. `404 not_found` if the item does not exist **or** is not visible to the caller. `fields` is the
-only query parameter.
+`200 {"data": item}`. `404 not_found` if the item does not exist **or** is not visible to the caller. `fields` and
+`expand` are the query parameters.
 
 ### `PATCH /items/{collection}/{id}`
 

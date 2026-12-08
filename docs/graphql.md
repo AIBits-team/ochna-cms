@@ -115,8 +115,9 @@ count query only runs when the field is selected.
 
 ## Relations
 
-Ochna's schema has no relation concept yet (REST answers `501 not_supported` for relations), so the adapter
-derives relations from a naming convention and exposes them as fields:
+Ochna's schema has no relation concept yet, so the adapter derives relations from a naming convention and exposes them as
+fields (REST exposes the same relations as `?expand=`, [api-phase1.md](api-phase1.md)); they work between typed and flex
+collections in every combination ([flex.md](flex.md#relations)):
 
 * many-to-one: a `uuid` field called `<collection>_id` where the collection `<collection>` exists gives the
   field `<collection>` (the related item or `null`). `article.author_id` gives `Article.author: Author`.

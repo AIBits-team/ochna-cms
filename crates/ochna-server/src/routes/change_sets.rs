@@ -31,7 +31,10 @@ use axum::{
 };
 use ochna_audit::ActivityFilter;
 use ochna_auth::{API_TOKEN_PREFIX, Accountability, ApprovalLevel, Budget};
-use ochna_changeset::{Author, AuthorKind, ChangeOp, ChangeSet, Proposal, Status, abilities};
+use ochna_changeset::{
+    Author, AuthorKind, ChangeOp, ChangeSet, ListFilter, Proposal, Status, abilities,
+};
+use ochna_schema::OpClass;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -105,8 +108,18 @@ fn is_admin(who: &Accountability) -> bool {
 /// The JSON view of a set for `who`: inverses and restored rows only for
 /// administrators, plus what `who` may do with it (`abilities`, from their
 /// approval `level`).
-fn view(set: &ChangeSet, who: &Accountability, level: ApprovalLevel) -> Result<Value, ApiError> {
+fn view(
+    set: &ChangeSet,
+    who: &Accountability,
+    level: ApprovalLevel,
+    names: &Names,
+) -> Result<Value, ApiError> {
     let mut v = serde_json::to_value(set).map_err(|e| ApiError::internal(e.to_string()))?;
+    v["author_name"] = names.get(set.author.id).into();
+    v["on_behalf_of_name"] = set.author.on_behalf_of.and_then(|o| names.get(o)).into();
+    if let Some(by) = set.decided_by {
+        v["decided_by_name"] = names.get(by).into();
+    }
     v["abilities"] = serde_json::to_value(abilities(set, who, level))
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if !is_admin(who)
@@ -125,6 +138,42 @@ fn view(set: &ChangeSet, who: &Accountability, level: ApprovalLevel) -> Result<V
         }
     }
     Ok(v)
+}
+
+/// Display names of the people and agents behind change sets: an agent's name
+/// or a user's email, so a reviewer sees who asked without being able to list
+/// users.
+#[derive(Default)]
+struct Names(std::collections::HashMap<Uuid, String>);
+
+impl Names {
+    async fn load(st: &AppState, sets: &[&ChangeSet]) -> Names {
+        let mut out = Names::default();
+        for set in sets {
+            if set.author.kind == AuthorKind::Agent
+                && !out.0.contains_key(&set.author.id)
+                && let Ok(a) = st.auth.get_agent(set.author.id).await
+            {
+                out.0.insert(a.id, a.name);
+            }
+            let mut users = vec![set.author.on_behalf_of, set.decided_by];
+            if set.author.kind != AuthorKind::Agent {
+                users.push(Some(set.author.id));
+            }
+            for id in users.into_iter().flatten() {
+                if !out.0.contains_key(&id)
+                    && let Ok(u) = st.auth.get_user(id).await
+                {
+                    out.0.insert(id, u.email);
+                }
+            }
+        }
+        out
+    }
+
+    fn get(&self, id: Uuid) -> Option<String> {
+        self.0.get(&id).cloned()
+    }
 }
 
 /// 404 unless `who` may see the set (administrators, the author, designated
@@ -162,8 +211,9 @@ async fn propose(
         )
         .await?;
     let level = st.changesets.approval_level(&who).await?;
+    let names = Names::load(&st, &[&proposed.change_set]).await;
     let body = json!({
-        "change_set": view(&proposed.change_set, &who, level)?,
+        "change_set": view(&proposed.change_set, &who, level, &names)?,
         "plan": proposed.plan,
         "decision": proposed.decision,
         "applied": proposed.applied,
@@ -175,6 +225,12 @@ async fn propose(
 #[serde(deny_unknown_fields)]
 struct ListQuery {
     status: Option<String>,
+    /// `instant`, `rewrite` or `destructive`.
+    risk: Option<String>,
+    /// The person who asked: authored it, or one of their agents did.
+    author: Option<String>,
+    /// One agent.
+    agent: Option<String>,
     limit: Option<u32>,
     offset: Option<u64>,
 }
@@ -190,14 +246,45 @@ async fn list(
         .map(|s| s.parse::<Status>())
         .transpose()
         .map_err(|e| ApiError::invalid_value("status", e))?;
+    let risk = q
+        .risk
+        .as_deref()
+        .map(|r| {
+            serde_json::from_value::<OpClass>(Value::String(r.to_string())).map_err(|_| {
+                ApiError::invalid_value("risk", "risk must be instant, rewrite or destructive")
+            })
+        })
+        .transpose()?;
+    let person = q
+        .author
+        .as_deref()
+        .map(|a| parse_uuid(a, "author"))
+        .transpose()?;
+    let agent = q
+        .agent
+        .as_deref()
+        .map(|a| parse_uuid(a, "agent"))
+        .transpose()?;
     let sets = st
         .changesets
-        .list_visible(&who, status, q.limit, q.offset.unwrap_or(0))
+        .list_visible(
+            &who,
+            ListFilter {
+                status,
+                risk,
+                person,
+                agent,
+                limit: q.limit,
+                offset: q.offset.unwrap_or(0),
+                ..Default::default()
+            },
+        )
         .await?;
     let level = st.changesets.approval_level(&who).await?;
+    let names = Names::load(&st, &sets.iter().collect::<Vec<_>>()).await;
     let views = sets
         .iter()
-        .map(|s| view(s, &who, level))
+        .map(|s| view(s, &who, level, &names))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(data(views).into_response())
 }
@@ -211,7 +298,8 @@ async fn get_one(
     let set = st.changesets.get(id).await?;
     visible(&set, &who, &st).await?;
     let level = st.changesets.approval_level(&who).await?;
-    Ok(data(view(&set, &who, level)?).into_response())
+    let names = Names::load(&st, &[&set]).await;
+    Ok(data(view(&set, &who, level, &names)?).into_response())
 }
 
 /// The activity trail of one set (ADR-009): its lifecycle, the schema
@@ -273,7 +361,8 @@ async fn approve(
     let id = parse_uuid(&id, "change set")?;
     let set = st.changesets.approve(id, &who).await?;
     let level = st.changesets.approval_level(&who).await?;
-    Ok(data(view(&set, &who, level)?).into_response())
+    let names = Names::load(&st, &[&set]).await;
+    Ok(data(view(&set, &who, level, &names)?).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -299,7 +388,8 @@ async fn reject(
     visible(&st.changesets.get(id).await?, &who, &st).await?;
     let set = st.changesets.reject(id, &who, body.note).await?;
     let level = st.changesets.approval_level(&who).await?;
-    Ok(data(view(&set, &who, level)?).into_response())
+    let names = Names::load(&st, &[&set]).await;
+    Ok(data(view(&set, &who, level, &names)?).into_response())
 }
 
 async fn undo(
@@ -315,8 +405,9 @@ async fn undo(
     budget::consume(&st.auth, &st.audit, &who, Budget::Proposals).await?;
     let proposed = st.changesets.undo(id, &who, author).await?;
     let level = st.changesets.approval_level(&who).await?;
+    let names = Names::load(&st, &[&proposed.change_set]).await;
     let body = json!({
-        "change_set": view(&proposed.change_set, &who, level)?,
+        "change_set": view(&proposed.change_set, &who, level, &names)?,
         "plan": proposed.plan,
         "decision": proposed.decision,
         "applied": proposed.applied,

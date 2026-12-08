@@ -8,6 +8,9 @@
 //! | `OCHNA_DB_MAX_CONNECTIONS`| `10`             | pool size                            |
 //! | `OCHNA_SYNC_DEBOUNCE_MS`  | `100`            | debounce before reloading a snapshot |
 //! | `OCHNA_SYNC_POLL_MS`      | `5000`           | fallback version poll interval       |
+//! | `OCHNA_DB_ACQUIRE_TIMEOUT_MS` | `5000`       | longest a request waits for a connection |
+//! | `OCHNA_DB_CONNECT_WAIT_SECS` | `30`          | how long a starting node waits for the database |
+//! | `OCHNA_SCHEMA_LEASE_MS`   | `1000`           | longest a node serves requests without checking the schema version |
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -21,6 +24,13 @@ pub struct Config {
     pub db_max_connections: u32,
     pub sync_debounce: Duration,
     pub sync_poll_interval: Duration,
+    /// How long a request waits for a pooled connection (then `503`).
+    pub db_acquire_timeout: Duration,
+    /// How long a starting node keeps trying to reach the database.
+    pub db_connect_wait: Duration,
+    /// A node verifies its schema version against the database at least this
+    /// often while it serves requests (`0` turns the check off).
+    pub schema_lease: Duration,
 }
 
 impl Config {
@@ -35,6 +45,9 @@ impl Config {
             db_max_connections: 10,
             sync_debounce: Duration::from_millis(100),
             sync_poll_interval: Duration::from_millis(5000),
+            db_acquire_timeout: Duration::from_millis(5000),
+            db_connect_wait: Duration::from_secs(30),
+            schema_lease: Duration::from_millis(1000),
         }
     }
 
@@ -67,6 +80,21 @@ impl Config {
         }
         if let Some(n) = get("OCHNA_SYNC_POLL_MS") {
             cfg.sync_poll_interval = Duration::from_millis(parse_num("OCHNA_SYNC_POLL_MS", &n)?);
+        }
+        if let Some(n) = get("OCHNA_DB_ACQUIRE_TIMEOUT_MS") {
+            cfg.db_acquire_timeout =
+                Duration::from_millis(parse_num("OCHNA_DB_ACQUIRE_TIMEOUT_MS", &n)?);
+            if cfg.db_acquire_timeout.is_zero() {
+                return Err(Error::Config(
+                    "OCHNA_DB_ACQUIRE_TIMEOUT_MS must be greater than 0".into(),
+                ));
+            }
+        }
+        if let Some(n) = get("OCHNA_DB_CONNECT_WAIT_SECS") {
+            cfg.db_connect_wait = Duration::from_secs(parse_num("OCHNA_DB_CONNECT_WAIT_SECS", &n)?);
+        }
+        if let Some(n) = get("OCHNA_SCHEMA_LEASE_MS") {
+            cfg.schema_lease = Duration::from_millis(parse_num("OCHNA_SCHEMA_LEASE_MS", &n)?);
         }
         Ok(cfg)
     }
@@ -120,6 +148,30 @@ mod tests {
         assert_eq!(cfg.node_id, "a");
         assert_eq!(cfg.sync_debounce, Duration::from_millis(50));
         assert_eq!(cfg.sync_poll_interval, Duration::from_millis(5000));
+        assert_eq!(cfg.db_acquire_timeout, Duration::from_millis(5000));
+        assert_eq!(cfg.db_connect_wait, Duration::from_secs(30));
+        assert_eq!(cfg.schema_lease, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn resilience_settings() {
+        let cfg = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://x/y"),
+            ("OCHNA_DB_ACQUIRE_TIMEOUT_MS", "1500"),
+            ("OCHNA_DB_CONNECT_WAIT_SECS", "0"),
+            ("OCHNA_SCHEMA_LEASE_MS", "250"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.db_acquire_timeout, Duration::from_millis(1500));
+        assert_eq!(cfg.db_connect_wait, Duration::ZERO);
+        assert_eq!(cfg.schema_lease, Duration::from_millis(250));
+        assert!(
+            Config::from_lookup(lookup(&[
+                ("DATABASE_URL", "postgres://x/y"),
+                ("OCHNA_DB_ACQUIRE_TIMEOUT_MS", "0"),
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

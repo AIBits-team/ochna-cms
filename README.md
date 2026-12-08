@@ -96,6 +96,7 @@ are part of the design (ADR-004) and the compose file, but the server does not u
 - [Configuration reference](docs/configuration.md)
 - [Architecture overview](docs/architecture-overview.md)
 - HTTP API: [schema endpoints](docs/api-phase0.md), [auth, items, administration, OpenAPI](docs/api-phase1.md)
+- [Resilience and the chaos suite](docs/resilience.md)
 - [Roadmap](docs/roadmap.md)
 - [Architecture decision records](docs/adr/README.md)
 - [Admin UI](admin/README.md) and [JavaScript SDK](sdks/js/README.md)

@@ -27,14 +27,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         version = node.service.handle().version(),
         "ochna-server listening"
     );
-    axum::serve(
+    let grace = std::env::var("OCHNA_SHUTDOWN_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(ochna_server::DEFAULT_SHUTDOWN_GRACE);
+    let (stop_tx, mut stop_for_server) = tokio::sync::watch::channel(false);
+    let mut stop_for_deadline = stop_for_server.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop_tx.send(true);
+    });
+    let serve = axum::serve(
         listener,
         node.router
             .clone()
             .into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(async move {
+        let _ = stop_for_server.wait_for(|stop| *stop).await;
+        info!("shutdown requested: finishing the requests in flight");
+    });
+    let finished = ochna_server::with_shutdown_deadline(
+        serve.into_future(),
+        async move {
+            let _ = stop_for_deadline.wait_for(|stop| *stop).await;
+        },
+        grace,
+    )
+    .await;
+    match finished {
+        Some(result) => result?,
+        None => tracing::warn!(
+            grace_secs = grace.as_secs(),
+            "requests still in flight after the grace period; exiting anyway"
+        ),
+    }
     info!("shut down");
     Ok(())
 }

@@ -62,19 +62,34 @@ pub fn transport_of(opts: &PgConnectOptions) -> Transport {
 /// Open the pool and (unless disabled) apply the embedded migrations.
 pub async fn connect(cfg: &FlexConfig) -> CoreResult<PgPool> {
     let opts = parse_url(&cfg.database_url)?;
-    let pool = pool_with(opts, cfg.max_connections).await?;
+    let pool = pool_with(opts, cfg.max_connections, cfg.acquire_timeout).await?;
     if cfg.migrate {
         migrate(&pool).await?;
     }
     Ok(pool)
 }
 
-pub(crate) async fn pool_with(opts: PgConnectOptions, max: u32) -> CoreResult<PgPool> {
+pub(crate) async fn pool_with(
+    opts: PgConnectOptions,
+    max: u32,
+    acquire_timeout: Duration,
+) -> CoreResult<PgPool> {
     Ok(PgPoolOptions::new()
         .max_connections(max)
-        .acquire_timeout(Duration::from_secs(10))
+        .acquire_timeout(acquire_timeout)
         .connect_with(opts)
         .await?)
+}
+
+/// A pool that connects on first use: no I/O here, so a node can start while
+/// the flex database is down. The caller applies the migrations
+/// ([`migrate`]) once the database answers.
+pub fn lazy_pool(cfg: &FlexConfig) -> CoreResult<PgPool> {
+    let opts = parse_url(&cfg.database_url)?;
+    Ok(PgPoolOptions::new()
+        .max_connections(cfg.max_connections)
+        .acquire_timeout(cfg.acquire_timeout)
+        .connect_lazy_with(opts))
 }
 
 /// Apply the flex migrations (idempotent, serialised by sqlx's advisory lock).

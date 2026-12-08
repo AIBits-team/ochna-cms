@@ -326,6 +326,9 @@ exists. Field type mapping: `string`,`text` -> string; `integer` -> integer (int
 | 429 | `too_many_attempts` | login throttle; `Retry-After` header, `details.retry_after` seconds |
 | 501 | `not_supported` | reserved features (relations) |
 | 503 | `schema_busy` | schema change in progress (Phase 0) |
+| 503 | `database_unavailable` | the database cannot be reached or refused the connection right now (restart, pool exhausted for longer than `OCHNA_DB_ACQUIRE_TIMEOUT_MS`); `Retry-After: 1`, safe to retry (a write's outcome is unknown only if the connection broke after the commit was sent) |
+| 503 | `flex_unavailable` | the collection is a flex collection and the flex database is not reachable (or not configured on this node) |
+| 504 | `request_timeout` | the request took longer than `OCHNA_REQUEST_TIMEOUT_SECS`; for a write the outcome is unknown |
 | 500 | `internal_error` | anything unexpected. The message is always `internal error`; details are only in the server log |
 
 ## Configuration (environment)

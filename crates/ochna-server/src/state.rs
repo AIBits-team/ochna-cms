@@ -12,6 +12,9 @@ use ochna_soap::SoapService;
 
 use crate::{enforce::Enforcer, flex::FlexRuntime, openapi::OpenApiCache};
 
+/// Default of `OCHNA_REQUEST_TIMEOUT_SECS`.
+pub const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Clone)]
 pub struct AppState {
     pub schema: SchemaService,
@@ -27,6 +30,8 @@ pub struct AppState {
     pub mcp: Arc<McpOptions>,
     /// The flex database; `None` when `OCHNA_FLEX_DATABASE_URL` is not set.
     pub flex: Option<Arc<FlexRuntime>>,
+    /// Longest a request may take before it is abandoned (`504`); zero: no limit.
+    pub request_timeout: std::time::Duration,
     /// Omnichannel publishing; `None` when `OCHNA_OMNI_SECRET_KEY` is not set.
     pub omni: Option<ochna_omni::Omni>,
     /// This node runs the delivery worker.
@@ -56,6 +61,7 @@ impl AppState {
             soap: Arc::new(SoapService::default()),
             mcp: crate::mcp::default_options(),
             flex: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             omni: None,
             omni_worker: false,
         }
@@ -94,6 +100,12 @@ impl AppState {
             self.flex.as_ref().map(|f| f.store().clone()),
             options,
         );
+        self
+    }
+
+    /// Abandon requests that take longer than this (zero: no limit).
+    pub fn with_request_timeout(mut self, limit: std::time::Duration) -> Self {
+        self.request_timeout = limit;
         self
     }
 

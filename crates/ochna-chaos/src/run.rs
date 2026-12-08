@@ -972,10 +972,8 @@ async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
     let hold = Instant::now();
     let mut ready_codes = std::collections::BTreeMap::<u16, u32>::new();
     while hold.elapsed() < p.hold {
-        for n in 0..NODES {
-            if let Some((s, _)) =
-                cluster::ready(env.cluster.nodes[n].addr, Duration::from_secs(5)).await
-            {
+        for node in &env.cluster.nodes {
+            if let Some((s, _)) = cluster::ready(node.addr, Duration::from_secs(5)).await {
                 *ready_codes.entry(s).or_default() += 1;
             }
         }

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     field::{FieldDef, FieldType},
-    model::{CollectionDef, CollectionMode, FlexSettings, SchemaSnapshot},
+    model::{CollectionDef, CollectionMode, FlexSettings, SchemaSnapshot, WorkflowMode},
 };
 
 fn field_from_row(row: &sqlx::postgres::PgRow) -> Result<FieldDef> {
@@ -33,6 +33,7 @@ fn field_from_row(row: &sqlx::postgres::PgRow) -> Result<FieldDef> {
 fn collection_from_row(r: &sqlx::postgres::PgRow) -> Result<CollectionDef> {
     let mode: String = r.try_get("mode")?;
     let max: i32 = r.try_get("max_attributes")?;
+    let workflow: String = r.try_get("workflow")?;
     Ok(CollectionDef {
         id: r.try_get("id")?,
         name: r.try_get("name")?,
@@ -44,6 +45,7 @@ fn collection_from_row(r: &sqlx::postgres::PgRow) -> Result<CollectionDef> {
             max_attributes: u32::try_from(max)
                 .map_err(|_| Error::Internal("registry holds a negative max_attributes".into()))?,
         },
+        workflow: WorkflowMode::parse(&workflow)?,
         fields: Vec::new(),
     })
 }
@@ -80,7 +82,7 @@ pub async fn load_snapshot_in(conn: &mut PgConnection) -> Result<SchemaSnapshot>
         .await?;
 
     let coll_rows = sqlx::query(
-        "SELECT id, name, description, agent_hint, mode, infer_attributes, max_attributes \
+        "SELECT id, name, description, agent_hint, mode, infer_attributes, max_attributes, workflow \
          FROM ochna_collections ORDER BY name",
     )
     .fetch_all(&mut *conn)
@@ -112,7 +114,7 @@ pub async fn load_snapshot_in(conn: &mut PgConnection) -> Result<SchemaSnapshot>
 /// Load one collection by name through an open transaction/connection.
 pub async fn load_collection(conn: &mut PgConnection, name: &str) -> Result<Option<CollectionDef>> {
     let Some(row) = sqlx::query(
-        "SELECT id, name, description, agent_hint, mode, infer_attributes, max_attributes \
+        "SELECT id, name, description, agent_hint, mode, infer_attributes, max_attributes, workflow \
          FROM ochna_collections WHERE name = $1",
     )
     .bind(name)
@@ -171,8 +173,8 @@ pub async fn insert_collection(
     sqlx::query(
         "INSERT INTO ochna_collections \
            (id, name, table_name, created_version, updated_version, mode, infer_attributes, \
-            max_attributes, description, agent_hint) \
-         VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9)",
+            max_attributes, description, agent_hint, workflow) \
+         VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(def.id)
     .bind(&def.name)
@@ -183,6 +185,7 @@ pub async fn insert_collection(
     .bind(i32::try_from(def.flex.max_attributes).unwrap_or(i32::MAX))
     .bind(&def.description)
     .bind(&def.agent_hint)
+    .bind(def.workflow.as_str())
     .execute(conn)
     .await?;
     Ok(())
@@ -195,13 +198,15 @@ pub async fn touch_collection(
     version: i64,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE ochna_collections SET updated_version = $2, description = $3, agent_hint = $4 \
+        "UPDATE ochna_collections SET updated_version = $2, description = $3, agent_hint = $4, \
+                workflow = $5 \
          WHERE id = $1",
     )
     .bind(def.id)
     .bind(version)
     .bind(&def.description)
     .bind(&def.agent_hint)
+    .bind(def.workflow.as_str())
     .execute(conn)
     .await?;
     Ok(())

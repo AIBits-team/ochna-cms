@@ -19,7 +19,7 @@ author's scope always governs item writes, whoever approves; an agent never appr
 
 A role gets one new setting, `approve_change_sets`: `none` (default), `instant`, `rewrite` or `destructive`, the highest
 risk class of change set (the planner's classes, `OpClass`) its holders may approve. It is set on `POST/PATCH /roles`,
-stored in `ochna_roles` (auth migration `0005_approvers_and_budgets`) and reported by `GET /users/me` as
+stored in `ochna_roles` (auth migration `0006_approvers_and_budgets`) and reported by `GET /users/me` as
 `approve_change_sets` (an administrator reports `destructive`; an agent always `none`).
 
 The rule, one function (`ochna_changeset::check_approval`) used by `approve` and by the `abilities` shown to the UI:

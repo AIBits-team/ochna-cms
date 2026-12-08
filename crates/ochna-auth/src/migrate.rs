@@ -45,8 +45,12 @@ pub const STEPS: &[Step] = &[
         sql: include_str!("../migrations/0004_agents.sql"),
     },
     Step {
-        name: "0005_approvers_and_budgets",
-        sql: include_str!("../migrations/0005_approvers_and_budgets.sql"),
+        name: "0005_publish_action",
+        sql: include_str!("../migrations/0005_publish_action.sql"),
+    },
+    Step {
+        name: "0006_approvers_and_budgets",
+        sql: include_str!("../migrations/0006_approvers_and_budgets.sql"),
     },
 ];
 

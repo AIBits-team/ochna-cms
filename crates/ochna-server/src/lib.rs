@@ -30,7 +30,7 @@ use ochna_schema::{
 };
 use sqlx::PgPool;
 
-pub use config::{AdminBootstrap, CorsPolicy, ServerOptions};
+pub use config::{AdminBootstrap, CorsPolicy, SchedulerOptions, ServerOptions};
 pub use state::AppState;
 
 /// Fallback reload interval of the permission policy (changes normally arrive
@@ -55,6 +55,17 @@ impl Drop for PurgeTask {
     }
 }
 
+/// Runs the scheduler (publish / unpublish on schedule); stops when dropped.
+struct SchedulerTask(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for SchedulerTask {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.abort();
+        }
+    }
+}
+
 /// A running node: schema service + auth + background tasks + HTTP router.
 /// Dropping it stops the background tasks.
 pub struct Node {
@@ -64,6 +75,9 @@ pub struct Node {
     /// author's autonomy level, which the REST layer takes from the account).
     pub changesets: ochna_changeset::ChangeSetService,
     pub router: Router,
+    /// This node's enforcement point (tests drive the scheduler through it).
+    pub enforcer: enforce::Enforcer,
+    _scheduler: SchedulerTask,
     _sync: SyncTasks,
     _policy: ListenerHandle,
     _purge: PurgeTask,
@@ -153,12 +167,34 @@ impl Node {
             .with_soap(opts.soap.clone())
             .with_mcp(opts.mcp.clone());
         let changesets = state.changesets.clone();
+        let enforcer = state.enforcer();
+        let scheduler = SchedulerTask(opts.scheduler.interval.map(|every| {
+            let (enforcer, batch) = (enforcer.clone(), opts.scheduler.batch);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    match enforcer.run_scheduled(chrono::Utc::now(), batch).await {
+                        Ok(run) if run.total() > 0 => tracing::info!(
+                            published = run.published,
+                            unpublished = run.unpublished,
+                            "scheduled publishing"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(error = ?e, "scheduled publishing failed"),
+                    }
+                }
+            })
+        }));
         let router = routes::router(state, &opts.cors, opts.body_limit);
         Ok(Node {
             service,
             auth,
             changesets,
             router,
+            enforcer,
+            _scheduler: scheduler,
             _sync: sync,
             _policy: policy,
             _purge: purge,

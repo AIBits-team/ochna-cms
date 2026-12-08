@@ -64,6 +64,11 @@ ignored: dispatch is by element name.
 | `bulkUpdate_c` | `keys` (`key`*) **or** `filter`, `data` | `item`* | `PATCH /items/c` |
 | `bulkDelete_c` | `keys` (`key`*) **or** `filter` | `deleted` (count) | `DELETE /items/c` |
 
+Collections with a [content workflow](content-workflow.md) have three more operations (they do not exist in the WSDL of
+other collections): `publish_c` (`id`) -> `item`, `unpublish_c` (`id`, `archive`?) -> `item`, `schedule_c` (`id`,
+`publishAt`?, `unpublishAt`?; an `xsi:nil` date clears it) -> `item`. REST equivalents: `POST /items/c/{id}/publish`, `POST
+/items/c/{id}/unpublish[?to=archived]`, `PUT /items/c/{id}/schedule`. They need the `publish` permission.
+
 Semantics are REST's: `limit` 0 to 1000 (default 100, `limit_exceeded` above), `totalCount` counts matching rows
 ignoring `limit`/`offset`, ties are broken by `id`, an empty `keys` list is a no-op that still needs the permission, an
 empty or match-everything `filter` target is `invalid_operation`, rows that are missing or outside the caller's row

@@ -18,7 +18,8 @@ pub struct FieldInfo<'a> {
     pub nullable: bool,
     /// A client must supply the field when creating an item.
     pub required: bool,
-    /// `id`, `created_at`, `updated_at`: never writable.
+    /// `id`, `created_at`, `updated_at` and the managed workflow fields:
+    /// never writable through create / update.
     pub system: bool,
 }
 
@@ -42,7 +43,7 @@ pub fn fields_of(c: &CollectionDef) -> Vec<FieldInfo<'_>> {
         ty: f.field_type,
         nullable: f.nullable,
         required: !f.nullable && f.default.is_none(),
-        system: false,
+        system: c.has_workflow() && ochna_schema::workflow::is_managed(&f.name),
     }));
     out
 }

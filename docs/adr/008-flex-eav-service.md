@@ -349,12 +349,12 @@ Details and user-facing behaviour are in [docs/flex.md](../flex.md); the decisio
   `unknown_field` in typed; flex now answers `unknown_field` unless inference is on.
 - **Attribute cap and inference.** `max_attributes` counts live declared and inferred attributes and is enforced where an attribute
   is defined (`limit_exceeded`); `infer_attributes` defaults to off over HTTP.
-- **Not in slice 2:** relations, hybrid collections, promotion to typed, unique fields on flex, inferred attributes in the registry
+- **Not in slice 2:** relations, hybrid collections, promotion to typed, unique fields on flex (the last three and relations are done in [ADR-018](018-flex-unique-promotion-and-relations.md)), inferred attributes in the registry
   (and so in GraphQL/SOAP/OpenAPI), admin UI and SDK support for the mode.
 
 ## Deferred (and what the design already provides for it)
 
-- **Collection modes `typed` / `flex` / `hybrid` in the schema registry.** *Slice 2 did `typed` and `flex`; `hybrid` remains.* The original design: `CollectionDef` has no mode
+- **Collection modes `typed` / `flex` / `hybrid` in the schema registry.** *Slice 2 did `typed` and `flex`; `hybrid` remains (design in [ADR-018](018-flex-unique-promotion-and-relations.md)); unique attributes and promotion to typed are done there.* The original design: `CollectionDef` has no mode
   today. Design: add `mode` to `ochna_collections`; for `flex` the planner emits no `c_<name>` DDL and the
   collection's fields are mirrored as attributes (`define_attribute` / `alter_attribute` / `retire_attribute`,
   idempotent), the main registry staying the source of truth; for `hybrid` the typed table holds the core
@@ -367,12 +367,11 @@ Details and user-facing behaviour are in [docs/flex.md](../flex.md); the decisio
 - **Hybrid reads and writes.** Reads: page the typed rows, fetch the extras by `id = ANY(...)` from Flex and
   merge in the service; filters on flex fields run in Flex first (an id set) and are pushed into the typed
   query as `id IN`, so large result sets need a limit or a different strategy. Writes: saga, as above.
-- **Promoting a flex attribute to a typed column**: add the column, copy values in batches by id, switch the
+- **Promoting a flex attribute to a typed column** (*done for a whole collection in [ADR-018](018-flex-unique-promotion-and-relations.md)*): add the column, copy values in batches by id, switch the
   field's storage mode in the registry, retire the attribute. The attribute registry and the id-keyed value
   rows make the copy a straightforward `INSERT ... SELECT`.
-- gRPC `ochna.flex.v1`; entity change events (section 9); unique constraints on attributes (a partial unique
-  index per attribute would need DDL; an approach through the `(attr_id, value)` index with a constraint
-  trigger is possible); multi-valued attributes; relations; trigram/full-text indexes; partitioning the value
+- gRPC `ochna.flex.v1`; entity change events (section 9); unique constraints on attributes (*done in ADR-018 with a partial unique
+  index per attribute*); multi-valued attributes; relations; trigram/full-text indexes; partitioning the value
   tables by `attr_id` (or collection) for very large installations; TLS (licence decision); an optimistic
   concurrency API on `flex_entities.version`; per-attribute `NULLS LAST` option. (The attribute cap per collection was done in slice 2.)
 

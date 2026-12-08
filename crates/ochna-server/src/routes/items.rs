@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::parse_uuid;
+use super::{expand, parse_uuid};
 use crate::{
     enforce::{ReadParams, WorkflowOp, not_found_item},
     error::ApiError,
@@ -61,6 +61,8 @@ struct ListQuery {
     limit: Option<u32>,
     offset: Option<u64>,
     meta: Option<String>,
+    /// Related items to embed (`expand=author,post_by_author_id`).
+    expand: Option<String>,
     /// `published` (default) or `draft` (ADR-017).
     version: Option<String>,
 }
@@ -124,8 +126,13 @@ async fn list_items(
             }
         }
     }
+    let exps = match &q.expand {
+        Some(raw) => expand::parse(&st, &collection, raw)?,
+        None => Vec::new(),
+    };
+    let (fields, extra) = expand::plan_fields(q.fields.as_deref().and_then(parse_fields), &exps);
     let params = ReadParams {
-        fields: q.fields.as_deref().and_then(parse_fields),
+        fields,
         filter: q.filter.as_deref().map(parse_filter_param).transpose()?,
         sort: q
             .sort
@@ -138,7 +145,8 @@ async fn list_items(
         total_count,
         version: parse_version(q.version.as_deref())?,
     };
-    let out = st.enforcer().read(&who, &collection, params).await?;
+    let mut out = st.enforcer().read(&who, &collection, params).await?;
+    expand::apply(&st, &who, &mut out.rows, &exps, &extra).await?;
     let mut body = json!({ "data": out.rows });
     if let Some(n) = out.total_count {
         body["meta"] = json!({ "total_count": n });
@@ -150,6 +158,7 @@ async fn list_items(
 #[serde(deny_unknown_fields)]
 struct GetQuery {
     fields: Option<String>,
+    expand: Option<String>,
     version: Option<String>,
 }
 
@@ -160,12 +169,19 @@ async fn get_item(
     ApiQuery(q): ApiQuery<GetQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&id, "item")?;
-    let fields = q.fields.as_deref().and_then(parse_fields);
+    let exps = match &q.expand {
+        Some(raw) => expand::parse(&st, &collection, raw)?,
+        None => Vec::new(),
+    };
+    let (fields, extra) = expand::plan_fields(q.fields.as_deref().and_then(parse_fields), &exps);
     let version = parse_version(q.version.as_deref())?;
     let row = st
         .enforcer()
         .get_version(&who, &collection, id, fields, version)
         .await?;
+    let mut rows = [row];
+    expand::apply(&st, &who, &mut rows, &exps, &extra).await?;
+    let [row] = rows;
     Ok(Json(json!({ "data": row })))
 }
 

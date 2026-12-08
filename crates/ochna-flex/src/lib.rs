@@ -18,4 +18,6 @@ pub use config::FlexConfig;
 pub use connect::{Transport, connect, lazy_pool, migrate, parse_url, transport_of};
 pub use error::{QueryError, Result};
 pub use registry::{AttributeDef, AttributeVersion, CollectionMeta};
-pub use store::{AttributePatch, AttributeSpec, CollectionOptions, FlexStore, REGISTRY_CHANNEL};
+pub use store::{
+    AttributePatch, AttributeSpec, CollectionOptions, FlexStore, Promotion, REGISTRY_CHANNEL,
+};

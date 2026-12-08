@@ -14,6 +14,7 @@ ochna-query.workspace = true
 ochna-schema = { workspace = true }
 ochna-auth.workspace = true
 ochna-db.workspace = true
+ochna-flex.workspace = true
 axum.workspace = true
 chrono.workspace = true
 http-body-util.workspace = true

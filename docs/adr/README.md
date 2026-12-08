@@ -23,6 +23,7 @@ supersedes an earlier one rather than rewriting it.
 | [015](015-change-set-approvers-and-agent-budgets.md) | Change set approvers who are not administrators, and enforced agent budgets | Proposed |
 | [016](016-resilience.md) | Resilience: schema freshness lease, readiness semantics, 503 for an unavailable database, flex isolation, request timeout | Proposed |
 | [017](017-content-versions.md) | Content versions: a pending draft version of a published item, saved, published, scheduled and discarded with an optimistic check | Proposed |
+| [018](018-flex-unique-promotion-and-relations.md) | Flex gaps closed: unique attributes (partial indexes), promotion of a flex collection to typed, relations across stores with REST `expand`; hybrid as a design | Proposed |
 
 Start a new ADR by copying [template.md](template.md) to the next free number. See
 [CONTRIBUTING.md](../../CONTRIBUTING.md#adr-and-rfc-process) for the process.

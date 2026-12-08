@@ -79,7 +79,9 @@ export function parseSchema(input: unknown): SchemaSnapshot {
         default: fl.default ?? null
       };
     });
-    return { name, fields };
+    const collection: SchemaCollection = { name, fields };
+    if (c.mode === 'flex' || c.mode === 'typed') collection.mode = c.mode;
+    return collection;
   });
 
   const snapshot: SchemaSnapshot = { version, collections: parsed };
@@ -130,7 +132,8 @@ export function generateTypes(input: SchemaSnapshot, options: GenerateOptions = 
       .sort((a, b) => compareCodePoints(a.name, b.name));
 
     // Item as read
-    out.push(jsdoc('', `A row of the \`${collection.name}\` collection.`));
+    const flexNote = collection.mode === 'flex' ? ' Stored in the flex (EAV) database.' : '';
+    out.push(jsdoc('', `A row of the \`${collection.name}\` collection.${flexNote}`));
     out.push(`export interface ${typeNames.item} {`);
     for (const s of SYSTEM_FIELDS) {
       out.push(jsdoc('  ', s.doc));

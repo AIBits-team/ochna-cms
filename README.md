@@ -36,7 +36,7 @@ production, and no releases exist yet.
 - **Local tooling.** docker compose for PostgreSQL, a no-Docker PostgreSQL script, `just`
   recipes, a server container image, and CI with PostgreSQL 16.
 
-Not built yet: GraphQL/SOAP, hybrid collections and promotion of Flex to typed storage, relations, file storage, omni-channel publishing, plugins, serving the admin from the server binary, and release packaging. See the
+Not built yet: GraphQL/SOAP, hybrid collections (designed, [ADR-018](docs/adr/018-flex-unique-promotion-and-relations.md)), relations with integrity (foreign keys), single-attribute promotion, file storage, omni-channel publishing, plugins, serving the admin from the server binary, and release packaging. See the
 [roadmap](docs/roadmap.md) for the plan and the current state.
 
 ## Quickstart

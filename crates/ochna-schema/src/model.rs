@@ -250,19 +250,13 @@ impl CollectionDef {
         let what = format!("collection '{}'", self.name);
         crate::annotation::validate(&what, "description", self.description.as_deref())?;
         crate::annotation::validate(&what, "agent_hint", self.agent_hint.as_deref())?;
-        if self.mode == CollectionMode::Flex {
-            if self.flex.max_attributes == 0 || self.flex.max_attributes > FLEX_MAX_ATTRIBUTES_LIMIT
-            {
-                return Err(Error::validation(format!(
-                    "max_attributes must be between 1 and {FLEX_MAX_ATTRIBUTES_LIMIT}"
-                )));
-            }
-            if let Some(f) = self.fields.iter().find(|f| f.unique) {
-                return Err(Error::validation(format!(
-                    "field '{}': flex collections do not support unique fields",
-                    f.name
-                )));
-            }
+        if self.mode == CollectionMode::Flex
+            && (self.flex.max_attributes == 0
+                || self.flex.max_attributes > FLEX_MAX_ATTRIBUTES_LIMIT)
+        {
+            return Err(Error::validation(format!(
+                "max_attributes must be between 1 and {FLEX_MAX_ATTRIBUTES_LIMIT}"
+            )));
         }
         if self.fields.len() > self.max_fields() {
             return Err(Error::validation(match self.mode {
@@ -490,9 +484,9 @@ mod tests {
         f.validate().unwrap();
         // typed collections keep the typed limit regardless of the flex settings
         assert_eq!(CollectionDef::new("p", vec![]).max_fields(), MAX_FIELDS);
-        // unique needs an index: not on flex
+        // unique is enforced in the value tables (ADR-018)
         f.fields[0].unique = true;
-        assert!(f.validate().is_err());
+        f.validate().unwrap();
     }
 
     #[test]

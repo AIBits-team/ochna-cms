@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ddl,
     field::{FieldDef, FieldType},
-    model::CollectionDef,
+    model::{CollectionDef, CollectionMode},
     workflow,
 };
 
@@ -119,6 +119,13 @@ pub enum Operation {
         infer_attributes: bool,
         max_attributes: u32,
     },
+    /// Move a flex collection into a typed table (ADR-018). Always followed by
+    /// the typed operations that create the table and its indexes; the copy of
+    /// the items runs after them, inside the same registry transaction, by the
+    /// flex hook. The removal of the flex data happens after the commit.
+    PromoteCollection {
+        collection: String,
+    },
 }
 
 impl Operation {
@@ -137,6 +144,7 @@ impl Operation {
             Operation::DropTable { .. } => "drop_table",
             Operation::SetAnnotations { .. } => "set_annotations",
             Operation::SetFlexOptions { .. } => "set_flex_options",
+            Operation::PromoteCollection { .. } => "promote_collection",
         }
     }
 
@@ -208,6 +216,11 @@ impl Operation {
                 "set flex options of {collection}: infer_attributes={infer_attributes}, \
                  max_attributes={max_attributes}"
             ),
+            Operation::PromoteCollection { collection } => format!(
+                "promote flex collection {collection} to typed: create table c_{collection}, copy \
+                 every item with its id and timestamps in the same transaction, then remove the \
+                 flex data after the commit"
+            ),
         }
     }
 }
@@ -254,14 +267,15 @@ impl Plan {
         self.operations
             .iter()
             .map(|p| {
-                let (description, sql) = if p.flex {
-                    (
-                        format!("flex, no DDL: {}", p.operation.description()),
-                        Vec::new(),
-                    )
-                } else {
-                    (p.operation.description(), ddl::compile(&p.operation)?)
-                };
+                let (description, sql) =
+                    if p.flex && !matches!(p.operation, Operation::PromoteCollection { .. }) {
+                        (
+                            format!("flex, no DDL: {}", p.operation.description()),
+                            Vec::new(),
+                        )
+                    } else {
+                        (p.operation.description(), ddl::compile(&p.operation)?)
+                    };
                 Ok(CompiledOp {
                     kind: p.operation.kind().to_string(),
                     class: p.class,
@@ -308,10 +322,7 @@ pub fn diff(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Result<
     if let (Some(o), Some(n)) = (old, new)
         && o.mode != n.mode
     {
-        return Err(Error::validation(format!(
-            "cannot change the mode of '{}' from {} to {}: moving data between storage modes is not supported yet",
-            o.name, o.mode, n.mode
-        )));
+        return promotion_plan(o, n);
     }
     let flex = new.or(old).is_some_and(CollectionDef::is_flex);
     let mut plan = diff_typed(old, new)?;
@@ -331,6 +342,34 @@ pub fn diff(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Result<
             });
         }
     }
+    Ok(plan)
+}
+
+/// Flex to typed: the table is created like a new collection's, and the items
+/// are copied by the flex hook. Everything else (the other direction, or a
+/// promotion combined with other changes) is refused.
+fn promotion_plan(old: &CollectionDef, new: &CollectionDef) -> Result<Plan> {
+    if old.mode != CollectionMode::Flex || new.mode != CollectionMode::Typed {
+        return Err(Error::validation(format!(
+            "cannot change the mode of '{}' from {} to {}: only a flex collection can be promoted to typed",
+            old.name, old.mode, new.mode
+        )));
+    }
+    if old.name != new.name || old.fields != new.fields || old.workflow != new.workflow {
+        return Err(Error::validation(
+            "promoting a collection to typed cannot be combined with other changes",
+        ));
+    }
+    let mut plan = Plan::default();
+    plan.operations.push(PlannedOp {
+        operation: Operation::PromoteCollection {
+            collection: new.name.clone(),
+        },
+        class: OpClass::Rewrite,
+        flex: true,
+    });
+    plan.operations
+        .extend(diff_typed(None, Some(new))?.operations);
     Ok(plan)
 }
 
@@ -932,11 +971,43 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_of_a_collection_cannot_change() {
+    fn a_typed_collection_cannot_become_flex() {
         let typed = coll(vec![FieldDef::new("a", FieldType::String)]);
         let mut flex = typed.clone();
         flex.mode = crate::model::CollectionMode::Flex;
-        assert!(diff(Some(&typed), Some(&flex)).is_err());
+        let e = diff(Some(&typed), Some(&flex)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("only a flex collection can be promoted")
+        );
+    }
+
+    #[test]
+    fn promoting_a_flex_collection_is_a_rewrite_that_creates_the_table() {
+        let mut flex = coll(vec![
+            FieldDef::new("a", FieldType::String).unique(),
+            FieldDef::new("b", FieldType::Integer),
+        ]);
+        flex.mode = crate::model::CollectionMode::Flex;
+        let mut typed = flex.clone();
+        typed.mode = crate::model::CollectionMode::Typed;
+        let plan = diff(Some(&flex), Some(&typed)).unwrap();
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("promote_collection", OpClass::Rewrite),
+                ("create_table", OpClass::Instant),
+                ("add_index", OpClass::Instant),
+            ]
+        );
+        assert!(plan.requires_confirmation());
+        assert!(plan.operations[0].flex && !plan.operations[1].flex);
+        let compiled = plan.compile().unwrap();
+        assert!(compiled[0].sql.is_empty());
+        assert!(!compiled[0].description.starts_with("flex, no DDL"));
+        assert!(compiled[1].sql[0].starts_with("CREATE TABLE"));
+        // combined with another change: refused
+        typed.fields.push(FieldDef::new("c", FieldType::Text));
         assert!(diff(Some(&flex), Some(&typed)).is_err());
     }
 

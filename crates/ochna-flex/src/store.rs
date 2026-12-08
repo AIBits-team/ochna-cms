@@ -68,6 +68,8 @@ pub struct AttributeSpec {
     pub name: String,
     pub value_type: FieldType,
     pub required: bool,
+    /// Values must be distinct within the collection (see ADR-018).
+    pub unique: bool,
     pub default: Option<Json>,
 }
 
@@ -77,11 +79,16 @@ impl AttributeSpec {
             name: name.into(),
             value_type,
             required: false,
+            unique: false,
             default: None,
         }
     }
     pub fn required(mut self) -> Self {
         self.required = true;
+        self
+    }
+    pub fn unique(mut self) -> Self {
+        self.unique = true;
         self
     }
     pub fn with_default(mut self, v: Json) -> Self {
@@ -96,6 +103,7 @@ pub struct AttributePatch {
     pub name: Option<String>,
     pub value_type: Option<FieldType>,
     pub required: Option<bool>,
+    pub unique: Option<bool>,
     /// `Some(None)` removes the default.
     pub default: Option<Option<Json>>,
 }
@@ -281,7 +289,7 @@ impl FlexStore {
             });
         };
         let rows = sqlx::query(
-            "SELECT version, name, value_type, required, default_value, change \
+            "SELECT version, name, value_type, required, is_unique, default_value, change \
              FROM flex_attribute_versions WHERE attribute_id = $1 ORDER BY version",
         )
         .bind(id)
@@ -294,6 +302,7 @@ impl FlexStore {
                     name: r.try_get("name")?,
                     value_type: parse_type(&r.try_get::<String, _>("value_type")?)?,
                     required: r.try_get("required")?,
+                    unique: r.try_get("is_unique")?,
                     default: r.try_get("default_value")?,
                     change: r.try_get("change")?,
                 })
@@ -381,7 +390,12 @@ impl FlexStore {
     /// Delete the collection, its attributes and every entity (irreversible).
     pub async fn drop_collection(&self, name: &str) -> Result<()> {
         let mut tx = self.inner.pool.begin().await?;
-        self.lock_collection(&mut tx, name).await?;
+        let meta = self.lock_collection(&mut tx, name).await?;
+        // The unique indexes live on the shared value tables: they do not go
+        // away with the rows.
+        for a in meta.attributes.values().filter(|a| a.unique) {
+            drop_unique_index(&mut tx, a.id).await?;
+        }
         sqlx::query("DELETE FROM flex_entities WHERE collection = $1")
             .bind(name)
             .execute(&mut *tx)
@@ -461,10 +475,19 @@ impl FlexStore {
             next.name = new_name;
             changes.push("rename");
         }
-        if let Some(to) = patch.value_type.filter(|t| *t != cur.value_type) {
+        let type_changes = patch.value_type.filter(|t| *t != cur.value_type);
+        if type_changes.is_some() && cur.unique {
+            // The index belongs to the old value table; it is rebuilt on the new one.
+            drop_unique_index(&mut tx, cur.id).await?;
+        }
+        if let Some(to) = type_changes {
             convert_values(&mut tx, &cur, to, meta.projection, &next.name).await?;
             next.value_type = to;
             changes.push("type");
+        }
+        if let Some(u) = patch.unique.filter(|u| *u != cur.unique) {
+            next.unique = u;
+            changes.push("unique");
         }
         if let Some(d) = patch.default {
             if d != next.default {
@@ -491,10 +514,17 @@ impl FlexStore {
         if changes.is_empty() {
             return Ok(cur);
         }
+        // After the values and the required backfill are final, so duplicates
+        // introduced by a conversion or a default are caught here.
+        if next.unique && (!cur.unique || type_changes.is_some()) {
+            create_unique_index(&mut tx, &next).await?;
+        } else if !next.unique && cur.unique && type_changes.is_none() {
+            drop_unique_index(&mut tx, cur.id).await?;
+        }
         next.version += 1;
         sqlx::query(
             "UPDATE flex_attributes SET name = $2, value_type = $3, required = $4, \
-             default_value = $5, version = $6, updated_at = now() WHERE id = $1",
+             default_value = $5, version = $6, is_unique = $7, updated_at = now() WHERE id = $1",
         )
         .bind(next.id)
         .bind(&next.name)
@@ -502,6 +532,7 @@ impl FlexStore {
         .bind(next.required)
         .bind(&next.default)
         .bind(next.version)
+        .bind(next.unique)
         .execute(&mut *tx)
         .await?;
         write_version(&mut tx, &next, &changes.join(",")).await?;
@@ -523,6 +554,9 @@ impl FlexStore {
                 collection: collection.to_string(),
                 field: name.to_string(),
             })?;
+        if cur.unique {
+            drop_unique_index(&mut tx, cur.id).await?;
+        }
         sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {} WHERE attr_id = $1",
             table(cur.value_type)
@@ -551,6 +585,30 @@ impl FlexStore {
         tx.commit().await?;
         self.inner.cache.invalidate(collection);
         Ok(())
+    }
+
+    /// Create the unique index of every unique attribute of `collection` that
+    /// lacks one (a registry that was restored without its indexes, or a
+    /// mirror that did not complete) and return how many were created. It never
+    /// drops anything. Fails with `Conflict` if the stored values already
+    /// contain duplicates.
+    pub async fn ensure_unique_indexes(&self, collection: &str) -> Result<usize> {
+        let mut tx = self.inner.pool.begin().await?;
+        let meta = self.lock_collection(&mut tx, collection).await?;
+        let existing: Vec<String> = sqlx::query_scalar(
+            "SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut made = 0;
+        for a in meta.attributes.values().filter(|a| a.unique) {
+            if !existing.contains(&unique_index_name(a.id)) {
+                create_unique_index(&mut tx, a).await?;
+                made += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(made)
     }
 
     /// Switch the JSONB projection on (building it for every entity) or off
@@ -600,6 +658,50 @@ impl FlexStore {
         tx.commit().await?;
         self.inner.cache.invalidate(collection);
         Ok(())
+    }
+
+    /// Start moving a whole collection out of the flex database (promotion to a
+    /// typed collection, ADR-018): lock the collection's registry row
+    /// `FOR UPDATE` in a transaction that the returned [`Promotion`] keeps
+    /// open. Writers (`FOR SHARE`) and registry changes wait until it is
+    /// [finished](Promotion::finish) or [aborted](Promotion::abort); readers are
+    /// not blocked. Fails with `Conflict` when the lock is not obtained within
+    /// `lock_timeout` (a long-running writer).
+    pub async fn begin_promotion(
+        &self,
+        collection: &str,
+        lock_timeout: Duration,
+    ) -> Result<Promotion> {
+        let mut tx = self.inner.pool.begin().await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "SET LOCAL lock_timeout = '{}ms'",
+            lock_timeout.as_millis().max(1)
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let meta = match self.lock_collection(&mut tx, collection).await {
+            Err(QueryError::Database(sqlx::Error::Database(e)))
+                if e.code().as_deref() == Some("55P03") =>
+            {
+                return Err(QueryError::Conflict {
+                    constraint: None,
+                    message: format!(
+                        "cannot lock '{collection}' for promotion: a write or a registry change is holding it; retry"
+                    ),
+                });
+            }
+            other => other?,
+        };
+        sqlx::query("SET LOCAL lock_timeout = 0")
+            .execute(&mut *tx)
+            .await?;
+        self.inner.cache.invalidate(collection);
+        Ok(Promotion {
+            tx,
+            meta: Arc::new(meta),
+            store: self.clone(),
+            last: None,
+        })
     }
 
     // ----- helpers -----
@@ -672,13 +774,14 @@ impl FlexStore {
         }
         let default = spec.default.clone().filter(|d| !d.is_null());
         let id: i32 = sqlx::query_scalar(
-            "INSERT INTO flex_attributes (collection, name, value_type, required, default_value, inferred) \
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            "INSERT INTO flex_attributes (collection, name, value_type, required, is_unique, default_value, inferred) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
         )
         .bind(&meta.name)
         .bind(&spec.name)
         .bind(spec.value_type.as_str())
         .bind(spec.required)
+        .bind(spec.unique)
         .bind(&default)
         .bind(inferred)
         .fetch_one(&mut *conn)
@@ -688,6 +791,7 @@ impl FlexStore {
             name: spec.name.clone(),
             value_type: spec.value_type,
             required: spec.required,
+            unique: spec.unique,
             default,
             version: 1,
             inferred,
@@ -695,6 +799,9 @@ impl FlexStore {
         write_version(conn, &def, if inferred { "inferred" } else { "defined" }).await?;
         if def.required {
             ensure_required_satisfiable(conn, meta, &def).await?;
+        }
+        if def.unique {
+            create_unique_index(conn, &def).await?;
         }
         Ok(def)
     }
@@ -901,15 +1008,100 @@ impl FlexStore {
             vars,
         };
         let rows = match &op {
-            Operation::Create(o) => create(conn, &cx, o).await?,
-            Operation::Update(o) => update(conn, &cx, o).await?,
-            Operation::Delete(o) => delete(conn, &cx, o).await?,
+            Operation::Create(o) => create(conn, &cx, o).await,
+            Operation::Update(o) => update(conn, &cx, o).await,
+            Operation::Delete(o) => delete(conn, &cx, o).await,
             Operation::Read(_) => unreachable!("reads do not take the write path"),
-        };
+        }
+        .map_err(|e| typed_constraint_name(&meta, e))?;
         Ok(Output {
             rows,
             total_count: None,
         })
+    }
+}
+
+/// A collection locked for promotion to a typed collection (see
+/// [`FlexStore::begin_promotion`]). Dropping it without [`finish`](Self::finish)
+/// rolls the transaction back and releases the lock.
+pub struct Promotion {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    meta: Arc<CollectionMeta>,
+    store: FlexStore,
+    /// Keyset cursor of [`Promotion::next_batch`].
+    last: Option<Uuid>,
+}
+
+impl Promotion {
+    /// The registry as of the lock (nothing can change it while it is held).
+    pub fn meta(&self) -> &CollectionMeta {
+        &self.meta
+    }
+
+    /// Number of entities in the collection.
+    pub async fn count(&mut self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM flex_entities WHERE collection = $1")
+                .bind(&self.meta.name)
+                .fetch_one(&mut *self.tx)
+                .await?,
+        )
+    }
+
+    /// The next up-to-`limit` entities in id order, as canonical records
+    /// (`id`, `created_at`, `updated_at` and one key per attribute that has a
+    /// value); empty when everything was read.
+    pub async fn next_batch(&mut self, limit: u32) -> Result<Vec<Record>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM flex_entities WHERE collection = $1 AND ($2::uuid IS NULL OR id > $2) \
+             ORDER BY id LIMIT $3",
+        )
+        .bind(&self.meta.name)
+        .bind(self.last)
+        .bind(i64::from(limit.max(1)))
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let Some(last) = ids.last() else {
+            return Ok(Vec::new());
+        };
+        self.last = Some(*last);
+        let scope = Scope::default();
+        let vars = VarContext::anonymous();
+        let cx = Cx {
+            meta: &self.meta,
+            scope: &scope,
+            vars: &vars,
+        };
+        load_rows(&mut self.tx, &cx, &ids).await
+    }
+
+    /// The collection now lives elsewhere and committed there: delete it from
+    /// the flex database (entities, values, attributes, unique indexes) and
+    /// commit, which also lets the writers that waited fail with
+    /// `UnknownCollection`.
+    pub async fn finish(mut self) -> Result<()> {
+        let name = self.meta.name.clone();
+        for a in self.meta.attributes.values().filter(|a| a.unique) {
+            drop_unique_index(&mut self.tx, a.id).await?;
+        }
+        sqlx::query("DELETE FROM flex_entities WHERE collection = $1")
+            .bind(&name)
+            .execute(&mut *self.tx)
+            .await?;
+        sqlx::query("DELETE FROM flex_collections WHERE name = $1")
+            .bind(&name)
+            .execute(&mut *self.tx)
+            .await?;
+        self.store.notify(&mut self.tx, &name).await?;
+        self.tx.commit().await?;
+        self.store.inner.cache.invalidate(&name);
+        Ok(())
+    }
+
+    /// Give up: roll back and release the lock. Nothing changed.
+    pub async fn abort(self) -> Result<()> {
+        self.tx.rollback().await?;
+        Ok(())
     }
 }
 
@@ -919,19 +1111,114 @@ impl FlexStore {
 
 async fn write_version(conn: &mut PgConnection, a: &AttributeDef, change: &str) -> Result<()> {
     sqlx::query(
-        "INSERT INTO flex_attribute_versions (attribute_id, version, name, value_type, required, default_value, change) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO flex_attribute_versions (attribute_id, version, name, value_type, required, is_unique, default_value, change) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(a.id)
     .bind(a.version)
     .bind(&a.name)
     .bind(a.value_type.as_str())
     .bind(a.required)
+    .bind(a.unique)
     .bind(&a.default)
     .bind(change)
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Name of the partial unique index that enforces a unique attribute (the
+/// attribute's stable id, so a rename never touches it).
+pub(crate) fn unique_index_name(attr_id: i32) -> String {
+    format!("flex_u_{attr_id}")
+}
+
+/// The attribute id a `flex_u_<id>` constraint name belongs to.
+fn unique_index_attr(constraint: &str) -> Option<i32> {
+    constraint.strip_prefix("flex_u_")?.parse().ok()
+}
+
+/// How long a registry change waits for a lock on a value table (building an
+/// index needs a `SHARE` lock, which waits for running writers) before it
+/// gives up with `Conflict`.
+const INDEX_LOCK_TIMEOUT: &str = "5s";
+
+/// Create the partial unique index of `a` on its value table, in the caller's
+/// transaction. Existing duplicates refuse the change (`Conflict`).
+async fn create_unique_index(conn: &mut PgConnection, a: &AttributeDef) -> Result<()> {
+    sqlx::query(AssertSqlSafe(format!(
+        "SET LOCAL lock_timeout = '{INDEX_LOCK_TIMEOUT}'"
+    )))
+    .execute(&mut *conn)
+    .await?;
+    // `a.id` is an integer from the registry; the table name is a constant.
+    let sql = format!(
+        "CREATE UNIQUE INDEX {} ON {} (value) WHERE attr_id = {}",
+        unique_index_name(a.id),
+        table(a.value_type),
+        a.id
+    );
+    match sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(e)) => match e.code().as_deref() {
+            Some("23505") => Err(QueryError::Conflict {
+                constraint: None,
+                message: format!(
+                    "cannot make '{}' unique: existing values contain duplicates",
+                    a.name
+                ),
+            }),
+            // program_limit_exceeded: a value too large for a btree entry
+            Some("54000") => Err(QueryError::InvalidValue {
+                field: a.name.clone(),
+                message: "an existing value is too large to be unique (a btree entry holds at most about 2.7 kB)".into(),
+            }),
+            Some("55P03") => Err(QueryError::Conflict {
+                constraint: None,
+                message: format!(
+                    "cannot make '{}' unique now: writers hold the value table; retry",
+                    a.name
+                ),
+            }),
+            _ => Err(sqlx::Error::Database(e).into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn drop_unique_index(conn: &mut PgConnection, attr_id: i32) -> Result<()> {
+    sqlx::query(AssertSqlSafe(format!(
+        "SET LOCAL lock_timeout = '{INDEX_LOCK_TIMEOUT}'"
+    )))
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP INDEX IF EXISTS {}",
+        unique_index_name(attr_id)
+    )))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Report a unique violation on the same constraint name a typed collection
+/// uses (`c_<collection>_<field>_key`), so clients see one contract.
+fn typed_constraint_name(meta: &CollectionMeta, e: QueryError) -> QueryError {
+    match e {
+        QueryError::Conflict {
+            constraint: Some(c),
+            message,
+        } => {
+            let named = unique_index_attr(&c)
+                .and_then(|id| meta.attributes.values().find(|a| a.id == id))
+                .map(|a| ident::index_name(&ident::table_name(&meta.name), &a.name, "key"));
+            QueryError::Conflict {
+                constraint: named.or(Some(c)),
+                message,
+            }
+        }
+        other => other,
+    }
 }
 
 /// A required attribute must have a value on every existing entity: backfill

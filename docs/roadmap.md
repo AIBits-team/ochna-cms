@@ -57,7 +57,7 @@ relations between collections, the login throttle is per node, and the ADRs are 
 ## Phase 2 - Mesh API and Flex (months 3-5)
 
 The remaining protocol adapters (GraphQL and SOAP; REST already exists from Phase 1), the `conformance/` suite, and the
-Flex (EAV) service with hybrid collections (ADR-001).
+Flex (EAV) service with hybrid collections (ADR-001; hybrid is designed in ADR-018, not built).
 
 **Exit gate:** the three protocols agree on a conformance suite. **Met** by `conformance/` (`just conformance`): every scenario of
 the suite (lists with every filter operator, sorting, paging and counts; get; create, update and delete, single and bulk; errors;
@@ -69,7 +69,7 @@ Flex foundation (done) and flex collections in the server (done, [flex.md](flex.
 database, with a versioned attribute registry, typed value tables, a JSONB projection, the filter language, sort, paging and
 `total_count` compiled onto EAV with the same `Scope` semantics as typed collections, Unix socket or TCP connectivity, tests against
 PostgreSQL and a benchmark; collections have a `mode` (`typed` | `flex`) and flex collections are served through REST, GraphQL, SOAP and
-OpenAPI with the same permission semantics. Still to do: hybrid collections, promotion of a flex field to a typed column, entity change events and the gRPC `ochna.flex.v1` service.
+OpenAPI with the same permission semantics. Gaps closed afterwards ([ADR-018](adr/018-flex-unique-promotion-and-relations.md)): **unique** flex attributes (partial unique indexes, `409` like typed, concurrency-tested), **promotion** of a whole flex collection to typed (`PATCH mode: typed`, class `rewrite`, one registry transaction with the flex side locked across the commit, tested with failures, racing writers, a second node and an unreachable flex database), and **relations** between flex and typed collections by the GraphQL naming convention plus REST `?expand=`, with conformance scenarios for flex on REST, GraphQL and SOAP 1.1/1.2. **Not done:** hybrid collections (design only), typed to flex, promoting a single attribute, online promotion of huge collections, foreign-key integrity, SOAP relation traversal, filters across relations, nested expand, an admin screen for the mode, entity change events and the gRPC `ochna.flex.v1` service.
 
 ## Phase 2.5 - Agent foundations
 

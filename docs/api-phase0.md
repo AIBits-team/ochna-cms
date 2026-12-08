@@ -50,7 +50,9 @@ Defaults are constants only (no `now()` or generated values yet). A default of `
 
 `mode` is `typed` (a PostgreSQL table, the default) or `flex` (schema-flexible EAV storage in the flex database; see
 [flex.md](flex.md)). A flex collection also has `infer_attributes` (bool) and `max_attributes` (int). The mode is chosen
-when the collection is created and cannot be changed.
+when the collection is created. The only change allowed afterwards is **promotion**, `PATCH /schema/collections/{name}` with
+`{"mode": "typed"}` on a flex collection (plan class `rewrite`, needs `?confirm=true`, see [flex.md](flex.md#promotion-a-flex-collection-becomes-typed));
+typed to flex is `422 validation_error`.
 
 ## Schema versions and nodes
 

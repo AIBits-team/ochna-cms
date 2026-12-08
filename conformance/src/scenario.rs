@@ -99,6 +99,9 @@ pub struct Fixture {
     pub users: Vec<UserSpec>,
     pub tokens: Vec<TokenSpec>,
     pub seed: Vec<SeedRow>,
+    /// Every collection of the fixture is created with `"mode": "flex"` (the
+    /// node gets a flex database next to the main one, ADR-008).
+    pub flex: bool,
 }
 
 impl Fixture {

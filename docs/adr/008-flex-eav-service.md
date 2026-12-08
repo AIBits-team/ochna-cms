@@ -18,7 +18,7 @@ Constraints that shaped it:
   presets) as the typed path ([ADR-003](003-operation-ir-and-protocol-adapters.md)) must work on
   Flex, so that the enforcement point and every protocol adapter can treat both stores alike.
 - Adding, retyping or removing an attribute must not need DDL (that is the point of Flex).
-- Only PostgreSQL; `sqlx 0.9` without a TLS feature (workspace rule, see "Connectivity").
+- Only PostgreSQL; `sqlx 0.9` with the `tls-rustls-ring-native-roots` feature (see "Connectivity").
 
 ## Decision
 
@@ -203,16 +203,17 @@ verified by tests against a real server and a real `AF_UNIX` socket:
 
 Pitfalls found while testing: the socket file is `<dir>/.s.PGSQL.<port>`, so the URL must carry the
 server's port even for a socket (a wrong port is a "No such file or directory"); `postgres://u@/db?host=...`
-does not parse ("empty host"); `~/.pgpass` is honoured; `sslmode=require` fails (no TLS feature).
+does not parse ("empty host"); `~/.pgpass` is honoured; `sslmode=require` works since TLS was enabled (see below).
 **Peer authentication** works: with `local flex_peer root peer` in `pg_hba.conf` and the server process
 running as OS user `root`, a URL without any password connects as that role, and the server reports no
 client address.
 
-**TCP + TLS is not available**, because enabling `sqlx`'s `tls-rustls` adds `ring` (Apache-2.0 AND ISC),
-`rustls-webpki`, `untrusted` (ISC) and `webpki-roots` (CDLA-Permissive-2.0), none of which is in the
-`deny.toml` allow-list (checked with `cargo deny check licenses` on a scratch crate). Enabling TLS is a
-licence-policy decision for the owner; until then the fallback to TCP is acceptable only on a trusted
-network or through a local TLS-terminating proxy, which is a reason to prefer the socket. The test suite
+**TCP + TLS is available** (decision 2026-12-08, owner): the workspace enables sqlx's
+`tls-rustls-ring-native-roots`. That adds `ring` (Apache-2.0 AND ISC), `rustls`, `rustls-webpki` and
+`untrusted` (ISC); the owner allowed the **ISC** licence in `deny.toml`. The `webpki-roots` variant was
+deliberately not used, because it needs CDLA-Permissive-2.0; the system certificate store is used instead.
+`sslmode=require` was verified against a PostgreSQL 16 with `ssl=on` (every server connection reported SSL in
+`pg_stat_ssl`). A Unix socket still needs no TLS and remains the preferred path when co-located. The test suite
 covers every URL form over a real Unix socket by running a tiny socket-to-TCP forwarder in the test (CI's
 PostgreSQL runs in a container whose socket directory is not on the runner), and additionally connects
 to the server's own socket when it is on the same machine.

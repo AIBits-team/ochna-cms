@@ -146,6 +146,7 @@ async fn poll_fallback_converges_without_notification() {
             SyncConfig {
                 debounce: Duration::from_millis(100),
                 poll_interval: Duration::from_millis(300),
+                ..SyncConfig::default()
             },
         )
         .await;

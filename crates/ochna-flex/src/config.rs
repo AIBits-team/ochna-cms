@@ -5,6 +5,7 @@
 //! | `OCHNA_FLEX_DATABASE_URL`      | required | the flex database: TCP URL or Unix socket |
 //! | `OCHNA_FLEX_DB_MAX_CONNECTIONS`| `10`     | pool size |
 //! | `OCHNA_FLEX_REGISTRY_TTL_MS`   | `5000`   | longest a node trusts its cached attribute registry for reads |
+//! | `OCHNA_FLEX_DB_ACQUIRE_TIMEOUT_MS` | `2000` | longest a request waits for a flex connection (then `503`) |
 //! | `OCHNA_FLEX_MIGRATE`           | `true`   | apply the embedded migrations at startup |
 
 use std::time::Duration;
@@ -17,6 +18,9 @@ pub struct FlexConfig {
     pub max_connections: u32,
     pub registry_ttl: Duration,
     pub migrate: bool,
+    /// How long a request waits for a pooled flex connection. Short on
+    /// purpose: a flex database that is down must fail requests quickly.
+    pub acquire_timeout: Duration,
 }
 
 impl FlexConfig {
@@ -26,6 +30,7 @@ impl FlexConfig {
             max_connections: 10,
             registry_ttl: Duration::from_millis(5000),
             migrate: true,
+            acquire_timeout: Duration::from_millis(2000),
         }
     }
 
@@ -48,6 +53,15 @@ impl FlexConfig {
         }
         if let Some(n) = get("OCHNA_FLEX_REGISTRY_TTL_MS") {
             cfg.registry_ttl = Duration::from_millis(parse_num("OCHNA_FLEX_REGISTRY_TTL_MS", &n)?);
+        }
+        if let Some(n) = get("OCHNA_FLEX_DB_ACQUIRE_TIMEOUT_MS") {
+            cfg.acquire_timeout =
+                Duration::from_millis(parse_num("OCHNA_FLEX_DB_ACQUIRE_TIMEOUT_MS", &n)?);
+            if cfg.acquire_timeout.is_zero() {
+                return Err(Error::Config(
+                    "OCHNA_FLEX_DB_ACQUIRE_TIMEOUT_MS must be greater than 0".into(),
+                ));
+            }
         }
         if let Some(v) = get("OCHNA_FLEX_MIGRATE") {
             cfg.migrate = match v.trim().to_ascii_lowercase().as_str() {

@@ -383,7 +383,10 @@ impl PolicyEngine {
         let wake = Arc::clone(&notify);
         let receiver = tokio::spawn(async move {
             loop {
-                match listener.recv().await {
+                // `Some`: a notification. `None`: the connection was lost and
+                // re-established under us, so notifications may have been missed:
+                // reload in both cases.
+                match listener.try_recv().await {
                     Ok(_) => wake.notify_one(),
                     Err(e) => {
                         tracing::warn!(error = %e, "policy listener error; retrying");

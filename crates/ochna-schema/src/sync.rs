@@ -4,7 +4,9 @@
 //!
 //! * **listener** — a dedicated `PgListener` connection on `ochna_schema`.
 //!   Every notification pokes a `Notify`; after a (re)connect it pokes once too,
-//!   because notifications sent while disconnected are lost.
+//!   because notifications sent while disconnected are lost. `PgListener`
+//!   reconnects by itself when the connection drops (and says so only through
+//!   `try_recv` returning `None`), so that is the signal to poke on.
 //! * **refresher** — wakes on a poke (after a debounce so bursts coalesce into
 //!   one reload) or on a fixed poll interval (the safety net when LISTEN/NOTIFY
 //!   is unavailable, e.g. behind a transaction-pooling proxy), compares the
@@ -22,6 +24,9 @@ use crate::service::{NOTIFY_CHANNEL, SchemaService};
 pub struct SyncConfig {
     pub debounce: Duration,
     pub poll_interval: Duration,
+    /// Longest a node serves requests without comparing its schema version
+    /// with the database's ([`SchemaService::ensure_fresh`]); zero: never.
+    pub lease: Duration,
 }
 
 impl Default for SyncConfig {
@@ -29,6 +34,7 @@ impl Default for SyncConfig {
         SyncConfig {
             debounce: Duration::from_millis(100),
             poll_interval: Duration::from_secs(5),
+            lease: Duration::from_secs(1),
         }
     }
 }
@@ -72,9 +78,15 @@ async fn listen_loop(pool: PgPool, wake: Arc<Notify>) {
                 // Catch up on anything missed while we were not listening.
                 wake.notify_one();
                 loop {
-                    match listener.recv().await {
-                        Ok(n) => {
+                    match listener.try_recv().await {
+                        Ok(Some(n)) => {
                             debug!(payload = n.payload(), "schema notification");
+                            wake.notify_one();
+                        }
+                        Ok(None) => {
+                            // The connection was lost and re-established under us:
+                            // notifications in between are gone, catch up from the table.
+                            warn!("schema listener reconnected; checking the schema version");
                             wake.notify_one();
                         }
                         Err(e) => {

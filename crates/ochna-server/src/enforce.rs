@@ -71,7 +71,20 @@ impl Backend {
             Backend::Typed(p) => p,
             Backend::Flex(f) => f.pool(),
         };
-        pool.begin().await.map_err(db_error)
+        pool.begin().await.map_err(|e| {
+            self.note_failure(&e);
+            db_error(e)
+        })
+    }
+
+    /// A connection failure on the flex database makes later flex requests
+    /// fail at once (until the health probe sees it answer again).
+    fn note_failure(&self, e: &sqlx::Error) {
+        if let Backend::Flex(f) = self
+            && ochna_db::is_unavailable(e)
+        {
+            f.set_available(false);
+        }
     }
 
     /// Run `op` in its own statement(s) (reads).
@@ -84,7 +97,13 @@ impl Backend {
     ) -> Result<Output, QueryError> {
         match self {
             Backend::Typed(pool) => ochna_query::execute(pool, snapshot, op, scope, vars).await,
-            Backend::Flex(flex) => flex.execute(op, scope, vars).await,
+            Backend::Flex(flex) => {
+                let r = flex.execute(op, scope, vars).await;
+                if let Err(QueryError::Database(e)) = &r {
+                    self.note_failure(e);
+                }
+                r
+            }
         }
     }
 
@@ -483,6 +502,13 @@ impl Enforcer {
     fn backend(&self, snapshot: &SchemaSnapshot, collection: &str) -> Result<Backend, ApiError> {
         match snapshot.collection(collection).map(|c| c.mode) {
             Some(CollectionMode::Flex) => match &self.flex {
+                Some(f) if !f.is_available() => Err(ApiError::http(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "flex_unavailable",
+                    format!(
+                        "'{collection}' is a flex collection and the flex database is unreachable right now, retry shortly"
+                    ),
+                )),
                 Some(f) => Ok(Backend::Flex(f.clone())),
                 None => Err(ApiError::http(
                     StatusCode::SERVICE_UNAVAILABLE,

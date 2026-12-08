@@ -157,14 +157,17 @@ impl ServerOptions {
             None => DEFAULT_BODY_LIMIT_BYTES,
         };
 
-        let request_timeout = match get("OCHNA_REQUEST_TIMEOUT_SECS").filter(|s| !s.trim().is_empty()) {
-            Some(raw) => std::time::Duration::from_secs(raw.trim().parse::<u64>().map_err(|_| {
-                Error::Config(format!(
-                    "OCHNA_REQUEST_TIMEOUT_SECS must be a number of seconds, got '{raw}'"
-                ))
-            })?),
-            None => crate::state::DEFAULT_REQUEST_TIMEOUT,
-        };
+        let request_timeout =
+            match get("OCHNA_REQUEST_TIMEOUT_SECS").filter(|s| !s.trim().is_empty()) {
+                Some(raw) => {
+                    std::time::Duration::from_secs(raw.trim().parse::<u64>().map_err(|_| {
+                        Error::Config(format!(
+                            "OCHNA_REQUEST_TIMEOUT_SECS must be a number of seconds, got '{raw}'"
+                        ))
+                    })?)
+                }
+                None => crate::state::DEFAULT_REQUEST_TIMEOUT,
+            };
 
         let admin = match (
             get("OCHNA_ADMIN_EMAIL").filter(|s| !s.trim().is_empty()),

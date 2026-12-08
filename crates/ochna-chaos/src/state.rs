@@ -62,7 +62,10 @@ impl Shared {
     pub fn violation(&self, kind: &str, detail: impl Into<String>) {
         let detail = detail.into();
         let t_ms = self.now_ms();
-        eprintln!("[{:>7.1}s] VIOLATION {kind}: {detail}", t_ms as f64 / 1000.0);
+        eprintln!(
+            "[{:>7.1}s] VIOLATION {kind}: {detail}",
+            t_ms as f64 / 1000.0
+        );
         let mut g = self.violations.lock().unwrap_or_else(|p| p.into_inner());
         if g.len() < MAX_VIOLATIONS {
             g.push(Violation {
@@ -81,16 +84,29 @@ impl Shared {
     }
 
     pub fn sample(&self, s: Sample) {
-        self.samples.lock().unwrap_or_else(|p| p.into_inner()).push(s);
+        self.samples
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(s);
     }
 
     pub fn samples(&self) -> Vec<Sample> {
-        self.samples.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.samples
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Record a write the harness itself made outside the load (setup,
     /// probes), so that the verifier knows the row.
-    pub fn record_probe(&self, coll: &str, tok: &str, n: i64, node: usize, outcome: crate::ledger::Outcome) {
+    pub fn record_probe(
+        &self,
+        coll: &str,
+        tok: &str,
+        n: i64,
+        node: usize,
+        outcome: crate::ledger::Outcome,
+    ) {
         self.ledger.record(crate::ledger::Event {
             seq: 0,
             t_ms: self.now_ms(),

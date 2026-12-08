@@ -92,11 +92,7 @@ impl Doc {
     }
 
     pub fn soap_fields(&self) -> String {
-        format!(
-            "<o:tok>{}</o:tok>{}",
-            self.tok,
-            self.soap_patch_fields()
-        )
+        format!("<o:tok>{}</o:tok>{}", self.tok, self.soap_patch_fields())
     }
 
     pub fn soap_patch_fields(&self) -> String {

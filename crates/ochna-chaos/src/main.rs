@@ -50,7 +50,11 @@ fn main() -> ExitCode {
             "--seed" => cfg.seed = val().parse().unwrap_or(1),
             "--duration" => cfg.duration = Duration::from_secs(val().parse().unwrap_or(120)),
             "--profile" => {
-                profile = if val() == "smoke" { Profile::Smoke } else { Profile::Full };
+                profile = if val() == "smoke" {
+                    Profile::Smoke
+                } else {
+                    Profile::Full
+                };
             }
             "--faults" => {
                 let v = val();
@@ -102,7 +106,11 @@ fn main() -> ExitCode {
             cfg.kinds = FaultKind::GATE.to_vec();
         }
     }
-    let profile_name = if profile == Profile::Smoke { "smoke" } else { "full" };
+    let profile_name = if profile == Profile::Smoke {
+        "smoke"
+    } else {
+        "full"
+    };
     let cmd = format!(
         "cargo run -p ochna-chaos -- --seed {} --duration {} --profile {profile_name} --freeze {}",
         cfg.seed,

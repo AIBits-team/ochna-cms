@@ -38,7 +38,10 @@ pub enum Res<T> {
     Ok(T),
     /// The server refused it with a status the contract defines as "not
     /// applied" (4xx, or 503 `schema_busy`): the write did not happen.
-    Rejected { status: u16, code: String },
+    Rejected {
+        status: u16,
+        code: String,
+    },
     /// No connection was made: the write cannot have happened.
     NotSent(String),
     /// The write may or may not have happened (connection lost, timeout, 5xx).
@@ -139,10 +142,7 @@ impl Api {
         path: &str,
         body: Option<&Value>,
     ) -> Res<Value> {
-        match self
-            .raw(node, method, path, body, true, self.timeout)
-            .await
-        {
+        match self.raw(node, method, path, body, true, self.timeout).await {
             Err(NetError::NotSent(m)) => Res::NotSent(m),
             Err(NetError::Unknown(m)) => Res::Unknown(m),
             Ok(r) => classify_rest(&r),
@@ -156,7 +156,12 @@ impl Api {
     pub async fn create(&self, node: usize, proto: Proto, coll: &str, doc: &Doc) -> Res<String> {
         match proto {
             Proto::Rest => self
-                .json(node, "POST", &format!("/items/{coll}"), Some(&doc.to_json()))
+                .json(
+                    node,
+                    "POST",
+                    &format!("/items/{coll}"),
+                    Some(&doc.to_json()),
+                )
                 .await
                 .map(|v| v["data"]["id"].as_str().unwrap_or_default().to_string())
                 .and_then_nonempty("create answered without an id"),
@@ -176,7 +181,10 @@ impl Api {
                     .and_then_nonempty("create answered without an id")
             }
             Proto::Soap11 | Proto::Soap12 => {
-                let inner = format!("<o:create_{coll}><o:item>{}</o:item></o:create_{coll}>", doc.soap_fields());
+                let inner = format!(
+                    "<o:create_{coll}><o:item>{}</o:item></o:create_{coll}>",
+                    doc.soap_fields()
+                );
                 self.soap(node, proto, &inner)
                     .await
                     .map(|x| xml::first_text(&x, "id").unwrap_or_default())
@@ -238,13 +246,7 @@ impl Api {
     }
 
     /// `Ok(None)`: the server says the item does not exist.
-    pub async fn get(
-        &self,
-        node: usize,
-        proto: Proto,
-        coll: &str,
-        id: &str,
-    ) -> Res<Option<Row>> {
+    pub async fn get(&self, node: usize, proto: Proto, coll: &str, id: &str) -> Res<Option<Row>> {
         let r = match proto {
             Proto::Rest => self
                 .json(node, "GET", &format!("/items/{coll}/{id}"), None)
@@ -312,9 +314,7 @@ impl Api {
                 let inner = format!(
                     "<o:list_{coll}><o:limit>{limit}</o:limit><o:offset>{offset}</o:offset></o:list_{coll}>"
                 );
-                self.soap(node, proto, &inner)
-                    .await
-                    .map(|x| xml::items(&x))
+                self.soap(node, proto, &inner).await.map(|x| xml::items(&x))
             }
         }
     }
@@ -367,7 +367,10 @@ impl Api {
              xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><e:Body>{inner}</e:Body></e:Envelope>"
         );
         let auth = self.auth();
-        let headers = [("Authorization", auth.as_str()), ("Content-Type", content_type)];
+        let headers = [
+            ("Authorization", auth.as_str()),
+            ("Content-Type", content_type),
+        ];
         let r = match http::send(
             self.addrs[node],
             &Request {
@@ -546,12 +549,18 @@ pub mod xml {
             assert_eq!(rows[1].id, "2");
             assert_eq!(rows[1].doc.body, "a&b");
             assert_eq!(rows[1].doc.n, 4);
-            assert_eq!(first_text("<x><o:status>409</o:status></x>", "status").as_deref(), Some("409"));
+            assert_eq!(
+                first_text("<x><o:status>409</o:status></x>", "status").as_deref(),
+                Some("409")
+            );
         }
 
         #[test]
         fn a_closing_tag_is_not_an_opening_tag() {
-            assert_eq!(first_text("<a>1</id><id>2</id>", "id").as_deref(), Some("2"));
+            assert_eq!(
+                first_text("<a>1</id><id>2</id>", "id").as_deref(),
+                Some("2")
+            );
             let _: Option<Doc> = None;
         }
     }

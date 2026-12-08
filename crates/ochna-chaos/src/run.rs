@@ -129,12 +129,24 @@ impl Report {
         if self.passed() {
             s.push_str("RESULT: PASS\n");
         } else {
-            s.push_str(&format!("RESULT: FAIL, {} violation(s), seed {}\n", self.violations.len(), self.seed));
+            s.push_str(&format!(
+                "RESULT: FAIL, {} violation(s), seed {}\n",
+                self.violations.len(),
+                self.seed
+            ));
             for v in &self.violations {
-                s.push_str(&format!("  [{:>7.1}s] {}: {}\n", v.t_ms as f64 / 1000.0, v.kind, v.detail));
+                s.push_str(&format!(
+                    "  [{:>7.1}s] {}: {}\n",
+                    v.t_ms as f64 / 1000.0,
+                    v.kind,
+                    v.detail
+                ));
             }
             s.push_str(&format!("reproduce the fault sequence: {cmd}\n"));
-            s.push_str(&format!("artifacts (node logs, ledger): {}\n", self.workdir.display()));
+            s.push_str(&format!(
+                "artifacts (node logs, ledger): {}\n",
+                self.workdir.display()
+            ));
         }
         s
     }
@@ -147,7 +159,14 @@ pub fn server_binary() -> Result<PathBuf, String> {
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = std::process::Command::new(cargo)
-        .args(["build", "-p", "ochna-server", "--bin", "ochna-server", "--message-format=json"])
+        .args([
+            "build",
+            "-p",
+            "ochna-server",
+            "--bin",
+            "ochna-server",
+            "--message-format=json",
+        ])
         .stderr(std::process::Stdio::inherit())
         .output()
         .map_err(|e| format!("cannot run cargo build: {e}"))?;
@@ -190,21 +209,39 @@ pub async fn run(cfg: Config) -> Result<Report, String> {
         Some(p) => p.clone(),
         None => pg::find_pg_bin()?,
     };
-    let workdir = cfg.workdir.clone().unwrap_or_else(|| temp_workdir(cfg.seed));
+    let workdir = cfg
+        .workdir
+        .clone()
+        .unwrap_or_else(|| temp_workdir(cfg.seed));
     let _ = std::fs::remove_dir_all(&workdir);
     std::fs::create_dir_all(workdir.join("logs")).map_err(|e| e.to_string())?;
     // postgres (a different OS user when we are root) must reach its directories
-    let _ = std::process::Command::new("chmod").arg("755").arg(&workdir).status();
+    let _ = std::process::Command::new("chmod")
+        .arg("755")
+        .arg(&workdir)
+        .status();
 
-    let (main_port, flex_port) = cfg.pg_ports.unwrap_or_else(|| (pg::free_port(), pg::free_port()));
+    let (main_port, flex_port) = cfg
+        .pg_ports
+        .unwrap_or_else(|| (pg::free_port(), pg::free_port()));
     let pg = PgCluster::new(&workdir, "main", main_port, &pg_bin);
     let flex = PgCluster::new(&workdir, "flex", flex_port, &pg_bin);
-    eprintln!("chaos: seed {} - starting PostgreSQL on ports {main_port} (main) and {flex_port} (flex)", cfg.seed);
+    eprintln!(
+        "chaos: seed {} - starting PostgreSQL on ports {main_port} (main) and {flex_port} (flex)",
+        cfg.seed
+    );
     pg.create_and_start().await?;
     flex.create_and_start().await?;
 
     let ports: Vec<u16> = (0..NODES).map(|_| pg::free_port()).collect();
-    let mut cluster = Cluster::new(&server_bin, &workdir.join("logs"), NODES, &ports, &pg.url(), &flex.url());
+    let mut cluster = Cluster::new(
+        &server_bin,
+        &workdir.join("logs"),
+        NODES,
+        &ports,
+        &pg.url(),
+        &flex.url(),
+    );
     let result = run_inner(&cfg, &workdir, &mut cluster, &pg, &flex).await;
     cluster.stop_all().await;
     let keep = cfg.keep || result.as_ref().map(|r| !r.passed()).unwrap_or(true);
@@ -241,7 +278,14 @@ async fn run_inner(
     shared.log("three nodes up, administrator logged in");
     setup_collections(&shared, &api, &pg.url()).await?;
 
-    let mut plan = make_plan(cfg.seed, cfg.profile, cfg.duration, cfg.freeze, &cfg.kinds, NODES);
+    let mut plan = make_plan(
+        cfg.seed,
+        cfg.profile,
+        cfg.duration,
+        cfg.freeze,
+        &cfg.kinds,
+        NODES,
+    );
     if let Some(h) = cfg.hold {
         for p in &mut plan {
             if p.kind != FaultKind::Freeze && !(p.kind == FaultKind::PgRestart && p.variant < 3) {
@@ -256,7 +300,12 @@ async fn run_inner(
 
     let ctl = Arc::new(SchemaCtl::new(NODES));
     let rng = Rng::new(cfg.seed);
-    let load_task = tokio::spawn(load::run(shared.clone(), cfg.rps, rng.fork("load"), format!("t{:x}", cfg.seed)));
+    let load_task = tokio::spawn(load::run(
+        shared.clone(),
+        cfg.rps,
+        rng.fork("load"),
+        format!("t{:x}", cfg.seed),
+    ));
     let schema_task = tokio::spawn(schema::run(shared.clone(), ctl.clone(), rng.fork("schema")));
     let checker = tokio::spawn(consistency_checker(shared.clone(), pg.url()));
 
@@ -304,7 +353,10 @@ async fn run_inner(
         Ok(d) => shared.log(format!("final convergence after {} ms", d.as_millis())),
         Err((d, why)) => shared.violation(
             "final_convergence",
-            format!("no convergence {} ms after the end of the load: {why}", d.as_millis()),
+            format!(
+                "no convergence {} ms after the end of the load: {why}",
+                d.as_millis()
+            ),
         ),
     }
     verify::check_ledger(&shared, &env.main_url).await;
@@ -348,12 +400,19 @@ async fn run_inner(
         workdir: workdir.to_path_buf(),
         summary: env.summary.clone(),
     };
-    let _ = std::fs::write(workdir.join("report.txt"), report.render(&format!(
-        "cargo run -p ochna-chaos -- --seed {} --duration {} --profile {}",
-        cfg.seed,
-        cfg.duration.as_secs(),
-        if cfg.profile == Profile::Smoke { "smoke" } else { "full" }
-    )));
+    let _ = std::fs::write(
+        workdir.join("report.txt"),
+        report.render(&format!(
+            "cargo run -p ochna-chaos -- --seed {} --duration {} --profile {}",
+            cfg.seed,
+            cfg.duration.as_secs(),
+            if cfg.profile == Profile::Smoke {
+                "smoke"
+            } else {
+                "full"
+            }
+        )),
+    );
     *cluster = env.cluster;
     Ok(report)
 }
@@ -369,7 +428,12 @@ async fn setup_collections(shared: &Shared, api: &Api, main_url: &str) -> Result
     };
     for name in TYPED.iter().chain([&EVOLVING]) {
         let r = api
-            .json(0, "POST", "/schema/collections", Some(&json!({"name": name, "fields": typed_fields(true)})))
+            .json(
+                0,
+                "POST",
+                "/schema/collections",
+                Some(&json!({"name": name, "fields": typed_fields(true)})),
+            )
             .await;
         if !matches!(r, Res::Ok(_)) {
             return Err(format!("cannot create collection {name}: {}", r.describe()));
@@ -384,7 +448,10 @@ async fn setup_collections(shared: &Shared, api: &Api, main_url: &str) -> Result
         )
         .await;
     if !matches!(r, Res::Ok(_)) {
-        return Err(format!("cannot create the flex collection: {}", r.describe()));
+        return Err(format!(
+            "cannot create the flex collection: {}",
+            r.describe()
+        ));
     }
     verify::wait_converged(api, main_url, Duration::from_secs(10))
         .await
@@ -395,9 +462,23 @@ async fn setup_collections(shared: &Shared, api: &Api, main_url: &str) -> Result
             let tok = format!("warm-{node}-{coll}");
             let doc = Doc::make(&tok, 1);
             let r = api.create(node, Proto::Rest, coll, &doc).await;
-            shared.record_probe(coll, &tok, 1, node, if matches!(r, Res::Ok(_)) { Outcome::Acked } else { Outcome::Unknown });
+            shared.record_probe(
+                coll,
+                &tok,
+                1,
+                node,
+                if matches!(r, Res::Ok(_)) {
+                    Outcome::Acked
+                } else {
+                    Outcome::Unknown
+                },
+            );
             if !matches!(r, Res::Ok(_)) {
-                return Err(format!("warm-up write to {coll} via node {} failed: {}", node + 1, r.describe()));
+                return Err(format!(
+                    "warm-up write to {coll} via node {} failed: {}",
+                    node + 1,
+                    r.describe()
+                ));
             }
         }
     }
@@ -414,9 +495,10 @@ async fn consistency_checker(shared: Arc<Shared>, url: String) {
                 // a second, independent snapshot must agree before it is reported
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 match verify::registry_vs_physical(&url).await {
-                    Ok(d2) if !d2.is_empty() => {
-                        shared.violation("registry_physical_disagree", format!("{} (again: {})", d.join("; "), d2.join("; ")))
-                    }
+                    Ok(d2) if !d2.is_empty() => shared.violation(
+                        "registry_physical_disagree",
+                        format!("{} (again: {})", d.join("; "), d2.join("; ")),
+                    ),
                     _ => checks += 1,
                 }
             }
@@ -465,7 +547,9 @@ async fn exec_fault(env: &mut Env, p: &Planned) {
         )),
         Err((_, why)) => {
             // keep waiting to see whether it converges at all
-            let late = verify::wait_converged(&env.shared.api, &env.main_url, Duration::from_secs(40)).await;
+            let late =
+                verify::wait_converged(&env.shared.api, &env.main_url, Duration::from_secs(40))
+                    .await;
             let total = t_recover.1.elapsed();
             match late {
                 Ok(_) => env.shared.violation(
@@ -480,7 +564,12 @@ async fn exec_fault(env: &mut Env, p: &Planned) {
                 ),
                 Err((_, why2)) => env.shared.violation(
                     "never_converged",
-                    format!("after ({}) {}: still not converged after {} ms: {why2}", p.kind.letter(), p.kind.name(), total.as_millis()),
+                    format!(
+                        "after ({}) {}: still not converged after {} ms: {why2}",
+                        p.kind.letter(),
+                        p.kind.name(),
+                        total.as_millis()
+                    ),
                 ),
             }
         }
@@ -499,10 +588,18 @@ async fn fault_node_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
     } else {
         sh.log(format!("SIGTERM node {}", node + 1));
         match env.cluster.term_and_wait(node, SHUTDOWN_BOUND).await {
-            Some(d) => sh.log(format!("node {} exited {} ms after SIGTERM", node + 1, d.as_millis())),
+            Some(d) => sh.log(format!(
+                "node {} exited {} ms after SIGTERM",
+                node + 1,
+                d.as_millis()
+            )),
             None => sh.violation(
                 "shutdown_hang",
-                format!("node {} did not exit within {} s of SIGTERM (killed)", node + 1, SHUTDOWN_BOUND.as_secs()),
+                format!(
+                    "node {} did not exit within {} s of SIGTERM (killed)",
+                    node + 1,
+                    SHUTDOWN_BOUND.as_secs()
+                ),
             ),
         }
     }
@@ -527,7 +624,11 @@ async fn rejoin(env: &mut Env, node: usize, how: &str) -> (u64, Instant) {
 
 /// Requests for the schema that are already waiting in the node's socket when
 /// it is resumed, so that they are the first thing it serves.
-fn queued_schema_probes(api: &Api, node: usize, count: usize) -> Vec<tokio::task::JoinHandle<Option<i64>>> {
+fn queued_schema_probes(
+    api: &Api,
+    node: usize,
+    count: usize,
+) -> Vec<tokio::task::JoinHandle<Option<i64>>> {
     (0..count)
         .map(|_| {
             let api = api.clone();
@@ -595,8 +696,15 @@ async fn watch_rejoin(
         );
     }
     match first_ready {
-        Some(d) => sh.log(format!("node {} /ready green {} ms after the {how}", node + 1, d.as_millis())),
-        None => sh.violation("not_ready", format!("node {} never became ready after the {how}", node + 1)),
+        Some(d) => sh.log(format!(
+            "node {} /ready green {} ms after the {how}",
+            node + 1,
+            d.as_millis()
+        )),
+        None => sh.violation(
+            "not_ready",
+            format!("node {} never became ready after the {how}", node + 1),
+        ),
     }
 }
 
@@ -649,13 +757,26 @@ async fn fault_pg_restart(env: &mut Env, p: &Planned) -> (u64, Instant) {
         if !env.cluster.is_running(p.node) {
             let _ = env.cluster.spawn(p.node).await;
         }
-        match env.cluster.wait_ready(p.node, Duration::from_secs(40)).await {
+        match env
+            .cluster
+            .wait_ready(p.node, Duration::from_secs(40))
+            .await
+        {
             Ok(d) => {
-                sh.log(format!("node {} ready {} ms after PostgreSQL was back", p.node + 1, d.as_millis()));
+                sh.log(format!(
+                    "node {} ready {} ms after PostgreSQL was back",
+                    p.node + 1,
+                    d.as_millis()
+                ));
                 if d > CONVERGENCE_BOUND {
                     sh.violation(
                         "startup_slow_after_database",
-                        format!("node {} needed {} ms after PostgreSQL was back (bound {} ms)", p.node + 1, d.as_millis(), CONVERGENCE_BOUND.as_millis()),
+                        format!(
+                            "node {} needed {} ms after PostgreSQL was back (bound {} ms)",
+                            p.node + 1,
+                            d.as_millis(),
+                            CONVERGENCE_BOUND.as_millis()
+                        ),
                     );
                 }
             }
@@ -673,10 +794,17 @@ async fn fault_pg_restart(env: &mut Env, p: &Planned) -> (u64, Instant) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         match ok {
-            Some(d) => sh.log(format!("node {} serves a read {} ms after the PostgreSQL restart", node + 1, d.as_millis())),
+            Some(d) => sh.log(format!(
+                "node {} serves a read {} ms after the PostgreSQL restart",
+                node + 1,
+                d.as_millis()
+            )),
             None => sh.violation(
                 "pool_not_recovered",
-                format!("node {} still cannot read 30 s after PostgreSQL was back", node + 1),
+                format!(
+                    "node {} still cannot read 30 s after PostgreSQL was back",
+                    node + 1
+                ),
             ),
         }
     }
@@ -696,7 +824,11 @@ async fn terminate_backends(url: &str) -> Result<(), String> {
 async fn fault_freeze(env: &mut Env, p: &Planned) -> (u64, Instant) {
     let sh = env.shared.clone();
     let node = p.node;
-    sh.log(format!("SIGSTOP node {} for {} ms", node + 1, p.hold.as_millis()));
+    sh.log(format!(
+        "SIGSTOP node {} for {} ms",
+        node + 1,
+        p.hold.as_millis()
+    ));
     env.ctl.set_down(node, true);
     if let Err(e) = env.cluster.signal(node, "STOP").await {
         sh.violation("harness_error", e);
@@ -721,7 +853,10 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
     let sh = env.shared.clone();
     let node = p.node;
     let how = if p.variant == 0 { "kill -9" } else { "SIGSTOP" };
-    sh.log(format!("{how} node {}, then schema changes through the others", node + 1));
+    sh.log(format!(
+        "{how} node {}, then schema changes through the others",
+        node + 1
+    ));
     env.ctl.set_down(node, true);
     if p.variant == 0 {
         env.cluster.kill9(node).await;
@@ -732,18 +867,32 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
     env.ctl.clear_burst_versions();
     env.ctl.burst.store(true, Ordering::Relaxed);
     let t = Instant::now();
-    while (env.ctl.burst_versions().len() < 4 || t.elapsed() < p.hold) && t.elapsed() < Duration::from_secs(15) {
+    while (env.ctl.burst_versions().len() < 4 || t.elapsed() < p.hold)
+        && t.elapsed() < Duration::from_secs(15)
+    {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // and one deterministic change the rejoining node must serve at once
     env.ctl.pause().await;
     let up: Vec<usize> = (0..NODES).filter(|n| *n != node).collect();
     let field = format!("d{}", env.shared.now_ms());
-    let ev = schema::perform(&sh, &env.ctl, up[0], &Change::add_field(EVOLVING, &field, "string")).await;
+    let ev = schema::perform(
+        &sh,
+        &env.ctl,
+        up[0],
+        &Change::add_field(EVOLVING, &field, "string"),
+    )
+    .await;
     env.ctl.burst.store(false, Ordering::Relaxed);
     let burst = env.ctl.burst_versions();
     if burst.is_empty() {
-        sh.violation("no_schema_change_while_down", format!("no schema change could be made while node {} was down", node + 1));
+        sh.violation(
+            "no_schema_change_while_down",
+            format!(
+                "no schema change could be made while node {} was down",
+                node + 1
+            ),
+        );
     }
     let want = burst.iter().copied().max().unwrap_or(0);
     env.ctl.resume();
@@ -773,7 +922,10 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
         let tok = format!("d-{}-{}", node, sh.now_ms());
         let mut body = Doc::make(&tok, 1).to_json();
         body[&field] = json!("served");
-        let r = sh.api.json(node, "POST", &format!("/items/{EVOLVING}"), Some(&body)).await;
+        let r = sh
+            .api
+            .json(node, "POST", &format!("/items/{EVOLVING}"), Some(&body))
+            .await;
         sh.record_probe(
             EVOLVING,
             &tok,
@@ -789,7 +941,11 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
             Res::Ok(_) => {}
             other => sh.violation(
                 "rejoined_node_rejects_new_field",
-                format!("node {} refuses a write using {EVOLVING}.{field}, added while it was down: {}", node + 1, other.describe()),
+                format!(
+                    "node {} refuses a write using {EVOLVING}.{field}, added while it was down: {}",
+                    node + 1,
+                    other.describe()
+                ),
             ),
         }
     }
@@ -799,10 +955,17 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
 /// (e)
 async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
     let sh = env.shared.clone();
-    let mode = if p.variant == 1 { StopMode::Immediate } else { StopMode::Fast };
+    let mode = if p.variant == 1 {
+        StopMode::Immediate
+    } else {
+        StopMode::Fast
+    };
     sh.log("stopping the Flex database");
     if let Err(e) = env.flex.stop(mode).await {
-        sh.violation("harness_error", format!("cannot stop the flex database: {e}"));
+        sh.violation(
+            "harness_error",
+            format!("cannot stop the flex database: {e}"),
+        );
     }
     let start_ms = sh.now_ms();
     // what do the nodes say about themselves meanwhile?
@@ -810,7 +973,9 @@ async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
     let mut ready_codes = std::collections::BTreeMap::<u16, u32>::new();
     while hold.elapsed() < p.hold {
         for n in 0..NODES {
-            if let Some((s, _)) = cluster::ready(env.cluster.nodes[n].addr, Duration::from_secs(5)).await {
+            if let Some((s, _)) =
+                cluster::ready(env.cluster.nodes[n].addr, Duration::from_secs(5)).await
+            {
                 *ready_codes.entry(s).or_default() += 1;
             }
         }
@@ -820,15 +985,26 @@ async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
         // a node that starts while the flex database is down must still come up (typed collections work)
         env.ctl.set_down(p.node, true);
         env.cluster.kill9(p.node).await;
-        sh.log(format!("node {} restarted while the flex database is down", p.node + 1));
+        sh.log(format!(
+            "node {} restarted while the flex database is down",
+            p.node + 1
+        ));
         let t0 = Instant::now();
         let started = env.cluster.spawn(p.node).await;
         let ready = match started {
-            Ok(()) => env.cluster.wait_ready(p.node, Duration::from_secs(20)).await,
+            Ok(()) => {
+                env.cluster
+                    .wait_ready(p.node, Duration::from_secs(20))
+                    .await
+            }
             Err(e) => Err(e),
         };
         match ready {
-            Ok(d) => sh.log(format!("node {} ready {} ms after its start, flex still down", p.node + 1, d.as_millis())),
+            Ok(d) => sh.log(format!(
+                "node {} ready {} ms after its start, flex still down",
+                p.node + 1,
+                d.as_millis()
+            )),
             Err(e) => {
                 sh.violation(
                     "start_without_flex",
@@ -840,17 +1016,25 @@ async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
         env.ctl.set_down(p.node, false);
     }
     sh.log(format!("/ready during the flex outage: {ready_codes:?}"));
-    env.summary.push(format!("(e) /ready answers during the flex outage: {ready_codes:?}"));
+    env.summary.push(format!(
+        "(e) /ready answers during the flex outage: {ready_codes:?}"
+    ));
     sh.log("starting the Flex database");
     if let Err(e) = env.flex.start().await {
-        sh.violation("harness_error", format!("cannot start the flex database: {e}"));
+        sh.violation(
+            "harness_error",
+            format!("cannot start the flex database: {e}"),
+        );
     }
     let t = Instant::now();
     let end_ms = sh.now_ms();
     if !env.cluster.is_running(p.node) {
         // the node that could not start: bring it up now, so the run goes on
         let _ = env.cluster.spawn(p.node).await;
-        let _ = env.cluster.wait_ready(p.node, Duration::from_secs(30)).await;
+        let _ = env
+            .cluster
+            .wait_ready(p.node, Duration::from_secs(30))
+            .await;
     }
     env.windows.push(Window {
         kind: FaultKind::FlexDown,
@@ -920,9 +1104,18 @@ fn analyse_windows(env: &Env, cfg: &Config) {
                     .filter(|s| model::is_unaffected(s.coll) && Some(s.node) != w.skip_node)
                     .collect();
                 budget(env, "(e) flex database down", &pool, cfg);
-                let flex: Vec<_> = samples.iter().filter(in_window).filter(|s| s.coll == FLEX).collect();
+                let flex: Vec<_> = samples
+                    .iter()
+                    .filter(in_window)
+                    .filter(|s| s.coll == FLEX)
+                    .collect();
                 let failed = flex.iter().filter(|s| s.error).count();
-                let slowest = flex.iter().filter(|s| s.error).map(|s| s.latency_ms).max().unwrap_or(0);
+                let slowest = flex
+                    .iter()
+                    .filter(|s| s.error)
+                    .map(|s| s.latency_ms)
+                    .max()
+                    .unwrap_or(0);
                 let slowest_any = flex.iter().map(|s| s.latency_ms).max().unwrap_or(0);
                 let line = format!(
                     "(e) flex requests during the outage: {} sent, {failed} failed, slowest failure {slowest} ms, slowest of all {slowest_any} ms",
@@ -987,7 +1180,10 @@ fn scan_logs(env: &Env) {
             n.log.display()
         ));
         if panics > 0 {
-            env.shared.violation("node_panicked", format!("{} logged {panics} panic(s): {}", n.id, n.log.display()));
+            env.shared.violation(
+                "node_panicked",
+                format!("{} logged {panics} panic(s): {}", n.id, n.log.display()),
+            );
         }
     }
 }

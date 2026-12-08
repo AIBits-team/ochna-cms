@@ -12,12 +12,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{
-    api::Res,
-    ledger::Outcome,
-    rng::Rng,
-    state::Shared,
-};
+use crate::{api::Res, ledger::Outcome, rng::Rng, state::Shared};
 
 #[derive(Debug, Clone)]
 pub struct SchemaEvent {
@@ -79,7 +74,10 @@ impl SchemaCtl {
     }
 
     pub fn events(&self) -> Vec<SchemaEvent> {
-        self.events.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn acked_versions(&self) -> Vec<i64> {
@@ -134,7 +132,10 @@ impl SchemaCtl {
                     .push(v);
             }
         }
-        self.events.lock().unwrap_or_else(|p| p.into_inner()).push(e);
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(e);
     }
 }
 
@@ -219,7 +220,9 @@ pub fn expected(events: &[SchemaEvent]) -> Expected {
 }
 
 fn version_of(v: &Value) -> Option<i64> {
-    v["version"].as_i64().or_else(|| v["data"]["version"].as_i64())
+    v["version"]
+        .as_i64()
+        .or_else(|| v["data"]["version"].as_i64())
 }
 
 /// One schema change as a request.
@@ -281,7 +284,12 @@ impl Change {
 }
 
 /// Send `change` to `node` and record it in the schema ledger.
-pub async fn perform(shared: &Shared, ctl: &SchemaCtl, node: usize, change: &Change) -> SchemaEvent {
+pub async fn perform(
+    shared: &Shared,
+    ctl: &SchemaCtl,
+    node: usize,
+    change: &Change,
+) -> SchemaEvent {
     let started = std::time::Instant::now();
     let r = shared
         .api
@@ -296,7 +304,10 @@ pub async fn perform(shared: &Shared, ctl: &SchemaCtl, node: usize, change: &Cha
     if outcome == Outcome::Acked && version.is_none() {
         shared.violation(
             "schema_ack_without_version",
-            format!("{} on {} was acknowledged without a version", change.op, change.coll),
+            format!(
+                "{} on {} was acknowledged without a version",
+                change.op, change.coll
+            ),
         );
     }
     if let Res::Rejected { status, code } = &r
@@ -350,7 +361,11 @@ pub async fn run(shared: Arc<Shared>, ctl: Arc<SchemaCtl>, mut rng: Rng) {
             Change::create_collection(&format!("sc{next_coll}"))
         } else if roll < 55 {
             next_evolving += 1;
-            Change::add_field(crate::model::EVOLVING, &format!("x{next_evolving}"), "string")
+            Change::add_field(
+                crate::model::EVOLVING,
+                &format!("x{next_evolving}"),
+                "string",
+            )
         } else if roll < 78 {
             next_field += 1;
             let i = rng.below(scratch.len());

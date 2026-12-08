@@ -58,7 +58,8 @@ pub fn find_pg_bin() -> Result<PathBuf, String> {
         .into_iter()
         .find(|d| d.join("initdb").exists() && d.join("pg_ctl").exists())
         .ok_or_else(|| {
-            "PostgreSQL binaries (initdb, pg_ctl) not found: install PostgreSQL 16 or set PGBIN".into()
+            "PostgreSQL binaries (initdb, pg_ctl) not found: install PostgreSQL 16 or set PGBIN"
+                .into()
         })
 }
 

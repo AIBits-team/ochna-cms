@@ -116,8 +116,12 @@ async fn fresh_schema(State(st): State<AppState>, req: Request, next: Next) -> R
     if req.uri().path() != "/health" {
         match tokio::time::timeout(FRESHNESS_CHECK_BOUND, st.schema.ensure_fresh()).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::debug!(error = %e, "schema version check failed; serving the current snapshot"),
-            Err(_) => tracing::debug!("schema version check timed out; serving the current snapshot"),
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "schema version check failed; serving the current snapshot")
+            }
+            Err(_) => {
+                tracing::debug!("schema version check timed out; serving the current snapshot")
+            }
         }
     }
     next.run(req).await

@@ -138,7 +138,11 @@ impl Ledger {
     pub fn counts(&self) -> (usize, usize, usize) {
         let g = self.events.lock().unwrap_or_else(|p| p.into_inner());
         let n = |o: Outcome| g.iter().filter(|e| e.outcome == o).count();
-        (n(Outcome::Acked), n(Outcome::NotApplied), n(Outcome::Unknown))
+        (
+            n(Outcome::Acked),
+            n(Outcome::NotApplied),
+            n(Outcome::Unknown),
+        )
     }
 }
 

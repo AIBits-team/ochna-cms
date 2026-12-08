@@ -233,7 +233,11 @@ impl Freshness {
         if v == 0 {
             return None;
         }
-        Some(self.epoch.elapsed().saturating_sub(Duration::from_millis(v - 1)))
+        Some(
+            self.epoch
+                .elapsed()
+                .saturating_sub(Duration::from_millis(v - 1)),
+        )
     }
 
     fn lease(&self) -> Duration {

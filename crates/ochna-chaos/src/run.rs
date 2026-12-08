@@ -241,7 +241,7 @@ async fn run_inner(
     let mut plan = make_plan(cfg.seed, cfg.profile, cfg.duration, cfg.freeze, &cfg.kinds, NODES);
     if let Some(h) = cfg.hold {
         for p in &mut plan {
-            if p.kind != FaultKind::Freeze && !(p.kind == FaultKind::PgRestart && p.variant != 3) {
+            if p.kind != FaultKind::Freeze && !(p.kind == FaultKind::PgRestart && p.variant < 3) {
                 p.hold = h;
             }
         }
@@ -517,19 +517,46 @@ async fn rejoin(env: &mut Env, node: usize, how: &str) -> (u64, Instant) {
         return (end_ms, t_recover);
     }
     env.ctl.set_down(node, false);
-    watch_rejoin(env, node, floor, how, t_recover).await;
+    watch_rejoin(env, node, floor, how, t_recover, Vec::new()).await;
     (end_ms, t_recover)
+}
+
+/// Requests for the schema that are already waiting in the node's socket when
+/// it is resumed, so that they are the first thing it serves.
+fn queued_schema_probes(api: &Api, node: usize, count: usize) -> Vec<tokio::task::JoinHandle<Option<i64>>> {
+    (0..count)
+        .map(|_| {
+            let api = api.clone();
+            tokio::spawn(async move { verify::node_schema(&api, node).await.ok().map(|(v, _)| v) })
+        })
+        .collect()
 }
 
 /// From the moment the node can be asked: every /schema answer and the first
 /// /ready=200 must show at least the version the database had before.
-async fn watch_rejoin(env: &mut Env, node: usize, floor: i64, how: &str, t0: Instant) {
+async fn watch_rejoin(
+    env: &mut Env,
+    node: usize,
+    floor: i64,
+    how: &str,
+    t0: Instant,
+    pre: Vec<tokio::task::JoinHandle<Option<i64>>>,
+) {
     let sh = env.shared.clone();
     let addr = env.cluster.nodes[node].addr;
     let deadline = Duration::from_secs(30);
     let (mut answers, mut stale) = (0u32, 0u32);
     let mut first_ready: Option<Duration> = None;
     let mut worst_stale: i64 = 0;
+    for h in pre {
+        if let Ok(Some(v)) = h.await {
+            answers += 1;
+            if v < floor {
+                stale += 1;
+                worst_stale = worst_stale.max(floor - v);
+            }
+        }
+    }
     while t0.elapsed() < deadline {
         // /schema first: serving a stale schema at all is the strict failure
         if let Ok((v, _)) = verify::node_schema(&sh.api, node).await {
@@ -576,6 +603,7 @@ async fn fault_pg_restart(env: &mut Env, p: &Planned) -> (u64, Instant) {
         0 => "pg_ctl restart -m fast",
         1 => "pg_ctl restart -m immediate (crash recovery)",
         3 => "stop, stay down for the hold time, start",
+        4 => "stop, start a node while it is down, start",
         _ => "terminate every backend (server stays up)",
     };
     sh.log(format!("PostgreSQL: {how}"));
@@ -588,6 +616,23 @@ async fn fault_pg_restart(env: &mut Env, p: &Planned) -> (u64, Instant) {
             env.pg.start().await
         }
         .await,
+        4 => async {
+            env.pg.stop(StopMode::Fast).await?;
+            // a node that is started while the database is down must wait for it
+            env.ctl.set_down(p.node, true);
+            env.cluster.kill9(p.node).await;
+            env.cluster.spawn(p.node).await?;
+            tokio::time::sleep(p.hold).await;
+            let exited = env.cluster.unexpected_exits();
+            for (idx, msg) in &exited {
+                sh.violation(
+                    "startup_without_database",
+                    format!("node {}: {msg}; a node started while PostgreSQL is down should wait for it", idx + 1),
+                );
+            }
+            env.pg.start().await
+        }
+        .await,
         _ => terminate_backends(&env.main_url).await,
     };
     if let Err(e) = r {
@@ -595,6 +640,24 @@ async fn fault_pg_restart(env: &mut Env, p: &Planned) -> (u64, Instant) {
     }
     let t = Instant::now();
     let end = sh.now_ms();
+    if p.variant == 4 {
+        env.ctl.set_down(p.node, false);
+        if !env.cluster.is_running(p.node) {
+            let _ = env.cluster.spawn(p.node).await;
+        }
+        match env.cluster.wait_ready(p.node, Duration::from_secs(40)).await {
+            Ok(d) => {
+                sh.log(format!("node {} ready {} ms after PostgreSQL was back", p.node + 1, d.as_millis()));
+                if d > CONVERGENCE_BOUND {
+                    sh.violation(
+                        "startup_slow_after_database",
+                        format!("node {} needed {} ms after PostgreSQL was back (bound {} ms)", p.node + 1, d.as_millis(), CONVERGENCE_BOUND.as_millis()),
+                    );
+                }
+            }
+            Err(e) => sh.violation("restart_failed", e),
+        }
+    }
     // pool recovery: every node must serve a typed read again
     for node in 0..NODES {
         let mut ok = None;
@@ -637,13 +700,15 @@ async fn fault_freeze(env: &mut Env, p: &Planned) -> (u64, Instant) {
     tokio::time::sleep(p.hold).await;
     let floor = verify::db_version(&env.main_url).await.unwrap_or(0);
     let end_ms = sh.now_ms();
+    let pre = queued_schema_probes(&sh.api, node, 4);
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let t = Instant::now();
     if let Err(e) = env.cluster.signal(node, "CONT").await {
         sh.violation("harness_error", e);
     }
     env.ctl.set_down(node, false);
     sh.log(format!("SIGCONT node {}", node + 1));
-    watch_rejoin(env, node, floor, "SIGCONT", t).await;
+    watch_rejoin(env, node, floor, "SIGCONT", t, pre).await;
     (end_ms, t)
 }
 
@@ -687,11 +752,17 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
             sh.violation("restart_failed", e);
             return (end_ms, t_recover);
         }
-    } else if let Err(e) = env.cluster.signal(node, "CONT").await {
-        sh.violation("harness_error", e);
+        env.ctl.set_down(node, false);
+        watch_rejoin(env, node, floor.max(want), "rejoin", t_recover, Vec::new()).await;
+    } else {
+        let pre = queued_schema_probes(&sh.api, node, 4);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Err(e) = env.cluster.signal(node, "CONT").await {
+            sh.violation("harness_error", e);
+        }
+        env.ctl.set_down(node, false);
+        watch_rejoin(env, node, floor.max(want), "rejoin", t_recover, pre).await;
     }
-    env.ctl.set_down(node, false);
-    watch_rejoin(env, node, floor.max(want), "rejoin", t_recover).await;
 
     // it must use the new field, not just report it
     if ev.outcome == Outcome::Acked {
@@ -724,7 +795,7 @@ async fn fault_schema_while_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
 /// (e)
 async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
     let sh = env.shared.clone();
-    let mode = if p.variant == 0 { StopMode::Fast } else { StopMode::Immediate };
+    let mode = if p.variant == 1 { StopMode::Immediate } else { StopMode::Fast };
     sh.log("stopping the Flex database");
     if let Err(e) = env.flex.stop(mode).await {
         sh.violation("harness_error", format!("cannot stop the flex database: {e}"));
@@ -741,6 +812,29 @@ async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    if p.variant == 2 {
+        // a node that starts while the flex database is down must still come up (typed collections work)
+        env.ctl.set_down(p.node, true);
+        env.cluster.kill9(p.node).await;
+        sh.log(format!("node {} restarted while the flex database is down", p.node + 1));
+        let t0 = Instant::now();
+        let started = env.cluster.spawn(p.node).await;
+        let ready = match started {
+            Ok(()) => env.cluster.wait_ready(p.node, Duration::from_secs(20)).await,
+            Err(e) => Err(e),
+        };
+        match ready {
+            Ok(d) => sh.log(format!("node {} ready {} ms after its start, flex still down", p.node + 1, d.as_millis())),
+            Err(e) => {
+                sh.violation(
+                    "start_without_flex",
+                    format!("node {} cannot start while the flex database is down (typed collections should not depend on it): {e} after {} ms", p.node + 1, t0.elapsed().as_millis()),
+                );
+                let _ = env.cluster.unexpected_exits();
+            }
+        }
+        env.ctl.set_down(p.node, false);
+    }
     sh.log(format!("/ready during the flex outage: {ready_codes:?}"));
     env.summary.push(format!("(e) /ready answers during the flex outage: {ready_codes:?}"));
     sh.log("starting the Flex database");
@@ -749,6 +843,11 @@ async fn fault_flex_down(env: &mut Env, p: &Planned) -> (u64, Instant) {
     }
     let t = Instant::now();
     let end_ms = sh.now_ms();
+    if !env.cluster.is_running(p.node) {
+        // the node that could not start: bring it up now, so the run goes on
+        let _ = env.cluster.spawn(p.node).await;
+        let _ = env.cluster.wait_ready(p.node, Duration::from_secs(30)).await;
+    }
     env.windows.push(Window {
         kind: FaultKind::FlexDown,
         start_ms,

@@ -27,7 +27,7 @@ pub const NORMALISATIONS: &[(&str, &str)] = &[
     ),
     (
         "system timestamps",
-        "`created_at` and `updated_at` are the server's clock and compare as `<ts>`",
+        "`created_at`, `updated_at` and (content workflow) `published_at` are the server's clock and compare as `<ts>`; `publish_at` and `unpublish_at` are set by the caller and compare as instants",
     ),
     (
         "bigint, integer",
@@ -152,7 +152,9 @@ impl Normaliser {
                     }
                     None => v.clone(),
                 },
-                "created_at" | "updated_at" if !v.is_null() => Json::String("<ts>".into()),
+                "created_at" | "updated_at" | "published_at" if !v.is_null() => {
+                    Json::String("<ts>".into())
+                }
                 _ => {
                     let ty = def
                         .and_then(|d| d.fields.iter().find(|f| &f.name == k))

@@ -174,6 +174,7 @@ fn group_title(group: &str) -> String {
         "perm" => "Permissions and principals",
         "err" => "Errors and validation",
         "schema" => "Schema changes without a restart",
+        "workflow" => "Content workflow: draft/publish, visibility, scheduling (ADR-013)",
         other => other,
     }
     .to_string()

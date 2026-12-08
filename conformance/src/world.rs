@@ -231,12 +231,12 @@ impl World {
 
     async fn apply(&mut self, f: &Fixture, anon: &Client, admin: &Client) {
         for c in &f.collections {
+            let mut body = json!({"name": c.name, "fields": c.fields});
+            if c.workflow {
+                body["workflow"] = json!("draft_publish");
+            }
             let (s, b) = admin
-                .json(
-                    "POST",
-                    "/schema/collections",
-                    Some(&json!({"name": c.name, "fields": c.fields})),
-                )
+                .json("POST", "/schema/collections", Some(&body))
                 .await;
             assert_eq!(s, 201, "create collection {}: {b}", c.name);
         }

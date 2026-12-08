@@ -35,9 +35,11 @@ use crate::{
     error::ApiError,
 };
 
+mod versions;
 mod workflow;
 
-pub use ochna_query::WorkflowOp;
+pub use ochna_query::{ItemVersion, WorkflowOp};
+pub use versions::Updated;
 pub use workflow::{MAX_SCHEDULE_BATCH, ScheduleRun};
 
 /// System columns a client may never set.
@@ -52,6 +54,9 @@ pub struct ReadParams {
     pub limit: Option<u32>,
     pub offset: u64,
     pub total_count: bool,
+    /// `Draft` shows the pending draft versions of items that have one (for
+    /// callers who may update or publish them, ADR-017).
+    pub version: ItemVersion,
 }
 
 #[derive(Clone)]
@@ -202,10 +207,21 @@ impl Enforcer {
                 None => visible,
             });
         }
+        let draft = p.version == ItemVersion::Draft;
+        if draft {
+            self.restrict_to_editors(&mut cx, who, collection)?;
+        }
         let mut op = ReadOp::new(collection);
-        op.fields = p
-            .fields
-            .map(|f| f.into_iter().map(FieldSelector::Field).collect());
+        let mut strip_id = false;
+        op.fields = p.fields.map(|f| {
+            let mut sel: Vec<FieldSelector> = f.into_iter().map(FieldSelector::Field).collect();
+            // The pending versions are found by id.
+            if draft && !sel.contains(&FieldSelector::field("id")) {
+                sel.push(FieldSelector::field("id"));
+                strip_id = true;
+            }
+            sel
+        });
         op.filter = p.filter;
         op.sort = p.sort;
         if let Some(l) = p.limit {
@@ -213,10 +229,20 @@ impl Enforcer {
         }
         op.offset = p.offset;
         op.total_count = p.total_count;
-        cx.backend
+        let mut out = cx
+            .backend
             .run(&cx.snapshot, Operation::Read(op), cx.scope, cx.vars)
             .await
-            .map_err(|e| map_query(who, e))
+            .map_err(|e| map_query(who, e))?;
+        if draft {
+            self.overlay_drafts(collection, &mut out.rows).await?;
+            if strip_id {
+                for r in &mut out.rows {
+                    r.remove("id");
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// One item; `404` when missing or not visible.
@@ -227,6 +253,20 @@ impl Enforcer {
         id: Uuid,
         fields: Option<Vec<String>>,
     ) -> Result<Record, ApiError> {
+        self.get_version(who, collection, id, fields, ItemVersion::Published)
+            .await
+    }
+
+    /// One item in the given version (ADR-017): `Draft` is the item with its
+    /// pending draft version applied.
+    pub async fn get_version(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        id: Uuid,
+        fields: Option<Vec<String>>,
+        version: ItemVersion,
+    ) -> Result<Record, ApiError> {
         let filter = Filter::from_json(&json!({ "id": id.to_string() }))?;
         let out = self
             .read(
@@ -236,6 +276,7 @@ impl Enforcer {
                     fields,
                     filter: Some(filter),
                     limit: Some(1),
+                    version,
                     ..Default::default()
                 },
             )
@@ -258,9 +299,16 @@ impl Enforcer {
             collection: collection.to_string(),
             items,
         });
-        Ok(self.write(who, collection, Action::Create, op).await?.rows)
+        Ok(self
+            .write(who, collection, Action::Create, op, None)
+            .await?
+            .0
+            .rows)
     }
 
+    /// Update items. On a collection with a content workflow, a published
+    /// item is not changed: the update is saved as its pending draft version
+    /// (ADR-017) and the returned row is that draft.
     pub async fn update(
         &self,
         who: &Accountability,
@@ -268,13 +316,36 @@ impl Enforcer {
         target: Target,
         patch: Record,
     ) -> Result<Vec<Record>, ApiError> {
+        Ok(self
+            .update_with(who, collection, target, patch, None)
+            .await?
+            .rows)
+    }
+
+    /// [`update`](Self::update) that also checks, for one item,
+    /// `expected_draft_version` against the item's pending version (`0`: no
+    /// pending version) and reports the version a saved draft got.
+    pub async fn update_with(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        target: Target,
+        patch: Record,
+        expected_draft_version: Option<i64>,
+    ) -> Result<Updated, ApiError> {
         reject_reserved(&patch)?;
         let op = Operation::Update(UpdateOp {
             collection: collection.to_string(),
             target,
             patch,
         });
-        Ok(self.write(who, collection, Action::Update, op).await?.rows)
+        let (out, draft_version) = self
+            .write(who, collection, Action::Update, op, expected_draft_version)
+            .await?;
+        Ok(Updated {
+            rows: out.rows,
+            draft_version,
+        })
     }
 
     pub async fn delete(
@@ -287,7 +358,11 @@ impl Enforcer {
             collection: collection.to_string(),
             target,
         });
-        Ok(self.write(who, collection, Action::Delete, op).await?.rows)
+        Ok(self
+            .write(who, collection, Action::Delete, op, None)
+            .await?
+            .0
+            .rows)
     }
 
     /// Run a write in one transaction together with its post-write checks.
@@ -297,8 +372,33 @@ impl Enforcer {
         collection: &str,
         action: Action,
         op: Operation,
-    ) -> Result<Output, ApiError> {
+        expected_draft_version: Option<i64>,
+    ) -> Result<(Output, Option<i64>), ApiError> {
         let cx = self.prepare(who, collection, action)?;
+        if versions::is_versioned(&cx, collection)
+            && matches!(action, Action::Update | Action::Delete)
+        {
+            let mut tx = cx.backend.begin().await?;
+            let r = self
+                .write_versioned(
+                    &mut tx,
+                    &cx,
+                    who,
+                    collection,
+                    action,
+                    op,
+                    expected_draft_version,
+                    None,
+                )
+                .await?;
+            tx.commit().await.map_err(db_error)?;
+            return Ok(r);
+        }
+        if expected_draft_version.is_some() {
+            return Err(ApiError::invalid_operation(format!(
+                "'{collection}' has no draft versions: expected_draft_version does not apply"
+            )));
+        }
         // Fields this write sets, for the activity log's delta.
         let mut touched: Vec<String> = match &op {
             Operation::Update(u) => u.patch.keys().cloned().collect(),
@@ -311,7 +411,7 @@ impl Enforcer {
         let out = run_write(&mut tx, &cx, who, collection, action, op).await?;
         if out.rows.is_empty() {
             tx.commit().await.map_err(db_error)?;
-            return Ok(out);
+            return Ok((out, None));
         }
         // Record the write in the activity log (ADR-009). The full rows are
         // read on the write's own transaction (they include what the caller
@@ -341,6 +441,8 @@ impl Enforcer {
             change_set: None,
             actor: None,
             workflow: None,
+            before: HashMap::new(),
+            extra: HashMap::new(),
         };
         match &cx.backend {
             // Typed items live in the main database: the log is written in
@@ -361,7 +463,7 @@ impl Enforcer {
                 log.commit().await.map_err(db_error)?;
             }
         }
-        Ok(out)
+        Ok((out, None))
     }
 
     /// Run a write and its post-write checks on a transaction owned by the
@@ -393,6 +495,33 @@ impl Enforcer {
                 ),
             ));
         }
+        // Updates of published items of a workflow collection become draft
+        // versions here too (ADR-017).
+        if versions::is_versioned(&cx, collection)
+            && matches!(action, Action::Update | Action::Delete)
+        {
+            return Ok(self
+                .write_versioned(conn, &cx, who, collection, action, op, None, change_set)
+                .await?
+                .0);
+        }
+        self.write_logged(conn, &cx, who, collection, action, op, change_set)
+            .await
+    }
+
+    /// A write with its post-write checks and its activity entry and
+    /// revision, on the caller's transaction (typed collections).
+    #[allow(clippy::too_many_arguments)]
+    async fn write_logged(
+        &self,
+        conn: &mut PgConnection,
+        cx: &Ctx,
+        who: &Accountability,
+        collection: &str,
+        action: Action,
+        op: Operation,
+        change_set: Option<Uuid>,
+    ) -> Result<Output, ApiError> {
         let mut touched: Vec<String> = match &op {
             Operation::Update(u) => u.patch.keys().cloned().collect(),
             _ => Vec::new(),
@@ -400,7 +529,7 @@ impl Enforcer {
         touched.extend(cx.scope.presets.keys().cloned());
         touched.sort();
         touched.dedup();
-        let out = run_write(&mut *conn, &cx, who, collection, action, op).await?;
+        let out = run_write(&mut *conn, cx, who, collection, action, op).await?;
         if out.rows.is_empty() {
             return Ok(out);
         }
@@ -431,6 +560,8 @@ impl Enforcer {
             change_set,
             actor: None,
             workflow: None,
+            before: HashMap::new(),
+            extra: HashMap::new(),
         };
         record_items(&self.audit, &mut *conn, w).await?;
         Ok(out)

@@ -477,7 +477,71 @@ pub fn publish(collection: &str, id: &str, fields: &[&str]) -> Op {
         collection: collection.into(),
         id: id.into(),
         fields: strings(fields),
-        step: WorkflowOp::Publish,
+        step: WorkflowOp::Publish {
+            expected_draft_version: None,
+        },
+    }
+}
+
+/// Publish the item only if its pending draft version is `expected`
+/// (`0`: none), ADR-017.
+pub fn publish_expect(collection: &str, id: &str, expected: i64, fields: &[&str]) -> Op {
+    Op::Workflow {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+        step: WorkflowOp::Publish {
+            expected_draft_version: Some(expected),
+        },
+    }
+}
+
+/// The item with its pending draft version applied (ADR-017).
+pub fn get_draft(collection: &str, id: &str, fields: &[&str]) -> Op {
+    Op::GetDraft {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+    }
+}
+
+/// Every item, with pending draft versions applied (ADR-017).
+pub fn list_draft(l: ListB) -> Op {
+    Op::ListDraft(l.0)
+}
+
+/// An update that checks the item's pending draft version.
+pub fn update_expect(
+    collection: &str,
+    id: &str,
+    fields: &[&str],
+    data: Json,
+    expected: Option<i64>,
+) -> Op {
+    Op::UpdateExpect {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+        data,
+        expected_draft_version: expected,
+    }
+}
+
+/// What is pending on an item.
+pub fn draft_info(collection: &str, id: &str) -> Op {
+    Op::DraftInfo {
+        collection: collection.into(),
+        id: id.into(),
+    }
+}
+
+/// Discard the pending draft version of an item.
+pub fn discard_draft(collection: &str, id: &str, expected: Option<i64>, fields: &[&str]) -> Op {
+    Op::DiscardDraft {
+        collection: collection.into(),
+        id: id.into(),
+        fields: strings(fields),
+        expected_draft_version: expected,
     }
 }
 
@@ -513,8 +577,12 @@ pub fn schedule(
 /// The collection an operation addresses.
 pub fn collection_of(op: &Op) -> &str {
     match op {
-        Op::List(l) => &l.collection,
+        Op::List(l) | Op::ListDraft(l) => &l.collection,
         Op::Get { collection, .. }
+        | Op::GetDraft { collection, .. }
+        | Op::UpdateExpect { collection, .. }
+        | Op::DraftInfo { collection, .. }
+        | Op::DiscardDraft { collection, .. }
         | Op::Create { collection, .. }
         | Op::CreateMany { collection, .. }
         | Op::Update { collection, .. }
@@ -527,5 +595,12 @@ pub fn collection_of(op: &Op) -> &str {
 
 /// Does the operation change data?
 pub fn is_write(op: &Op) -> bool {
-    !matches!(op, Op::List(_) | Op::Get { .. })
+    !matches!(
+        op,
+        Op::List(_)
+            | Op::Get { .. }
+            | Op::ListDraft(_)
+            | Op::GetDraft { .. }
+            | Op::DraftInfo { .. }
+    )
 }

@@ -41,7 +41,7 @@ fn post_fields() -> serde_json::Value {
 /// items) and Public (read). Users `rex`, `wanda`, `edith` and `dana`; tokens
 /// `edith_pat`. Rows: a draft, a published one, an archived one, a draft owned
 /// by `dana`, a draft with `publish_at` and a published one with `unpublish_at`.
-fn posts() -> Fixture {
+pub(super) fn posts() -> Fixture {
     Fixture::new()
         .workflow_collection("post", post_fields())
         .role("reader", json!([{"collection": "post", "action": "read"}]))

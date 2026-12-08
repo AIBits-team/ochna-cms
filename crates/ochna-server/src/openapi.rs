@@ -457,6 +457,102 @@ fn workflow_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
             },
         }),
     );
+
+    versions_paths(c, paths);
+}
+
+/// Content versions (ADR-017): the pending draft version of a published item.
+/// Adds the `version` and `expected_draft_version` parameters to the item
+/// routes of a typed collection with a workflow and the `/draft` route.
+fn versions_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
+    // Flex collections keep the single-version behaviour (ADR-017).
+    if c.mode == ochna_schema::CollectionMode::Flex {
+        return;
+    }
+    let name = &c.name;
+    let tag = json!([name]);
+    let item = schema_ref(name);
+    let id_param = json!({ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } });
+    let version_param = json!({ "name": "version", "in": "query", "description": "`published` (default) or `draft`: the item with its pending draft version applied. `draft` needs the update or publish permission.", "schema": { "type": "string", "enum": ["published", "draft"] } });
+    let expected_param = json!({ "name": "expected_draft_version", "in": "query", "description": "act only if the item's pending draft version is this one (`0`: it has none); otherwise 409 `version_conflict`", "schema": { "type": "integer", "minimum": 0 } });
+    let mut push = |path: String, method: &str, params: Vec<Value>| {
+        if let Some(list) = paths
+            .get_mut(&path)
+            .and_then(|p| p.get_mut(method))
+            .and_then(|o| o.as_object_mut())
+            .map(|o| o.entry("parameters").or_insert_with(|| json!([])))
+            .and_then(|v| v.as_array_mut())
+        {
+            list.extend(params);
+        }
+    };
+    push(format!("/items/{name}"), "get", vec![version_param.clone()]);
+    push(
+        format!("/items/{name}/{{id}}"),
+        "get",
+        vec![version_param.clone()],
+    );
+    push(
+        format!("/items/{name}/{{id}}"),
+        "patch",
+        vec![expected_param.clone()],
+    );
+    push(
+        format!("/items/{name}/{{id}}/publish"),
+        "post",
+        vec![expected_param.clone()],
+    );
+    let draft_info = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "format": "uuid" },
+            "version": { "type": "integer", "description": "opaque, only grows; pass it back as `expected_draft_version`" },
+            "created_at": { "type": "string", "format": "date-time" },
+            "updated_at": { "type": "string", "format": "date-time" },
+            "created_by": { "type": ["string", "null"] },
+            "updated_by": { "type": ["string", "null"] },
+            "changed_fields": { "type": "array", "items": { "type": "string" } },
+        },
+        "required": ["id", "version", "changed_fields"],
+    });
+    paths.insert(
+        format!("/items/{name}/{{id}}/draft"),
+        json!({
+            "parameters": [id_param],
+            "get": {
+                "operationId": format!("draft_{name}"),
+                "summary": format!("What is pending on one {name} item"),
+                "description": "The pending draft version of a published item: its version token and the fields it changes. Needs the update or publish permission (the editing filter applies). 404 when nothing is pending (ADR-017).",
+                "tags": tag,
+                "responses": {
+                    "200": { "description": "the pending version", "content": json_content(json!({
+                        "type": "object", "properties": { "data": draft_info }, "required": ["data"],
+                    })) },
+                    "401": error_response("authentication required"),
+                    "403": error_response("forbidden"),
+                    "404": error_response("not found, not visible or nothing pending"),
+                    "422": error_response("not a collection with a workflow"),
+                    "501": error_response("flex collection"),
+                },
+            },
+            "delete": {
+                "operationId": format!("discard_draft_{name}"),
+                "summary": format!("Discard the pending draft version of one {name} item"),
+                "description": "Drops the pending version and clears a schedule of its publication; the published item stays. Idempotent. Needs the update or publish permission.",
+                "tags": tag,
+                "parameters": [expected_param],
+                "responses": {
+                    "200": { "description": "the published item", "content": json_content(json!({
+                        "type": "object", "properties": { "data": item }, "required": ["data"],
+                    })) },
+                    "401": error_response("authentication required"),
+                    "403": error_response("forbidden"),
+                    "404": error_response("not found or not visible"),
+                    "409": error_response("version_conflict: the pending version is not the expected one"),
+                },
+            },
+        }),
+    );
 }
 
 /// `GET /items/{name}/{id}/revisions`.
@@ -1303,6 +1399,23 @@ mod tests {
         let plain = build(&snapshot(1));
         assert!(plain["paths"]["/items/article/{id}/publish"].is_null());
         assert!(plain["paths"]["/items/article/publish"].is_null());
+        // pending draft versions (ADR-017): typed workflow collections only
+        assert!(doc["paths"]["/items/post/{id}/draft"]["get"].is_object());
+        assert!(doc["paths"]["/items/post/{id}/draft"]["delete"].is_object());
+        let has = |p: &str, m: &str, name: &str| {
+            doc["paths"][p][m]["parameters"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x["name"] == name))
+        };
+        assert!(has("/items/post/{id}", "get", "version"));
+        assert!(has("/items/post", "get", "version"));
+        assert!(has("/items/post/{id}", "patch", "expected_draft_version"));
+        assert!(has(
+            "/items/post/{id}/publish",
+            "post",
+            "expected_draft_version"
+        ));
+        assert!(plain["paths"]["/items/article/{id}/draft"].is_null());
     }
 
     #[test]

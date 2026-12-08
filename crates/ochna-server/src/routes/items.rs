@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post, put},
 };
 use ochna_auth::Action;
-use ochna_query::{Filter, QueryError, Record, SortSpec, Target};
+use ochna_query::{Filter, ItemVersion, QueryError, Record, SortSpec, Target};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -36,6 +36,11 @@ pub fn routes() -> Router<AppState> {
             "/items/{collection}/{id}",
             get(get_item).patch(update_item).delete(delete_item),
         )
+        // Content versions (ADR-017): the pending draft version of an item.
+        .route(
+            "/items/{collection}/{id}/draft",
+            get(get_draft).delete(discard_draft),
+        )
         // Content workflow (ADR-013): collections with `workflow: draft_publish`.
         .route("/items/{collection}/publish", post(publish_many))
         .route("/items/{collection}/unpublish", post(unpublish_many))
@@ -58,6 +63,18 @@ struct ListQuery {
     meta: Option<String>,
     /// Related items to embed (`expand=author,post_by_author_id`).
     expand: Option<String>,
+    /// `published` (default) or `draft` (ADR-017).
+    version: Option<String>,
+}
+
+/// The `version` query parameter.
+fn parse_version(raw: Option<&str>) -> Result<ItemVersion, ApiError> {
+    match raw {
+        None => Ok(ItemVersion::Published),
+        Some(v) => ItemVersion::parse(v).ok_or_else(|| {
+            ApiError::invalid_value("version", "version must be 'published' or 'draft'")
+        }),
+    }
 }
 
 fn parse_fields(raw: &str) -> Option<Vec<String>> {
@@ -126,6 +143,7 @@ async fn list_items(
         limit: q.limit,
         offset: q.offset.unwrap_or(0),
         total_count,
+        version: parse_version(q.version.as_deref())?,
     };
     let mut out = st.enforcer().read(&who, &collection, params).await?;
     expand::apply(&st, &who, &mut out.rows, &exps, &extra).await?;
@@ -141,6 +159,7 @@ async fn list_items(
 struct GetQuery {
     fields: Option<String>,
     expand: Option<String>,
+    version: Option<String>,
 }
 
 async fn get_item(
@@ -155,10 +174,47 @@ async fn get_item(
         None => Vec::new(),
     };
     let (fields, extra) = expand::plan_fields(q.fields.as_deref().and_then(parse_fields), &exps);
-    let row = st.enforcer().get(&who, &collection, id, fields).await?;
+    let version = parse_version(q.version.as_deref())?;
+    let row = st
+        .enforcer()
+        .get_version(&who, &collection, id, fields, version)
+        .await?;
     let mut rows = [row];
     expand::apply(&st, &who, &mut rows, &exps, &extra).await?;
     let [row] = rows;
+    Ok(Json(json!({ "data": row })))
+}
+
+/// `?expected_draft_version=N` (ADR-017): act only if the item's pending
+/// draft version is N (`0`: it has none).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectQuery {
+    expected_draft_version: Option<i64>,
+}
+
+async fn get_draft(
+    Auth(who): Auth,
+    State(st): State<AppState>,
+    Path((collection, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&id, "item")?;
+    let info = st.enforcer().draft_info(&who, &collection, id).await?;
+    Ok(Json(json!({ "data": info })))
+}
+
+/// Discard the pending draft version; answers the published item.
+async fn discard_draft(
+    Auth(who): Auth,
+    State(st): State<AppState>,
+    Path((collection, id)): Path<(String, String)>,
+    ApiQuery(q): ApiQuery<ExpectQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&id, "item")?;
+    let row = st
+        .enforcer()
+        .discard_draft(&who, &collection, id, q.expected_draft_version)
+        .await?;
     Ok(Json(json!({ "data": row })))
 }
 
@@ -202,16 +258,28 @@ async fn update_item(
     Auth(who): Auth,
     State(st): State<AppState>,
     Path((collection, id)): Path<(String, String)>,
+    ApiQuery(q): ApiQuery<ExpectQuery>,
     ApiJson(body): ApiJson<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&id, "item")?;
     let patch = object(body, "the body")?;
-    let rows = st
+    let updated = st
         .enforcer()
-        .update(&who, &collection, Target::Id(id), patch)
+        .update_with(
+            &who,
+            &collection,
+            Target::Id(id),
+            patch,
+            q.expected_draft_version,
+        )
         .await?;
-    let row = rows.into_iter().next().ok_or_else(not_found_item)?;
-    Ok(Json(json!({ "data": row })))
+    let row = updated.rows.into_iter().next().ok_or_else(not_found_item)?;
+    let mut body = json!({ "data": row });
+    // A published item was not changed: the edit is its pending draft version.
+    if let Some(v) = updated.draft_version {
+        body["meta"] = json!({ "draft": { "version": v } });
+    }
+    Ok(Json(body))
 }
 
 async fn delete_item(
@@ -332,8 +400,12 @@ async fn publish_item(
     Auth(who): Auth,
     State(st): State<AppState>,
     Path((collection, id)): Path<(String, String)>,
+    ApiQuery(q): ApiQuery<ExpectQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    one_item(&st, &who, &collection, &id, WorkflowOp::Publish).await
+    let op = WorkflowOp::Publish {
+        expected_draft_version: q.expected_draft_version,
+    };
+    one_item(&st, &who, &collection, &id, op).await
 }
 
 async fn unpublish_item(
@@ -415,7 +487,10 @@ async fn publish_many(
     Path(collection): Path<String>,
     ApiJson(body): ApiJson<BulkWorkflowBody>,
 ) -> Result<Json<Value>, ApiError> {
-    many(&st, &who, &collection, body, WorkflowOp::Publish).await
+    let op = WorkflowOp::Publish {
+        expected_draft_version: None,
+    };
+    many(&st, &who, &collection, body, op).await
 }
 
 async fn unpublish_many(

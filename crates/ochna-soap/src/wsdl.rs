@@ -210,6 +210,12 @@ fn doc_line(verb: Verb, c: &str) -> String {
         Verb::Schedule => format!(
             "Schedule publication and/or unpublication of one item of '{c}'; an absent date stays as it is, xsi:nil clears it."
         ),
+        Verb::Draft => format!(
+            "Describe the pending draft version of one item of '{c}' (version, who saved it, the fields it changes); needs the update or publish permission."
+        ),
+        Verb::Discard => format!(
+            "Discard the pending draft version of one item of '{c}'; the published item stays as it is. Returns the published item."
+        ),
     }
 }
 
@@ -306,6 +312,13 @@ fn write_shared(w: &mut Writer) {
         "xs:dateTime",
         &[("pattern", ".*(Z|[+\\-][0-9]{2}:[0-9]{2})")],
         "An RFC 3339 timestamp: a time zone (Z or an offset) is required.",
+    );
+    simple_restriction(
+        w,
+        "ItemVersion",
+        "xs:string",
+        &[("enumeration", "published"), ("enumeration", "draft")],
+        "Which version of an item a read returns: published (default) or draft (the pending draft version, for those who may update or publish).",
     );
     simple_restriction(
         w,
@@ -555,6 +568,7 @@ fn write_operations(w: &mut Writer, c: &CollectionDef) {
         element(w, "limit", "xs:unsignedInt", Some("0"), None, false);
         element(w, "offset", "xs:unsignedLong", Some("0"), None, false);
         element(w, "totalCount", "xs:boolean", Some("0"), None, false);
+        element(w, "version", "tns:ItemVersion", Some("0"), None, false);
     });
     wrapper(w, &response_name(Verb::List, n), |w| {
         element(w, "item", &record, Some("0"), Some("unbounded"), false);
@@ -578,6 +592,7 @@ fn write_operations(w: &mut Writer, c: &CollectionDef) {
         w.close();
         w.close();
         w.close();
+        element(w, "version", "tns:ItemVersion", Some("0"), None, false);
     });
     wrapper(w, &response_name(Verb::Get, n), |w| {
         element(w, "item", &record, None, None, false);
@@ -602,6 +617,9 @@ fn write_operations(w: &mut Writer, c: &CollectionDef) {
     wrapper(w, &operation_name(Verb::Update, n), |w| {
         element(w, "id", "tns:Uuid", None, None, false);
         element(w, "data", &format!("tns:{n}Patch"), None, None, false);
+        if c.has_workflow() {
+            element(w, "expectedDraftVersion", "xs:long", Some("0"), None, false);
+        }
     });
     wrapper(w, &response_name(Verb::Update, n), |w| {
         element(w, "item", &record, None, None, false);
@@ -642,6 +660,7 @@ fn write_operations(w: &mut Writer, c: &CollectionDef) {
         // publish
         wrapper(w, &operation_name(Verb::Publish, n), |w| {
             element(w, "id", "tns:Uuid", None, None, false);
+            element(w, "expectedDraftVersion", "xs:long", Some("0"), None, false);
         });
         wrapper(w, &response_name(Verb::Publish, n), |w| {
             element(w, "item", &record, None, None, false);
@@ -661,6 +680,34 @@ fn write_operations(w: &mut Writer, c: &CollectionDef) {
             element(w, "unpublishAt", "tns:Timestamp", Some("0"), None, true);
         });
         wrapper(w, &response_name(Verb::Schedule, n), |w| {
+            element(w, "item", &record, None, None, false);
+        });
+        // draft: what is pending on an item
+        wrapper(w, &operation_name(Verb::Draft, n), |w| {
+            element(w, "id", "tns:Uuid", None, None, false);
+        });
+        wrapper(w, &response_name(Verb::Draft, n), |w| {
+            element(w, "id", "tns:Uuid", None, None, false);
+            element(w, "version", "xs:long", None, None, false);
+            element(w, "createdAt", "tns:Timestamp", None, None, false);
+            element(w, "updatedAt", "tns:Timestamp", None, None, false);
+            element(w, "createdBy", "tns:Uuid", None, None, false);
+            element(w, "updatedBy", "tns:Uuid", None, None, false);
+            element(
+                w,
+                "changedField",
+                "xs:string",
+                Some("0"),
+                Some("unbounded"),
+                false,
+            );
+        });
+        // discard: drop the pending version
+        wrapper(w, &operation_name(Verb::Discard, n), |w| {
+            element(w, "id", "tns:Uuid", None, None, false);
+            element(w, "expectedDraftVersion", "xs:long", Some("0"), None, false);
+        });
+        wrapper(w, &response_name(Verb::Discard, n), |w| {
             element(w, "item", &record, None, None, false);
         });
     }

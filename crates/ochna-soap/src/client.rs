@@ -44,6 +44,9 @@ pub fn parse_response(
     if content.local == "Fault" && content.ns.as_deref() == Some(ns) {
         return Err(Fault::from_element(content));
     }
+    if content.local.starts_with("draft_") {
+        return Ok(Reply::Draft(read_draft_info(content)));
+    }
     let empty = CollectionDef::new(collection, vec![]);
     let c = snapshot.collection(collection).unwrap_or(&empty);
     let mut rows = Vec::new();
@@ -61,6 +64,35 @@ pub fn parse_response(
         Some(n) => Reply::Deleted(n),
         None => Reply::Rows { rows, total_count },
     })
+}
+
+/// The `draft_<collection>` response as the REST body's record.
+fn read_draft_info(el: &Element) -> Record {
+    let mut rec = Record::new();
+    let mut changed = Vec::new();
+    for f in &el.children {
+        let key = match f.local.as_str() {
+            "createdAt" => "created_at",
+            "updatedAt" => "updated_at",
+            "createdBy" => "created_by",
+            "updatedBy" => "updated_by",
+            "changedField" => {
+                changed.push(Value::String(f.trimmed().to_string()));
+                continue;
+            }
+            other => other,
+        };
+        let v = if is_nil(f) {
+            Value::Null
+        } else if key == "version" {
+            f.trimmed().parse::<i64>().map_or(Value::Null, Value::from)
+        } else {
+            Value::String(f.trimmed().to_string())
+        };
+        rec.insert(key.to_string(), v);
+    }
+    rec.insert("changed_fields".into(), Value::Array(changed));
+    rec
 }
 
 fn read_record(c: &CollectionDef, el: &Element) -> Result<Record, Fault> {

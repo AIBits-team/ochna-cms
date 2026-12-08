@@ -69,6 +69,11 @@ other collections): `publish_c` (`id`) -> `item`, `unpublish_c` (`id`, `archive`
 `publishAt`?, `unpublishAt`?; an `xsi:nil` date clears it) -> `item`. REST equivalents: `POST /items/c/{id}/publish`, `POST
 /items/c/{id}/unpublish[?to=archived]`, `PUT /items/c/{id}/schedule`. They need the `publish` permission.
 
+Typed workflow collections also have pending draft versions of published items ([ADR-017](adr/017-content-versions.md)):
+`update_c` of a published item saves one, `<version>draft</version>` in `get_c` / `list_c` reads it, `draft_c` (`id`) describes
+it and `discard_c` (`id`, `expectedDraftVersion`?) drops it; `update_c` and `publish_c` take `expectedDraftVersion`
+(`version_conflict`). See [content-workflow.md](content-workflow.md#content-versions-a-pending-version-of-a-published-item).
+
 Semantics are REST's: `limit` 0 to 1000 (default 100, `limit_exceeded` above), `totalCount` counts matching rows
 ignoring `limit`/`offset`, ties are broken by `id`, an empty `keys` list is a no-op that still needs the permission, an
 empty or match-everything `filter` target is `invalid_operation`, rows that are missing or outside the caller's row

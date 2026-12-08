@@ -152,6 +152,12 @@ Collections with a [content workflow](content-workflow.md) also have `publish_c(
 the `publish` permission, and reads hide drafts from callers who may not edit them. The managed fields (`status`,
 `published_at`, `publish_at`, `unpublish_at`) are readable and filterable but not part of the create/update input types.
 
+Typed workflow collections also have pending draft versions of published items ([ADR-017](adr/017-content-versions.md),
+[content-workflow.md](content-workflow.md#content-versions-a-pending-version-of-a-published-item)): `update_c` of a published item
+saves a pending version, the `version: DRAFT` argument of `c` and `c_list` reads it (needs `update` or `publish`),
+`c_draft(id)` describes it (`version`, `changed_fields`, ...), `discard_draft_c(id, expected_draft_version)` drops it, and
+`expected_draft_version: BigInt` on `update_c` and `publish_c` gives the optimistic check (`version_conflict`, 409).
+
 * `*_many` targets take `keys` **or** `filter` (exactly one). An empty filter, or one that trivially matches
   every row, is `invalid_operation`. At most 1000 keys or items; `create_*_many` is all-or-nothing.
 * Writes return the fields the caller may read; a role that can create but not read gets only the system

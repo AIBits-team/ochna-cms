@@ -7,7 +7,7 @@
 //! the one shape the runner compares.
 
 use ochna_graphql::parity::{GraphqlRequest, Outcome as GqlOutcome, Parity, RestReply};
-use ochna_query::{Filter, SortSpec, Target};
+use ochna_query::{Filter, ItemVersion, SortSpec, Target};
 use ochna_schema::{CollectionDef, SchemaSnapshot};
 use ochna_soap::{
     Call, ListArgs, SoapVersion,
@@ -52,12 +52,20 @@ pub fn resolve(world: &World, op: &Op, snapshot: &SchemaSnapshot) -> Op {
         BulkTarget::Filter(f) => sub(f),
     };
     match &mut op {
-        Op::List(l) => {
+        Op::List(l) | Op::ListDraft(l) => {
             if let Some(f) = &mut l.filter {
                 sub(f);
             }
         }
-        Op::Get { id, .. } | Op::Delete { id, .. } => sub_s(id),
+        Op::Get { id, .. }
+        | Op::Delete { id, .. }
+        | Op::GetDraft { id, .. }
+        | Op::DraftInfo { id, .. }
+        | Op::DiscardDraft { id, .. } => sub_s(id),
+        Op::UpdateExpect { id, data, .. } => {
+            sub_s(id);
+            sub(data);
+        }
         Op::Create { data, .. } => sub(data),
         Op::CreateMany { data, .. } => data.iter_mut().for_each(sub),
         Op::Update { id, data, .. } => {
@@ -85,8 +93,11 @@ pub fn resolve(world: &World, op: &Op, snapshot: &SchemaSnapshot) -> Op {
     };
     let c = collection_of(&op).to_string();
     match &mut op {
-        Op::List(l) if l.fields == ["*"] => l.fields = all(&c),
+        Op::List(l) | Op::ListDraft(l) if l.fields == ["*"] => l.fields = all(&c),
         Op::Get { fields, .. }
+        | Op::GetDraft { fields, .. }
+        | Op::UpdateExpect { fields, .. }
+        | Op::DiscardDraft { fields, .. }
         | Op::Create { fields, .. }
         | Op::CreateMany { fields, .. }
         | Op::Update { fields, .. }
@@ -206,7 +217,10 @@ fn from_soap(op: &Op, o: SoapOutcome) -> Raw {
     };
     match o {
         SoapOutcome::Failed { status, code } => {
-            if matches!(op, Op::Get { .. }) && status == 404 && code == "not_found" {
+            if matches!(op, Op::Get { .. } | Op::GetDraft { .. })
+                && status == 404
+                && code == "not_found"
+            {
                 ok(Json::Null)
             } else {
                 Raw::Err { code, status }
@@ -216,13 +230,17 @@ fn from_soap(op: &Op, o: SoapOutcome) -> Raw {
         SoapOutcome::Rows { rows, total_count } => {
             let rows: Vec<Map<String, Json>> = rows;
             match op {
-                Op::List(_) => Raw::Ok {
+                Op::List(_) | Op::ListDraft(_) => Raw::Ok {
                     data: Json::Array(rows.into_iter().map(Json::Object).collect()),
                     total_count,
                 },
-                Op::Get { .. } => ok(rows.into_iter().next().map_or(Json::Null, Json::Object)),
+                Op::Get { .. } | Op::GetDraft { .. } | Op::DraftInfo { .. } => {
+                    ok(rows.into_iter().next().map_or(Json::Null, Json::Object))
+                }
                 Op::Create { fields, .. }
                 | Op::Update { fields, .. }
+                | Op::UpdateExpect { fields, .. }
+                | Op::DiscardDraft { fields, .. }
                 | Op::Workflow { fields, .. } => {
                     ok(rows.first().map_or(Json::Null, |r| project(r, fields)))
                 }
@@ -265,7 +283,7 @@ fn target(t: &BulkTarget) -> Result<Option<Target>, String> {
 /// The SOAP form of a logical operation, or why SOAP cannot say it.
 pub fn to_call(op: &Op) -> Result<Call, String> {
     Ok(match op {
-        Op::List(l) => Call::List {
+        Op::List(l) | Op::ListDraft(l) => Call::List {
             collection: l.collection.clone(),
             args: ListArgs {
                 fields: Some(l.fields.clone()),
@@ -281,9 +299,19 @@ pub fn to_call(op: &Op) -> Result<Call, String> {
                 limit: l.limit,
                 offset: l.offset.unwrap_or(0),
                 total_count: l.total_count,
+                version: if matches!(op, Op::ListDraft(_)) {
+                    ItemVersion::Draft
+                } else {
+                    ItemVersion::Published
+                },
             },
         },
         Op::Get {
+            collection,
+            id,
+            fields,
+        }
+        | Op::GetDraft {
             collection,
             id,
             fields,
@@ -291,6 +319,37 @@ pub fn to_call(op: &Op) -> Result<Call, String> {
             collection: collection.clone(),
             id: uuid(id)?,
             fields: Some(fields.clone()),
+            version: if matches!(op, Op::GetDraft { .. }) {
+                ItemVersion::Draft
+            } else {
+                ItemVersion::Published
+            },
+        },
+        Op::UpdateExpect {
+            collection,
+            id,
+            data,
+            expected_draft_version,
+            ..
+        } => Call::Update {
+            collection: collection.clone(),
+            id: uuid(id)?,
+            patch: record(data)?,
+            expected_draft_version: *expected_draft_version,
+        },
+        Op::DraftInfo { collection, id } => Call::Draft {
+            collection: collection.clone(),
+            id: uuid(id)?,
+        },
+        Op::DiscardDraft {
+            collection,
+            id,
+            expected_draft_version,
+            ..
+        } => Call::Discard {
+            collection: collection.clone(),
+            id: uuid(id)?,
+            expected_draft_version: *expected_draft_version,
         },
         Op::Create {
             collection, data, ..
@@ -313,6 +372,7 @@ pub fn to_call(op: &Op) -> Result<Call, String> {
             collection: collection.clone(),
             id: uuid(id)?,
             patch: record(data)?,
+            expected_draft_version: None,
         },
         Op::UpdateMany {
             collection,

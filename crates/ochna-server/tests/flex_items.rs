@@ -142,14 +142,11 @@ async fn flex_collections_are_validated_like_typed_ones_and_a_bit_more() {
         let admin = env.admin.clone();
         async move { admin.post("/schema/collections", body).await }
     };
-    // unique fields need an index: not available
+    // unique fields are supported (ADR-018); see flex_unique.rs
     let (s, b) = post(json!({"name": "u", "mode": "flex",
         "fields": [{"name": "slug", "type": "string", "unique": true}]}))
     .await;
-    assert_eq!(
-        (s, code(&b)),
-        (StatusCode::UNPROCESSABLE_ENTITY, "validation_error")
-    );
+    assert_eq!(s, StatusCode::CREATED, "{b}");
     // settings only exist on flex collections
     let (s, b) = post(json!({"name": "t1", "infer_attributes": true, "fields": []})).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");

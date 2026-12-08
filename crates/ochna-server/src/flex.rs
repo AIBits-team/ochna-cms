@@ -145,6 +145,16 @@ impl FlexRuntime {
                 )
                 .await?;
         }
+        // A unique attribute whose index is missing (a flex database restored
+        // without it) gets it back; duplicates make that fail and are logged.
+        match self.store.ensure_unique_indexes(&def.name).await {
+            Ok(0) => {}
+            Ok(n) => info!(collection = %def.name, created = n, "recreated missing unique indexes"),
+            Err(e @ QueryError::Conflict { .. }) => {
+                warn!(collection = %def.name, error = %e, "cannot recreate a unique index");
+            }
+            Err(e) => return Err(e),
+        }
         for f in &def.fields {
             match meta.attribute(&f.name) {
                 None => {
@@ -155,6 +165,7 @@ impl FlexRuntime {
                     let spec = spec_of(f);
                     if a.value_type != spec.value_type
                         || a.required != spec.required
+                        || a.unique != spec.unique
                         || a.default != spec.default
                     {
                         warn!(
@@ -176,6 +187,7 @@ fn spec_of(f: &FieldDef) -> AttributeSpec {
         name: f.name.clone(),
         value_type: f.field_type,
         required: !f.nullable,
+        unique: f.unique,
         default: f.default.clone().filter(|d| !d.is_null()).map(Json::from),
     }
 }
@@ -186,6 +198,7 @@ fn patch_of(f: &FieldDef) -> AttributePatch {
         name: None,
         value_type: Some(spec.value_type),
         required: Some(spec.required),
+        unique: Some(spec.unique),
         default: Some(spec.default),
     }
 }

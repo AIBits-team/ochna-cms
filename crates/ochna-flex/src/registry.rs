@@ -24,6 +24,9 @@ pub struct AttributeDef {
     #[serde(rename = "type")]
     pub value_type: FieldType,
     pub required: bool,
+    /// Values are distinct within the collection (a partial unique index on
+    /// the value table, `flex_u_<id>`, enforces it).
+    pub unique: bool,
     /// Constant default applied on create when the attribute is absent.
     pub default: Option<Json>,
     /// Incremented by every change of this attribute (see [`AttributeVersion`]).
@@ -40,6 +43,7 @@ pub struct AttributeVersion {
     #[serde(rename = "type")]
     pub value_type: FieldType,
     pub required: bool,
+    pub unique: bool,
     pub default: Option<Json>,
     /// `defined`, `inferred`, `type`, `rename`, `required`, `default` or `retired`
     /// (several, comma separated, when one change touched more).
@@ -72,7 +76,7 @@ pub(crate) fn parse_type(s: &str) -> Result<FieldType> {
 pub(crate) async fn load(conn: &mut PgConnection, name: &str) -> Result<Option<CollectionMeta>> {
     let rows = sqlx::query(
         "SELECT c.schema_version, c.infer_attributes, c.max_attributes, c.projection, \
-                a.id, a.name, a.value_type, a.required, a.default_value, a.version, a.inferred \
+                a.id, a.name, a.value_type, a.required, a.is_unique, a.default_value, a.version, a.inferred \
          FROM flex_collections c \
          LEFT JOIN flex_attributes a ON a.collection = c.name AND a.retired_at IS NULL \
          WHERE c.name = $1 ORDER BY a.id",
@@ -101,6 +105,7 @@ pub(crate) async fn load(conn: &mut PgConnection, name: &str) -> Result<Option<C
             name: r.try_get("name")?,
             value_type: parse_type(&r.try_get::<String, _>("value_type")?)?,
             required: r.try_get("required")?,
+            unique: r.try_get("is_unique")?,
             default: r.try_get("default_value")?,
             version: r.try_get("version")?,
             inferred: r.try_get("inferred")?,

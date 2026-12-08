@@ -146,6 +146,11 @@ mutation {
 }
 ```
 
+Collections with a [content workflow](content-workflow.md) also have `publish_c(id)`, `unpublish_c(id, archive)`,
+`schedule_c(id, publish_at, unpublish_at)` and the bulk `publish_c_many` / `unpublish_c_many` (`keys` or `filter`). They need
+the `publish` permission, and reads hide drafts from callers who may not edit them. The managed fields (`status`,
+`published_at`, `publish_at`, `unpublish_at`) are readable and filterable but not part of the create/update input types.
+
 * `*_many` targets take `keys` **or** `filter` (exactly one). An empty filter, or one that trivially matches
   every row, is `invalid_operation`. At most 1000 keys or items; `create_*_many` is all-or-nothing.
 * Writes return the fields the caller may read; a role that can create but not read gets only the system

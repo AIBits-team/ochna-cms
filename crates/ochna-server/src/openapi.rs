@@ -357,7 +357,9 @@ fn workflow_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
     publish["200"] = one.clone();
     let mut unpublish = errors(json!({}));
     unpublish["200"] = one.clone();
-    let mut schedule = errors(json!({ "422": error_response("not a collection with a workflow, or the schedule is invalid (a past date, unpublish_at not after publish_at)") }));
+    let mut schedule = errors(
+        json!({ "422": error_response("not a collection with a workflow, or the schedule is invalid (a past date, unpublish_at not after publish_at)") }),
+    );
     schedule["200"] = one.clone();
     paths.insert(
         format!("/items/{name}/{{id}}/publish"),
@@ -1222,7 +1224,8 @@ mod tests {
 
     #[test]
     fn workflow_collections_get_their_routes_and_read_only_fields() {
-        let mut c = CollectionDef::new("post", vec![field("title", FieldType::String, false, None)]);
+        let mut c =
+            CollectionDef::new("post", vec![field("title", FieldType::String, false, None)]);
         c.workflow = ochna_schema::WorkflowMode::DraftPublish;
         c.fields.extend(workflow::fields());
         let doc = build(&SchemaSnapshot::new(1, [c]));

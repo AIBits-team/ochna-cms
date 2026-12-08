@@ -235,9 +235,7 @@ impl World {
             if c.workflow {
                 body["workflow"] = json!("draft_publish");
             }
-            let (s, b) = admin
-                .json("POST", "/schema/collections", Some(&body))
-                .await;
+            let (s, b) = admin.json("POST", "/schema/collections", Some(&body)).await;
             assert_eq!(s, 201, "create collection {}: {b}", c.name);
         }
         let mut role_ids = BTreeMap::new();

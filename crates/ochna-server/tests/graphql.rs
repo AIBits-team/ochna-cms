@@ -2575,11 +2575,26 @@ async fn graphql_workflow_mutations_follow_the_publish_permission_and_default_vi
 
     // the writer may edit but not publish; the public sees no draft
     fails(&writer, publish, json!({"id": id}), "forbidden").await;
-    let d = ok(&env.anon, "{ post_list { items { title } total_count } }", json!({})).await;
+    let d = ok(
+        &env.anon,
+        "{ post_list { items { title } total_count } }",
+        json!({}),
+    )
+    .await;
     assert_eq!(d["post_list"]["total_count"], 0);
-    let d = ok(&writer, "{ post_list { items { title status } } }", json!({})).await;
+    let d = ok(
+        &writer,
+        "{ post_list { items { title status } } }",
+        json!({}),
+    )
+    .await;
     assert_eq!(titles(&d["post_list"]["items"]), ["first"]);
-    let d = ok(&env.anon, "query($id: UUID!) { post(id: $id) { title } }", json!({"id": id})).await;
+    let d = ok(
+        &env.anon,
+        "query($id: UUID!) { post(id: $id) { title } }",
+        json!({"id": id}),
+    )
+    .await;
     assert!(d["post"].is_null());
 
     // managed fields are not part of the input types
@@ -2598,7 +2613,12 @@ async fn graphql_workflow_mutations_follow_the_publish_permission_and_default_vi
     assert_eq!(d["publish_post"]["status"], "published");
     assert!(d["publish_post"]["published_at"].is_string());
     ok(&editor, publish, json!({"id": id})).await;
-    let d = ok(&env.anon, "{ post_list { items { title status } } }", json!({})).await;
+    let d = ok(
+        &env.anon,
+        "{ post_list { items { title status } } }",
+        json!({}),
+    )
+    .await;
     assert_eq!(titles(&d["post_list"]["items"]), ["first"]);
 
     // unpublish, with and without archive; bulk by keys and by filter
@@ -2635,10 +2655,21 @@ async fn graphql_workflow_mutations_follow_the_publish_permission_and_default_vi
     let when = "2099-01-01T00:00:00Z";
     let sched = "mutation($id: UUID!, $at: DateTime) { schedule_post(id: $id, publish_at: $at) { publish_at unpublish_at } }";
     let d = ok(&editor, sched, json!({"id": id, "at": when})).await;
-    assert!(d["schedule_post"]["publish_at"].as_str().unwrap().starts_with("2099-01-01"));
+    assert!(
+        d["schedule_post"]["publish_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2099-01-01")
+    );
     let d = ok(&editor, sched, json!({"id": id, "at": null})).await;
     assert!(d["schedule_post"]["publish_at"].is_null());
-    fails(&editor, sched, json!({"id": id, "at": "2001-01-01T00:00:00Z"}), "invalid_value").await;
+    fails(
+        &editor,
+        sched,
+        json!({"id": id, "at": "2001-01-01T00:00:00Z"}),
+        "invalid_value",
+    )
+    .await;
     fails(&writer, sched, json!({"id": id, "at": when}), "forbidden").await;
     env.cleanup().await;
 }
@@ -2665,7 +2696,9 @@ async fn graphql_has_no_workflow_fields_for_collections_that_did_not_opt_in() {
         .collect();
     assert!(names.contains(&"create_article"));
     assert!(
-        !names.iter().any(|n| n.starts_with("publish_") || n.starts_with("schedule_")),
+        !names
+            .iter()
+            .any(|n| n.starts_with("publish_") || n.starts_with("schedule_")),
         "{names:?}"
     );
     env.cleanup().await;

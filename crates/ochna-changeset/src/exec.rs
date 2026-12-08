@@ -419,7 +419,11 @@ impl Executor<'_> {
                         "not_found",
                         format!(
                             "item {key} of '{collection}' is not visible to the author or is already {}",
-                            if *unpublish { "not published" } else { "published" }
+                            if *unpublish {
+                                "not published"
+                            } else {
+                                "published"
+                            }
                         ),
                     ));
                 }

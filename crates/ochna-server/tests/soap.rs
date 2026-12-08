@@ -2601,8 +2601,11 @@ async fn soap_workflow_operations_exist_only_for_opted_in_collections_and_agree_
     env.permissions(&writer_role, perms(&["read", "create", "update"]))
         .await;
     let editor_role = env.role("editor").await;
-    env.permissions(&editor_role, perms(&["read", "create", "update", "publish"]))
-        .await;
+    env.permissions(
+        &editor_role,
+        perms(&["read", "create", "update", "publish"]),
+    )
+    .await;
     let (_, writer) = env.user("writer", Some(&writer_role)).await;
     let (_, editor) = env.user("editor", Some(&editor_role)).await;
 
@@ -2657,7 +2660,9 @@ async fn soap_workflow_operations_exist_only_for_opted_in_collections_and_agree_
         id,
         op: ochna_query::WorkflowOp::Unpublish { archive: true },
     };
-    let reply = soap(&env, &editor, &archive, SoapVersion::V12).await.expect("unpublish");
+    let reply = soap(&env, &editor, &archive, SoapVersion::V12)
+        .await
+        .expect("unpublish");
     let Reply::Rows { rows, .. } = reply else {
         panic!("expected rows")
     };

@@ -530,10 +530,13 @@ impl Parity {
     fn workflow_root(&self, collection: &str, step: &WorkflowOp) -> String {
         let w = self.n(collection).workflow.as_ref();
         match step {
-            WorkflowOp::Publish => w.map_or_else(|| format!("publish_{collection}"), |w| w.publish.clone()),
-            WorkflowOp::Unpublish { .. } => {
-                w.map_or_else(|| format!("unpublish_{collection}"), |w| w.unpublish.clone())
+            WorkflowOp::Publish => {
+                w.map_or_else(|| format!("publish_{collection}"), |w| w.publish.clone())
             }
+            WorkflowOp::Unpublish { .. } => w.map_or_else(
+                || format!("unpublish_{collection}"),
+                |w| w.unpublish.clone(),
+            ),
             WorkflowOp::Schedule { .. } => {
                 w.map_or_else(|| format!("schedule_{collection}"), |w| w.schedule.clone())
             }

@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 
 use axum::body::Bytes;
-use ochna_schema::{CollectionDef, FieldDef, FieldType, SchemaSnapshot};
+use ochna_schema::{CollectionDef, FieldDef, FieldType, SchemaSnapshot, workflow};
 use serde_json::{Map, Value, json};
 
 /// Cache of the rendered document, keyed by schema version.
@@ -112,7 +112,16 @@ fn collection_schemas(c: &CollectionDef) -> [(String, Value); 3] {
     let mut write_props = Map::new();
     let mut required = Vec::new();
     for f in &c.fields {
-        let s = field_schema(f);
+        let mut s = field_schema(f);
+        if c.has_workflow() && workflow::is_managed(&f.name) {
+            // Written only by publish, unpublish, schedule and the scheduler.
+            s["readOnly"] = json!(true);
+            if f.name == workflow::STATUS {
+                s["enum"] = json!(workflow::STATUSES);
+            }
+            read_props.insert(f.name.clone(), s);
+            continue;
+        }
         read_props.insert(f.name.clone(), s.clone());
         write_props.insert(f.name.clone(), s);
         if !f.nullable && f.default.is_none() {
@@ -304,6 +313,137 @@ fn item_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
                     "403": error_response("forbidden"),
                     "404": error_response("not found or not visible"),
                 },
+            },
+        }),
+    );
+}
+
+/// The content workflow routes of a collection that opted in (ADR-013).
+fn workflow_paths(c: &CollectionDef, paths: &mut Map<String, Value>) {
+    let name = &c.name;
+    let tag = json!([name]);
+    let item = schema_ref(name);
+    let id_param = json!({ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } });
+    let one = json!({ "description": "the item after the transition", "content": json_content(json!({
+        "type": "object", "properties": { "data": item }, "required": ["data"],
+    })) });
+    let many = json!({ "description": "the items that changed", "content": json_content(json!({
+        "type": "object", "properties": { "data": { "type": "array", "items": item } }, "required": ["data"],
+    })) });
+    let to_param = json!({ "name": "to", "in": "query", "description": "`draft` (default) or `archived`", "schema": { "type": "string", "enum": ["draft", "archived"] } });
+    let needs = "Needs the `publish` permission (its row filter applies); the item must be visible to the caller. ";
+    let errors = |extra: Value| {
+        let mut r = json!({
+            "400": error_response("invalid request"),
+            "401": error_response("authentication required"),
+            "403": error_response("forbidden (no publish permission, or an agent below the publish autonomy level)"),
+            "404": error_response("not found or not visible"),
+        });
+        if let (Some(r), Some(e)) = (r.as_object_mut(), extra.as_object()) {
+            r.extend(e.clone());
+        }
+        r
+    };
+    let bulk_body = json!({
+        "type": "object",
+        "properties": {
+            "keys": { "type": "array", "items": { "type": "string", "format": "uuid" }, "maxItems": 1000 },
+            "filter": { "type": "object" },
+        },
+        "additionalProperties": false,
+        "description": "exactly one of `keys` or `filter`",
+    });
+    let mut publish = errors(json!({}));
+    publish["200"] = one.clone();
+    let mut unpublish = errors(json!({}));
+    unpublish["200"] = one.clone();
+    let mut schedule = errors(
+        json!({ "422": error_response("not a collection with a workflow, or the schedule is invalid (a past date, unpublish_at not after publish_at)") }),
+    );
+    schedule["200"] = one.clone();
+    paths.insert(
+        format!("/items/{name}/{{id}}/publish"),
+        json!({
+            "parameters": [id_param],
+            "post": {
+                "operationId": format!("publish_{name}"),
+                "summary": format!("Publish one {name} item"),
+                "description": format!("{needs}Idempotent: an item that is already published is returned unchanged. A pending `publish_at` is consumed."),
+                "tags": tag,
+                "responses": publish,
+            },
+        }),
+    );
+    paths.insert(
+        format!("/items/{name}/{{id}}/unpublish"),
+        json!({
+            "parameters": [id_param],
+            "post": {
+                "operationId": format!("unpublish_{name}"),
+                "summary": format!("Take one {name} item back to draft (or archive it)"),
+                "description": format!("{needs}Idempotent: an item that is not published is returned unchanged. A pending `unpublish_at` is consumed."),
+                "tags": tag,
+                "parameters": [to_param],
+                "responses": unpublish,
+            },
+        }),
+    );
+    paths.insert(
+        format!("/items/{name}/{{id}}/schedule"),
+        json!({
+            "parameters": [id_param],
+            "put": {
+                "operationId": format!("schedule_{name}"),
+                "summary": format!("Schedule publication and/or unpublication of one {name} item"),
+                "description": format!("{needs}A date that is left out stays as it is, `null` clears it. Dates are RFC 3339 and must lie in the future; `unpublish_at` must follow `publish_at`. The node's scheduler applies them when they fall due (ADR-013). Not available for flex collections."),
+                "tags": tag,
+                "requestBody": { "required": true, "content": json_content(json!({
+                    "type": "object",
+                    "properties": {
+                        "publish_at": { "type": ["string", "null"], "format": "date-time" },
+                        "unpublish_at": { "type": ["string", "null"], "format": "date-time" },
+                    },
+                    "additionalProperties": false,
+                })) },
+                "responses": schedule,
+            },
+            "delete": {
+                "operationId": format!("unschedule_{name}"),
+                "summary": format!("Clear both schedule dates of one {name} item"),
+                "description": needs,
+                "tags": tag,
+                "responses": schedule,
+            },
+        }),
+    );
+    let mut bulk_pub = errors(json!({}));
+    bulk_pub["200"] = many.clone();
+    let mut bulk_unpub = errors(json!({}));
+    bulk_unpub["200"] = many;
+    paths.insert(
+        format!("/items/{name}/publish"),
+        json!({
+            "post": {
+                "operationId": format!("publish_{name}_many"),
+                "summary": format!("Publish many {name} items"),
+                "description": format!("{needs}Answers the items that changed; the ones already published are not part of the answer."),
+                "tags": tag,
+                "requestBody": { "required": true, "content": json_content(bulk_body.clone()) },
+                "responses": bulk_pub,
+            },
+        }),
+    );
+    paths.insert(
+        format!("/items/{name}/unpublish"),
+        json!({
+            "post": {
+                "operationId": format!("unpublish_{name}_many"),
+                "summary": format!("Unpublish many {name} items"),
+                "description": format!("{needs}Answers the items that changed."),
+                "tags": tag,
+                "parameters": [to_param],
+                "requestBody": { "required": true, "content": json_content(bulk_body) },
+                "responses": bulk_unpub,
             },
         }),
     );
@@ -575,7 +715,7 @@ fn change_set_paths(paths: &mut Map<String, Value>) {
                 "403": error_response("administrator access is required"),
                 "409": error_response("not proposed, or the schema moved and the plan changed (details.plan holds the new plan)"),
                 "422": error_response("applying failed and was rolled back; the set is now failed"),
-                "501": error_response("an operation kind that cannot be applied yet (permission, publish)"),
+                "501": error_response("an operation kind that cannot be applied yet (permission), or a publish operation on a collection without a content workflow"),
             },
         } }),
     );
@@ -1019,6 +1159,9 @@ pub fn build(snapshot: &SchemaSnapshot) -> Value {
     agent_schemas(&mut schemas);
     for c in snapshot.collections.values() {
         item_paths(c, &mut paths);
+        if c.has_workflow() {
+            workflow_paths(c, &mut paths);
+        }
         revision_paths(c, &mut paths);
         for (name, schema) in collection_schemas(c) {
             schemas.insert(name, schema);
@@ -1077,6 +1220,43 @@ mod tests {
                 ],
             )],
         )
+    }
+
+    #[test]
+    fn workflow_collections_get_their_routes_and_read_only_fields() {
+        let mut c =
+            CollectionDef::new("post", vec![field("title", FieldType::String, false, None)]);
+        c.workflow = ochna_schema::WorkflowMode::DraftPublish;
+        c.fields.extend(workflow::fields());
+        let doc = build(&SchemaSnapshot::new(1, [c]));
+        for (p, ops) in [
+            ("/items/post/{id}/publish", &["post"][..]),
+            ("/items/post/{id}/unpublish", &["post"]),
+            ("/items/post/{id}/schedule", &["put", "delete"]),
+            ("/items/post/publish", &["post"]),
+            ("/items/post/unpublish", &["post"]),
+        ] {
+            for op in ops {
+                assert!(doc["paths"][p][op].is_object(), "{op} {p}");
+            }
+        }
+        let s = &doc["components"]["schemas"];
+        assert_eq!(s["post"]["properties"]["status"]["readOnly"], true);
+        assert_eq!(
+            s["post"]["properties"]["status"]["enum"],
+            json!(["draft", "published", "archived"])
+        );
+        // the managed fields cannot be written through create or update
+        for f in workflow::FIELDS {
+            assert!(s["postCreate"]["properties"][f].is_null(), "{f}");
+            assert!(s["postUpdate"]["properties"][f].is_null(), "{f}");
+        }
+        assert!(s["postCreate"]["properties"]["title"].is_object());
+        assert_eq!(s["postCreate"]["required"], json!(["title"]));
+        // a collection that did not opt in has none of it
+        let plain = build(&snapshot(1));
+        assert!(plain["paths"]["/items/article/{id}/publish"].is_null());
+        assert!(plain["paths"]["/items/article/publish"].is_null());
     }
 
     #[test]

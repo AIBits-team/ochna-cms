@@ -41,6 +41,14 @@ pub enum ItemWrite {
         collection: String,
         key: Uuid,
     },
+    /// Publish, or unpublish back to `draft`, one item of a collection with a
+    /// content workflow (the `publish` permission; ADR-013). Returns no rows
+    /// when the item was already in that state.
+    Publish {
+        collection: String,
+        key: Uuid,
+        unpublish: bool,
+    },
 }
 
 /// A step in a change set's life, recorded in the activity log as

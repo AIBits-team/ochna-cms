@@ -46,10 +46,22 @@ pub enum Action {
     Read,
     Update,
     Delete,
+    /// Publish, unpublish and schedule items of a collection with a content
+    /// workflow (ADR-013). A separate right from `update`: whoever may edit
+    /// content need not be allowed to make it public. The permission's row
+    /// `filter` limits which items may be published; `fields`, `validation`
+    /// and `presets` do not apply.
+    Publish,
 }
 
 impl Action {
-    pub const ALL: [Action; 4] = [Action::Create, Action::Read, Action::Update, Action::Delete];
+    pub const ALL: [Action; 5] = [
+        Action::Create,
+        Action::Read,
+        Action::Update,
+        Action::Delete,
+        Action::Publish,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -57,6 +69,7 @@ impl Action {
             Action::Read => "read",
             Action::Update => "update",
             Action::Delete => "delete",
+            Action::Publish => "publish",
         }
     }
 }
@@ -75,6 +88,7 @@ impl FromStr for Action {
             "read" => Ok(Action::Read),
             "update" => Ok(Action::Update),
             "delete" => Ok(Action::Delete),
+            "publish" => Ok(Action::Publish),
             other => Err(AuthError::invalid(format!("unknown action '{other}'"))),
         }
     }

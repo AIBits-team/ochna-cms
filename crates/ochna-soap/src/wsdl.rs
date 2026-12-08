@@ -175,8 +175,18 @@ pub fn generate_xsd(snapshot: &SchemaSnapshot) -> String {
 fn operations(snapshot: &SchemaSnapshot) -> Vec<(Verb, &str)> {
     snapshot
         .collections
-        .keys()
-        .flat_map(|c| Verb::ALL.into_iter().map(move |v| (v, c.as_str())))
+        .values()
+        .flat_map(|c| {
+            let workflow = c
+                .has_workflow()
+                .then_some(Verb::WORKFLOW)
+                .into_iter()
+                .flatten();
+            Verb::CORE
+                .into_iter()
+                .chain(workflow)
+                .map(move |v| (v, c.name.as_str()))
+        })
         .collect()
 }
 
@@ -191,6 +201,15 @@ fn doc_line(verb: Verb, c: &str) -> String {
         Verb::Delete => format!("Delete one item of '{c}' by id."),
         Verb::BulkUpdate => format!("Update the items of '{c}' selected by keys or by a filter."),
         Verb::BulkDelete => format!("Delete the items of '{c}' selected by keys or by a filter."),
+        Verb::Publish => format!(
+            "Publish one item of '{c}' (needs the publish permission); an item that is already published is returned unchanged."
+        ),
+        Verb::Unpublish => format!(
+            "Take a published item of '{c}' back to draft (or to archived with archive=true)."
+        ),
+        Verb::Schedule => format!(
+            "Schedule publication and/or unpublication of one item of '{c}'; an absent date stays as it is, xsi:nil clears it."
+        ),
     }
 }
 
@@ -618,6 +637,33 @@ fn write_operations(w: &mut Writer, c: &CollectionDef) {
     wrapper(w, &response_name(Verb::BulkDelete, n), |w| {
         element(w, "deleted", "xs:unsignedLong", None, None, false);
     });
+
+    if c.has_workflow() {
+        // publish
+        wrapper(w, &operation_name(Verb::Publish, n), |w| {
+            element(w, "id", "tns:Uuid", None, None, false);
+        });
+        wrapper(w, &response_name(Verb::Publish, n), |w| {
+            element(w, "item", &record, None, None, false);
+        });
+        // unpublish
+        wrapper(w, &operation_name(Verb::Unpublish, n), |w| {
+            element(w, "id", "tns:Uuid", None, None, false);
+            element(w, "archive", "xs:boolean", Some("0"), None, false);
+        });
+        wrapper(w, &response_name(Verb::Unpublish, n), |w| {
+            element(w, "item", &record, None, None, false);
+        });
+        // schedule
+        wrapper(w, &operation_name(Verb::Schedule, n), |w| {
+            element(w, "id", "tns:Uuid", None, None, false);
+            element(w, "publishAt", "tns:Timestamp", Some("0"), None, true);
+            element(w, "unpublishAt", "tns:Timestamp", Some("0"), None, true);
+        });
+        wrapper(w, &response_name(Verb::Schedule, n), |w| {
+            element(w, "item", &record, None, None, false);
+        });
+    }
 }
 
 #[cfg(test)]

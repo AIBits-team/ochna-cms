@@ -14,6 +14,7 @@ use crate::{
     ddl,
     field::{FieldDef, FieldType},
     model::CollectionDef,
+    workflow,
 };
 
 /// How disruptive a migration step is. Ordered: `Instant < Rewrite < Destructive`.
@@ -357,6 +358,9 @@ fn diff_typed(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Resul
                     OpClass::Instant,
                 );
             }
+            if new.has_workflow() {
+                plan.push(status_index(&table), OpClass::Instant);
+            }
         }
         (Some(old), None) => plan.push(
             Operation::DropTable {
@@ -371,6 +375,9 @@ fn diff_typed(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Resul
                 ));
             }
             diff_fields(&mut plan, old, new)?;
+            if !old.has_workflow() && new.has_workflow() {
+                enable_workflow(&mut plan, &new.table_name());
+            }
             if old.description != new.description || old.agent_hint != new.agent_hint {
                 plan.push(
                     Operation::SetAnnotations {
@@ -385,6 +392,41 @@ fn diff_typed(old: Option<&CollectionDef>, new: Option<&CollectionDef>) -> Resul
         }
     }
     Ok(plan)
+}
+
+/// The index that serves "only published items" reads.
+fn status_index(table: &str) -> Operation {
+    Operation::AddIndex {
+        table: table.to_string(),
+        column: workflow::STATUS.to_string(),
+        unique: false,
+    }
+}
+
+/// Turning the workflow on for an existing collection: the items that are
+/// already there stay visible, so the `status` column is added with the
+/// default `published` and only afterwards switched to the default `draft`
+/// that new items get. Every step is metadata-only (a constant default is not
+/// a table rewrite on PostgreSQL 11+); the index on an existing table is a
+/// `rewrite` step because it scans the rows.
+fn enable_workflow(plan: &mut Plan, table: &str) {
+    for op in &mut plan.operations {
+        if let Operation::AddColumn { field, .. } = &mut op.operation
+            && field.name == workflow::STATUS
+        {
+            field.default = Some(Value::String(workflow::PUBLISHED.into()));
+        }
+    }
+    plan.push(
+        Operation::SetDefault {
+            table: table.to_string(),
+            column: workflow::STATUS.to_string(),
+            field_type: FieldType::String,
+            default: Some(Value::String(workflow::DRAFT.into())),
+        },
+        OpClass::Instant,
+    );
+    plan.push(status_index(table), OpClass::Rewrite);
 }
 
 fn diff_fields(plan: &mut Plan, old: &CollectionDef, new: &CollectionDef) -> Result<()> {
@@ -597,6 +639,70 @@ mod tests {
         );
         assert_eq!(plan.class(), OpClass::Instant);
         assert!(!plan.requires_confirmation());
+    }
+
+    #[test]
+    fn a_new_workflow_collection_is_instant_and_gets_a_status_index() {
+        let new = coll(vec![FieldDef::new("title", FieldType::String)]).with_workflow();
+        let plan = diff(None, Some(&new)).unwrap();
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("create_table", OpClass::Instant),
+                ("add_index", OpClass::Instant)
+            ]
+        );
+        assert!(!plan.requires_confirmation());
+    }
+
+    #[test]
+    fn enabling_the_workflow_keeps_existing_items_published_and_indexes_by_rewrite() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String)]);
+        let new = old.clone().with_workflow();
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        // four metadata-only columns, the default switch, and a scan for the index
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("add_column", OpClass::Instant),
+                ("add_column", OpClass::Instant),
+                ("add_column", OpClass::Instant),
+                ("add_column", OpClass::Instant),
+                ("set_default", OpClass::Instant),
+                ("add_index", OpClass::Rewrite),
+            ]
+        );
+        assert!(plan.requires_confirmation(), "the index scan is a rewrite");
+        // the status column is added with the default `published` (so old
+        // rows are published) and then switched to `draft` for new rows
+        let added = plan.operations.iter().find_map(|o| match &o.operation {
+            Operation::AddColumn { field, .. } if field.name == workflow::STATUS => {
+                Some(field.default.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(added, Some(Some(Value::String("published".into()))));
+        let switched = plan.operations.iter().find_map(|o| match &o.operation {
+            Operation::SetDefault { default, .. } => Some(default.clone()),
+            _ => None,
+        });
+        assert_eq!(switched, Some(Some(Value::String("draft".into()))));
+    }
+
+    #[test]
+    fn disabling_the_workflow_drops_its_columns_destructively() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String)]).with_workflow();
+        let mut new = old.clone();
+        new.workflow = crate::model::WorkflowMode::None;
+        new.fields.retain(|f| !workflow::is_managed(&f.name));
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert!(
+            plan.operations
+                .iter()
+                .all(|o| o.operation.kind() == "drop_column")
+        );
+        assert_eq!(plan.class(), OpClass::Destructive);
+        assert!(plan.requires_confirmation());
     }
 
     #[test]

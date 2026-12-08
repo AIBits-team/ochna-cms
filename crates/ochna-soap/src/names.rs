@@ -69,10 +69,29 @@ pub enum Verb {
     Delete,
     BulkUpdate,
     BulkDelete,
+    /// Content workflow (ADR-013), only for collections that have one.
+    Publish,
+    Unpublish,
+    Schedule,
 }
 
 impl Verb {
-    pub const ALL: [Verb; 7] = [
+    /// Every verb a request may name.
+    pub const ALL: [Verb; 10] = [
+        Verb::List,
+        Verb::Get,
+        Verb::Create,
+        Verb::Update,
+        Verb::Delete,
+        Verb::BulkUpdate,
+        Verb::BulkDelete,
+        Verb::Publish,
+        Verb::Unpublish,
+        Verb::Schedule,
+    ];
+
+    /// The verbs every collection has.
+    pub const CORE: [Verb; 7] = [
         Verb::List,
         Verb::Get,
         Verb::Create,
@@ -81,6 +100,13 @@ impl Verb {
         Verb::BulkUpdate,
         Verb::BulkDelete,
     ];
+
+    /// The verbs of a collection with a content workflow.
+    pub const WORKFLOW: [Verb; 3] = [Verb::Publish, Verb::Unpublish, Verb::Schedule];
+
+    pub fn is_workflow(self) -> bool {
+        Verb::WORKFLOW.contains(&self)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -91,6 +117,9 @@ impl Verb {
             Verb::Delete => "delete",
             Verb::BulkUpdate => "bulkUpdate",
             Verb::BulkDelete => "bulkDelete",
+            Verb::Publish => "publish",
+            Verb::Unpublish => "unpublish",
+            Verb::Schedule => "schedule",
         }
     }
 
@@ -101,6 +130,7 @@ impl Verb {
             Verb::Create => Access::Create,
             Verb::Update | Verb::BulkUpdate => Access::Update,
             Verb::Delete | Verb::BulkDelete => Access::Delete,
+            Verb::Publish | Verb::Unpublish | Verb::Schedule => Access::Publish,
         }
     }
 }

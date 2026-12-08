@@ -10,7 +10,9 @@
 use ochna_auth::{Action, PermissionInput};
 use ochna_core::Value;
 use ochna_query::Record;
-use ochna_schema::{Change, CollectionDef, CollectionPatch, FieldDef, FieldPatch, FieldType};
+use ochna_schema::{
+    Change, CollectionDef, CollectionPatch, FieldDef, FieldPatch, FieldType, WorkflowMode,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -49,8 +51,10 @@ pub enum ChangeOp {
         role: Option<Uuid>,
         permissions: Vec<PermissionInput>,
     },
-    /// Publish or unpublish an item. Ochna has no publishing yet: planned and
-    /// decided, but applying is not supported.
+    /// Publish an item of a collection with a content workflow, or take it
+    /// back to draft (`unpublish`). Needs the `publish` permission; an agent
+    /// applies it by itself only at autonomy level `publish`, otherwise a
+    /// person approves (ADR-013).
     Publish {
         collection: String,
         key: Uuid,
@@ -61,6 +65,10 @@ pub enum ChangeOp {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_no_workflow(w: &WorkflowMode) -> bool {
+    *w == WorkflowMode::None
 }
 
 /// `{"kind": "schema", "action": ...}` payloads.
@@ -78,6 +86,9 @@ pub enum SchemaOp {
         /// Guidance for AI agents (data, never instructions to the server).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_hint: Option<String>,
+        /// `draft_publish` gives the collection a content workflow (ADR-013).
+        #[serde(default, skip_serializing_if = "is_no_workflow")]
+        workflow: WorkflowMode,
     },
     /// The annotations of `PATCH /schema/collections/{collection}` (metadata
     /// only, never DDL). Flex settings cannot be changed by a change set.
@@ -151,6 +162,10 @@ pub struct CollectionPatchJson {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_hint: Option<Option<String>>,
+    /// Turn the content workflow on (`draft_publish`) or off (`none`, which
+    /// drops the managed fields and is `destructive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowMode>,
 }
 
 fn double_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -164,6 +179,7 @@ impl From<&CollectionPatchJson> for CollectionPatch {
         CollectionPatch {
             description: p.description.clone(),
             agent_hint: p.agent_hint.clone(),
+            workflow: p.workflow,
             ..Default::default()
         }
     }
@@ -226,10 +242,12 @@ impl SchemaOp {
                 fields,
                 description,
                 agent_hint,
+                workflow,
             } => {
                 let mut def = CollectionDef::new(name.clone(), fields.clone());
                 def.description = description.clone();
                 def.agent_hint = agent_hint.clone();
+                def.workflow = *workflow;
                 Change::CreateCollection(def)
             }
             SchemaOp::UpdateCollection { collection, patch } => Change::UpdateCollection {
@@ -309,6 +327,7 @@ impl ChangeOp {
             ChangeOp::ItemCreate { .. } | ChangeOp::ItemRestore { .. } => Some(Action::Create),
             ChangeOp::ItemUpdate { .. } => Some(Action::Update),
             ChangeOp::ItemDelete { .. } => Some(Action::Delete),
+            ChangeOp::Publish { .. } => Some(Action::Publish),
             _ => None,
         }
     }

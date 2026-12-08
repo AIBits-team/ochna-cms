@@ -70,7 +70,7 @@ fn page(p: Paging) -> (i64, i64) {
 }
 
 fn actor_json(caller: &Caller) -> Value {
-    serde_json::to_value(&caller.actor).unwrap_or(Value::Null)
+    serde_json::to_value(caller.actor).unwrap_or(Value::Null)
 }
 
 /// Turn a failed synchronous platform call into an API error.
@@ -155,6 +155,7 @@ impl Omni {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn log(
         &self,
         conn: &mut PgConnection,
@@ -375,10 +376,10 @@ impl Omni {
             Some(c) => {
                 let mut merged = c.clone();
                 // keep what the platform told us unless the client overrides it
-                if let (Some(m), Some(old)) = (merged.as_object_mut(), old_config.as_object()) {
-                    if let Some(v) = old.get("max_characters") {
-                        m.entry("max_characters").or_insert(v.clone());
-                    }
+                if let (Some(m), Some(old)) = (merged.as_object_mut(), old_config.as_object())
+                    && let Some(v) = old.get("max_characters")
+                {
+                    m.entry("max_characters").or_insert(v.clone());
                 }
                 merged
             }
@@ -620,10 +621,10 @@ impl Omni {
     }
 
     fn check_schedule(publish_at: Option<DateTime<Utc>>) -> Result<()> {
-        if let Some(t) = publish_at {
-            if t > Utc::now() + MAX_SCHEDULE_AHEAD {
-                return Err(OmniError::invalid("publish_at is more than a year ahead"));
-            }
+        if let Some(t) = publish_at
+            && t > Utc::now() + MAX_SCHEDULE_AHEAD
+        {
+            return Err(OmniError::invalid("publish_at is more than a year ahead"));
         }
         Ok(())
     }

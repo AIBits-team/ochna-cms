@@ -43,13 +43,15 @@ impl Platforms {
     }
 
     fn options(&self, worker: bool) -> ServerOptions {
-        let mut cfg = OmniConfig::default();
-        cfg.allow_insecure_urls = true;
-        cfg.request_timeout = Duration::from_millis(800);
-        cfg.media_poll_interval = Duration::from_millis(10);
-        cfg.telegram_api_base = self.tg.base_url();
-        cfg.facebook_graph_base = self.fb.base_url();
-        cfg.poll_interval = Duration::from_millis(100);
+        let cfg = OmniConfig {
+            allow_insecure_urls: true,
+            request_timeout: Duration::from_millis(800),
+            media_poll_interval: Duration::from_millis(10),
+            telegram_api_base: self.tg.base_url(),
+            facebook_graph_base: self.fb.base_url(),
+            poll_interval: Duration::from_millis(100),
+            ..Default::default()
+        };
         let mut opts = test_options();
         opts.omni = Some(OmniSettings {
             vault: Vault::new(KEY, []).unwrap(),

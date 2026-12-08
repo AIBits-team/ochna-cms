@@ -159,20 +159,20 @@ impl State {
                     return fb_err(400, 100, "OAuthException", "(#100) The message is too long");
                 }
                 let now = Utc::now();
-                if *self.dup_filter.lock().unwrap() {
-                    if let Some(m) = &message {
-                        let dup = self.posts.lock().unwrap().iter().any(|p| {
-                            !p.deleted
-                                && p.message.as_deref() == Some(m)
-                                && (now - p.created).num_minutes() < 5
-                        });
-                        if dup {
-                            return json_response(
-                                400,
-                                json!({ "error": { "message": "Duplicate status message", "type": "FacebookApiException",
-                                                    "code": 506, "fbtrace_id": "MOCKTRACE" } }),
-                            );
-                        }
+                if *self.dup_filter.lock().unwrap()
+                    && let Some(m) = &message
+                {
+                    let dup = self.posts.lock().unwrap().iter().any(|p| {
+                        !p.deleted
+                            && p.message.as_deref() == Some(m)
+                            && (now - p.created).num_minutes() < 5
+                    });
+                    if dup {
+                        return json_response(
+                            400,
+                            json!({ "error": { "message": "Duplicate status message", "type": "FacebookApiException",
+                                                "code": 506, "fbtrace_id": "MOCKTRACE" } }),
+                        );
                     }
                 }
                 let mut seq = self.seq.lock().unwrap();

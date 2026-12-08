@@ -298,12 +298,11 @@ async fn exit_gate_with_faults_delivers_once_to_each_platform() {
     // Facebook's retry only looked the post up; it never published twice.
     assert_eq!(p.fb.publish_requests().len(), 1);
     // Mastodon's retry reused the idempotency key.
-    let keys: Vec<_> = p
-        .ms
-        .status_requests()
-        .iter()
-        .map(|r| r.header("idempotency-key").map(str::to_string))
-        .collect();
+    let keys: Vec<_> =
+        p.ms.status_requests()
+            .iter()
+            .map(|r| r.header("idempotency-key").map(str::to_string))
+            .collect();
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0], keys[1]);
     env.cleanup().await;

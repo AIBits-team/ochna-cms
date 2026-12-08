@@ -18,7 +18,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::http::StatusCode;
-use ochna_audit::AuditService;
+use ochna_audit::{Actor, AuditService};
 use ochna_auth::{Accountability, Action, AuthService, PolicySnapshot, ResolvedPermission};
 use ochna_flex::FlexStore;
 use ochna_query::{
@@ -34,6 +34,10 @@ use crate::{
     audit::{ItemWrite, record_items},
     error::ApiError,
 };
+
+mod workflow;
+
+pub use workflow::{ScheduleRun, WorkflowOp};
 
 /// System columns a client may never set.
 pub const RESERVED_FIELDS: [&str; 3] = ["id", "created_at", "updated_at"];
@@ -169,7 +173,15 @@ impl Enforcer {
         collection: &str,
         p: ReadParams,
     ) -> Result<Output, ApiError> {
-        let cx = self.prepare(who, collection, Action::Read)?;
+        let mut cx = self.prepare(who, collection, Action::Read)?;
+        // Collections with a content workflow show unpublished items only to
+        // those who may create, edit or publish them (ADR-013).
+        if let Some(visible) = self.visibility(who, &cx.snapshot, collection)? {
+            cx.scope.filter = Some(match cx.scope.filter.take() {
+                Some(f) => Filter::And(vec![f, visible]),
+                None => visible,
+            });
+        }
         let mut op = ReadOp::new(collection);
         op.fields = p
             .fields
@@ -307,6 +319,8 @@ impl Enforcer {
             touched,
             full,
             change_set: None,
+            actor: None,
+            workflow: None,
         };
         match &cx.backend {
             // Typed items live in the main database: the log is written in
@@ -395,6 +409,8 @@ impl Enforcer {
             touched,
             full,
             change_set,
+            actor: None,
+            workflow: None,
         };
         record_items(&self.audit, &mut *conn, w).await?;
         Ok(out)
@@ -506,6 +522,7 @@ async fn run_write(
     action: Action,
     op: Operation,
 ) -> Result<Output, ApiError> {
+    reject_managed(&cx.snapshot, &op)?;
     let out = cx
         .backend
         .run_in(
@@ -674,6 +691,38 @@ pub fn reject_reserved(item: &Record) -> Result<(), ApiError> {
             return Err(ApiError::invalid_value(
                 f,
                 format!("field '{f}' is managed by the server and cannot be set"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The managed workflow fields (`status`, `published_at`, `publish_at`,
+/// `unpublish_at`) change only through publish / unpublish / schedule, which
+/// need the `publish` permission; `create` and `update` refuse them.
+fn reject_managed(snapshot: &SchemaSnapshot, op: &Operation) -> Result<(), ApiError> {
+    let Some(def) = snapshot
+        .collection(op.collection())
+        .filter(|c| c.has_workflow())
+    else {
+        return Ok(());
+    };
+    let records: Vec<&Record> = match op {
+        Operation::Create(c) => c.items.iter().collect(),
+        Operation::Update(u) => vec![&u.patch],
+        _ => return Ok(()),
+    };
+    for r in records {
+        if let Some(f) = ochna_schema::workflow::FIELDS
+            .into_iter()
+            .find(|f| r.contains_key(*f))
+        {
+            return Err(ApiError::invalid_value(
+                f,
+                format!(
+                    "field '{f}' is managed by the content workflow of '{}': use publish, unpublish or schedule",
+                    def.name
+                ),
             ));
         }
     }

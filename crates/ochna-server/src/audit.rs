@@ -55,6 +55,14 @@ pub struct ItemWrite<'a> {
     /// with the item's new status in the summary. The revision is the usual
     /// full snapshot plus the delta against the previous revision.
     pub workflow: Option<&'static str>,
+    /// The item as it was before this write, when that is not what the latest
+    /// revision holds (ADR-017: saving a draft version or publishing one
+    /// does not start from the previous revision's snapshot). The delta is
+    /// taken against these rows instead.
+    pub before: HashMap<String, Record>,
+    /// Extra keys for an item's activity summary (the draft version, ...),
+    /// keyed by item id.
+    pub extra: HashMap<String, Value>,
 }
 
 /// Record `w` on `conn` (the write's transaction for typed collections, a
@@ -77,7 +85,7 @@ pub async fn record_items(
     let keys: Vec<String> = w.ids.iter().map(Uuid::to_string).collect();
 
     let full = &w.full;
-    let previous = if w.action == Action::Update {
+    let mut previous = if w.action == Action::Update {
         audit
             .latest_data(conn, w.collection, &keys)
             .await
@@ -85,6 +93,9 @@ pub async fn record_items(
     } else {
         HashMap::new()
     };
+    for (k, row) in &w.before {
+        previous.insert(k.clone(), row.clone());
+    }
 
     let actor = w.actor.unwrap_or_else(|| Actor::from_accountability(w.who));
     let bulk = keys.len();
@@ -117,6 +128,11 @@ pub async fn record_items(
                 if let Some(v) = row.get(f) {
                     summary[f] = v.clone();
                 }
+            }
+        }
+        if let Some(Value::Object(extra)) = w.extra.get(&key) {
+            for (k, v) in extra {
+                summary[k] = v.clone();
             }
         }
         let activity = ActivityRecord::new(actor, action)
@@ -163,6 +179,44 @@ impl ApplyHook for SchemaAudit<'_> {
             | Change::UpdateField { collection, .. }
             | Change::DropField { collection, .. } => collection.clone(),
         };
+        // Pending draft versions (ADR-017) follow the schema: a dropped
+        // collection, or one that turned its workflow off, has none any
+        // more; a dropped or renamed field is dropped or renamed in them.
+        let db = |e: ochna_audit::AuditError| match e {
+            ochna_audit::AuditError::Database(d) => ochna_core::Error::from(d),
+            other => ochna_core::Error::Internal(other.to_string()),
+        };
+        match change {
+            Change::DropCollection { collection } => {
+                ochna_audit::versions::delete_collection_drafts(tx, collection)
+                    .await
+                    .map_err(db)?;
+            }
+            Change::UpdateCollection { collection, .. } => {
+                if report.collection.as_ref().is_some_and(|d| !d.has_workflow()) {
+                    ochna_audit::versions::delete_collection_drafts(tx, collection)
+                        .await
+                        .map_err(db)?;
+                }
+            }
+            Change::DropField { collection, field } => {
+                ochna_audit::versions::drop_field_in_drafts(tx, collection, field)
+                    .await
+                    .map_err(db)?;
+            }
+            Change::UpdateField {
+                collection,
+                field,
+                patch,
+            } => {
+                if let Some(to) = patch.name.as_deref().filter(|to| *to != field.as_str()) {
+                    ochna_audit::versions::rename_field_in_drafts(tx, collection, field, to)
+                        .await
+                        .map_err(db)?;
+                }
+            }
+            _ => {}
+        }
         let data = match &report.collection {
             Some(def) => Some(
                 serde_json::to_value(def)

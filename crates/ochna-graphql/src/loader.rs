@@ -253,6 +253,7 @@ impl RelLoader {
                     limit: Some(MAX_LIMIT),
                     offset,
                     total_count: false,
+                    ..Default::default()
                 };
                 let out = match self.backend.read(&self.who, &collection, params).await {
                     Ok(o) => o,

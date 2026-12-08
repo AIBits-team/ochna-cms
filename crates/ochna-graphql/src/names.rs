@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use ochna_schema::SchemaSnapshot;
 
 /// Names that exist in every generated schema.
-pub(crate) const FIXED_TYPES: [&str; 21] = [
+pub(crate) const FIXED_TYPES: [&str; 22] = [
     "Query",
     "Mutation",
     "ID",
@@ -26,6 +26,7 @@ pub(crate) const FIXED_TYPES: [&str; 21] = [
     "UUID",
     "JSON",
     "SortDirection",
+    "ItemVersion",
     "StringFilter",
     "IntFilter",
     "BigIntFilter",
@@ -112,6 +113,12 @@ pub struct WorkflowNames {
     pub unpublish_many: String,
     /// `schedule_article(id, publish_at, unpublish_at)`.
     pub schedule: String,
+    /// Query `article_draft(id)`: what is pending on an item (ADR-017).
+    pub draft: String,
+    /// Mutation `discard_draft_article(id, expected_draft_version)`.
+    pub discard: String,
+    /// The `ArticleDraft` output type of `article_draft`.
+    pub draft_type: String,
 }
 
 /// Names for the whole snapshot.
@@ -159,6 +166,9 @@ impl Names {
                         unpublish: roots.claim(format!("unpublish_{name}")),
                         unpublish_many: roots.claim(format!("unpublish_{name}_many")),
                         schedule: roots.claim(format!("schedule_{name}")),
+                        draft: roots.claim(format!("{name}_draft")),
+                        discard: roots.claim(format!("discard_draft_{name}")),
+                        draft_type: types.claim(format!("{p}Draft")),
                     }),
                 },
             );

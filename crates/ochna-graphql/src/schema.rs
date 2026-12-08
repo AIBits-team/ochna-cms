@@ -38,7 +38,10 @@ use serde_json::Value as Json;
 
 use crate::{
     backend::{GqlError, ReadParams},
-    input::{self, filter_arg, filter_json_arg, item_from, page_args, sort_arg, uuid_arg},
+    input::{
+        self, filter_arg, filter_json_arg, item_from, opt_i64_arg, page_args, sort_arg, uuid_arg,
+        version_arg,
+    },
     loader::{ListShape, Page, RelKey, RelLoader, RelValue},
     names::{CollectionNames, Names},
     options::{GraphqlOptions, Introspection},
@@ -94,6 +97,12 @@ pub fn build(
     }
     b = register_filters(b);
     b = b.register(
+        Enum::new("ItemVersion")
+            .description("Which version of an item a read returns: PUBLISHED (default), or DRAFT: the item with its pending draft version applied, for callers who may update or publish it.")
+            .item(EnumItem::new("PUBLISHED"))
+            .item(EnumItem::new("DRAFT")),
+    );
+    b = b.register(
         Enum::new("SortDirection")
             .description("Sort direction; the default is ASC.")
             .item(EnumItem::new("ASC"))
@@ -119,6 +128,9 @@ pub fn build(
         query = query
             .field(get_field(&plan, coll, &names))
             .field(list_field(&plan, coll, &names));
+        if let Some(w) = &names.workflow {
+            query = query.field(draft_field(coll, w));
+        }
         mutation = add_mutations(mutation, &plan, coll, &names);
     }
     b = b.register(query);
@@ -329,6 +341,9 @@ fn register_collection(
         obj = obj.field(o2m_field(plan, rel, source));
     }
     b = b.register(obj);
+    if let Some(w) = &n.workflow {
+        b = b.register(draft_type(coll, w));
+    }
 
     // Page.
     b = b.register(
@@ -546,7 +561,7 @@ fn list_args(f: Field, n: &CollectionNames) -> Field {
 fn get_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Field {
     let plan = plan.clone();
     let cname = coll.name.clone();
-    Field::new(&n.get, TypeRef::named(&n.object), move |ctx| {
+    let f = Field::new(&n.get, TypeRef::named(&n.object), move |ctx| {
         let plan = plan.clone();
         let cname = cname.clone();
         FieldFuture::new(async move {
@@ -565,6 +580,7 @@ fn get_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Fie
                         fields: Some(fields),
                         filter: Some(filter),
                         limit: Some(1),
+                        version: version_arg(&ctx.args)?,
                         ..Default::default()
                     },
                 )
@@ -581,7 +597,18 @@ fn get_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Fie
         "One `{}` by id, or null when it does not exist or is not visible to the caller.",
         coll.name
     ))
-    .argument(InputValue::new("id", TypeRef::named_nn("UUID")))
+    .argument(InputValue::new("id", TypeRef::named_nn("UUID")));
+    if coll.has_workflow() {
+        f.argument(version_input())
+    } else {
+        f
+    }
+}
+
+fn version_input() -> InputValue {
+    InputValue::new("version", TypeRef::named("ItemVersion")).description(
+        "PUBLISHED (default) or DRAFT: the item with its pending draft version applied (needs the update or publish permission).",
+    )
 }
 
 fn list_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Field {
@@ -607,6 +634,7 @@ fn list_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Fi
                         limit,
                         offset,
                         total_count,
+                        version: version_arg(&ctx.args)?,
                     },
                 )
                 .await?;
@@ -620,7 +648,12 @@ fn list_field(plan: &Arc<Plan>, coll: &CollectionDef, n: &CollectionNames) -> Fi
         "A page of `{}` items matching `filter`, ordered by `sort` (ties by id).",
         coll.name
     ));
-    list_args(f, n)
+    let f = list_args(f, n);
+    if coll.has_workflow() {
+        f.argument(version_input())
+    } else {
+        f
+    }
 }
 
 // --------------------------------------------------------------- relations
@@ -797,14 +830,18 @@ fn add_mutations(
     if has_data {
         let cname = coll.name.clone();
         let plan = plan.clone();
-        m = m.field(
+        let f = 
             Field::new(&n.update, TypeRef::named(object), move |ctx| {
                 let (cname, plan) = (cname.clone(), plan.clone());
                 FieldFuture::new(async move {
                     let rc = ctx.data::<RequestCtx>()?;
                     let id = uuid_arg(&ctx.args, "id")?;
                     let patch = data_arg(&plan, &cname, &ctx)?;
-                    let rows = rc.backend.update(&rc.who, &cname, Target::Id(id), patch).await?;
+                    let expected = opt_i64_arg(&ctx.args, "expected_draft_version")?;
+                    let rows = rc
+                        .backend
+                        .update_with(&rc.who, &cname, Target::Id(id), patch, expected)
+                        .await?;
                     if rows.is_empty() {
                         return Err(GqlError::not_found("item not found").into());
                     }
@@ -812,12 +849,24 @@ fn add_mutations(
                 })
             })
             .description(format!(
-                "Update a `{}`. Fails with `not_found` when it does not exist or is not updatable by the caller.",
-                coll.name
+                "Update a `{}`. Fails with `not_found` when it does not exist or is not updatable by the caller.{}",
+                coll.name,
+                if coll.has_workflow() {
+                    " On a published item the change is saved as its pending draft version (the published item is unchanged until it is published); `expected_draft_version` makes that save fail with `version_conflict` if someone saved, published or discarded a draft since (0: expects no draft)."
+                } else {
+                    ""
+                }
             ))
             .argument(InputValue::new("id", TypeRef::named_nn("UUID")))
-            .argument(InputValue::new("data", TypeRef::named_nn(&n.update_input))),
-        );
+            .argument(InputValue::new("data", TypeRef::named_nn(&n.update_input)));
+        m = m.field(if coll.has_workflow() {
+            f.argument(InputValue::new(
+                "expected_draft_version",
+                TypeRef::named("BigInt"),
+            ))
+        } else {
+            f
+        });
     }
     // update many
     if has_data {
@@ -957,8 +1006,11 @@ fn add_workflow_mutations(
             .argument(InputValue::new("keys", TypeRef::named_nn_list("UUID")))
             .argument(InputValue::new("filter", TypeRef::named(&n.filter)))
         };
-    let publish: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError> =
-        |_| Ok(WorkflowOp::Publish);
+    let publish: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError> = |ctx| {
+        Ok(WorkflowOp::Publish {
+            expected_draft_version: opt_i64_arg(&ctx.args, "expected_draft_version")?,
+        })
+    };
     let unpublish: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError> = |ctx| {
         let archive = match ctx.args.get("archive") {
             None => false,
@@ -971,11 +1023,15 @@ fn add_workflow_mutations(
     };
     let c = &coll.name;
     m = m
-        .field(one(
-            &w.publish,
-            format!("Publish a `{c}` (needs the `publish` permission). Publishing an item that is already published returns it unchanged."),
-            publish,
-        ))
+        .field(
+            one(
+                &w.publish,
+                format!("Publish a `{c}` (needs the `publish` permission). Publishing an item that is already published returns it unchanged, unless it has a pending draft version: that becomes the published content. With `expected_draft_version` the publish fails with `version_conflict` unless the pending version is exactly that (0: none)."),
+                publish,
+            )
+            .argument(InputValue::new("expected_draft_version", TypeRef::named("BigInt"))),
+        )
+        .field(discard_field(coll, n, w))
         .field(many(
             &w.publish_many,
             format!("Publish many `{c}` items selected by `keys` or by `filter` (exactly one of the two); returns the items that changed."),
@@ -1034,6 +1090,88 @@ fn add_workflow_mutations(
         .argument(InputValue::new("publish_at", TypeRef::named("DateTime")))
         .argument(InputValue::new("unpublish_at", TypeRef::named("DateTime"))),
     )
+}
+
+/// `article_draft(id)`: what is pending on an item (ADR-017).
+fn draft_field(coll: &CollectionDef, w: &crate::names::WorkflowNames) -> Field {
+    let cname = coll.name.clone();
+    Field::new(&w.draft, TypeRef::named(&w.draft_type), move |ctx| {
+        let cname = cname.clone();
+        FieldFuture::new(async move {
+            let rc = ctx.data::<RequestCtx>()?;
+            let id = uuid_arg(&ctx.args, "id")?;
+            let info = rc.backend.draft_info(&rc.who, &cname, id).await?;
+            Ok(Some(FieldValue::owned_any(Arc::new(info))))
+        })
+    })
+    .description(format!(
+        "What is pending on a `{}`: the version token of its draft, who saved it and when, and the fields it changes. Needs the update or publish permission; `not_found` when the item has no pending draft version.",
+        coll.name
+    ))
+    .argument(InputValue::new("id", TypeRef::named_nn("UUID")))
+}
+
+/// `discard_draft_article(id, expected_draft_version)`.
+fn discard_field(
+    coll: &CollectionDef,
+    n: &CollectionNames,
+    w: &crate::names::WorkflowNames,
+) -> Field {
+    let cname = coll.name.clone();
+    Field::new(&w.discard, TypeRef::named(&n.object), move |ctx| {
+        let cname = cname.clone();
+        FieldFuture::new(async move {
+            let rc = ctx.data::<RequestCtx>()?;
+            let id = uuid_arg(&ctx.args, "id")?;
+            let expected = opt_i64_arg(&ctx.args, "expected_draft_version")?;
+            let row = rc.backend.discard_draft(&rc.who, &cname, id, expected).await?;
+            Ok(Some(FieldValue::owned_any(Arc::new(row))))
+        })
+    })
+    .description(format!(
+        "Discard the pending draft version of a `{}`; the published item stays as it is and is returned. Needs the update or publish permission. Idempotent; with `expected_draft_version` it fails with `version_conflict` unless the pending version is exactly that (0: none).",
+        coll.name
+    ))
+    .argument(InputValue::new("id", TypeRef::named_nn("UUID")))
+    .argument(InputValue::new("expected_draft_version", TypeRef::named("BigInt")))
+}
+
+/// The `ArticleDraft` object: what is pending on an item.
+fn draft_type(coll: &CollectionDef, w: &crate::names::WorkflowNames) -> Object {
+    let list = |name: &'static str| {
+        Field::new(
+            name,
+            TypeRef::named_nn_list_nn(TypeRef::STRING),
+            move |ctx| {
+                FieldFuture::new(async move {
+                    let rec = ctx.parent_value.try_downcast_ref::<Arc<Record>>()?;
+                    let items = match rec.get(name) {
+                        Some(Json::Array(a)) => a.clone(),
+                        _ => Vec::new(),
+                    };
+                    Ok(Some(FieldValue::list(
+                        items.iter().map(|v| {
+                            FieldValue::value(Value::String(v.as_str().unwrap_or("").to_string()))
+                        }),
+                    )))
+                })
+            },
+        )
+    };
+    Object::new(&w.draft_type)
+        .description(format!(
+            "The pending draft version of a `{}`: saved edits of a published item that readers do not see until it is published.",
+            coll.name
+        ))
+        .field(scalar_field("id", "UUID", true))
+        .field(scalar_field("version", "BigInt", true).description(
+            "The version token of this draft: opaque, changes on every save. Pass it as `expected_draft_version` to save, publish or discard only if nobody else changed it.",
+        ))
+        .field(scalar_field("created_at", "DateTime", true))
+        .field(scalar_field("updated_at", "DateTime", true))
+        .field(scalar_field("created_by", "UUID", true))
+        .field(scalar_field("updated_by", "UUID", true))
+        .field(list("changed_fields").description("The fields the draft changes (those the caller may read)."))
 }
 
 fn data_arg(plan: &Plan, collection: &str, ctx: &ResolverContext<'_>) -> Result<Record, GqlError> {

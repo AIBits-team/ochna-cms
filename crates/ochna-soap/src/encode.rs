@@ -2,7 +2,7 @@
 //! by tests and the parity helper). Both walk the same typed element layout
 //! that [`crate::wsdl`] declares and [`crate::decode`] reads.
 
-use ochna_query::{Filter, Op, Target, WorkflowOp, ir::Record};
+use ochna_query::{Filter, ItemVersion, Op, Target, WorkflowOp, ir::Record};
 use ochna_schema::{CollectionDef, FieldType, SchemaSnapshot};
 use serde_json::Value;
 
@@ -82,8 +82,32 @@ pub fn response_envelope(
             Reply::Deleted(n) => {
                 w.leaf("deleted", &[], &n.to_string());
             }
+            Reply::Draft(info) => write_draft_info(w, info),
         }
     })
+}
+
+/// What is pending on an item: the same keys as the REST body, as elements.
+fn write_draft_info(w: &mut Writer, info: &Record) {
+    for (key, tag) in [
+        ("id", "id"),
+        ("version", "version"),
+        ("created_at", "createdAt"),
+        ("updated_at", "updatedAt"),
+        ("created_by", "createdBy"),
+        ("updated_by", "updatedBy"),
+    ] {
+        match info.get(key) {
+            Some(Value::String(s)) => w.leaf(tag, &[], s),
+            Some(Value::Number(n)) => w.leaf(tag, &[], &n.to_string()),
+            _ => w.empty(tag, &[("xsi:nil", "true")]),
+        };
+    }
+    if let Some(Value::Array(fields)) = info.get("changed_fields") {
+        for f in fields.iter().filter_map(Value::as_str) {
+            w.leaf("changedField", &[], f);
+        }
+    }
 }
 
 // ------------------------------------------------------------- requests
@@ -137,19 +161,43 @@ fn write_operation(w: &mut Writer, c: &CollectionDef, call: &Call) {
             if args.total_count {
                 w.leaf("totalCount", &[], "true");
             }
+            write_version(w, args.version);
         }
-        Call::Get { id, fields, .. } => {
+        Call::Get {
+            id,
+            fields,
+            version,
+            ..
+        } => {
             w.leaf("id", &[], &id.to_string());
             write_fields(w, fields.as_deref());
+            write_version(w, *version);
         }
         Call::Create { items, .. } => {
             for i in items {
                 write_record(w, c, "item", i);
             }
         }
-        Call::Update { id, patch, .. } => {
+        Call::Update {
+            id,
+            patch,
+            expected_draft_version,
+            ..
+        } => {
             w.leaf("id", &[], &id.to_string());
             write_record(w, c, "data", patch);
+            write_expected(w, *expected_draft_version);
+        }
+        Call::Draft { id, .. } => {
+            w.leaf("id", &[], &id.to_string());
+        }
+        Call::Discard {
+            id,
+            expected_draft_version,
+            ..
+        } => {
+            w.leaf("id", &[], &id.to_string());
+            write_expected(w, *expected_draft_version);
         }
         Call::Delete { id, .. } => {
             w.leaf("id", &[], &id.to_string());
@@ -162,7 +210,9 @@ fn write_operation(w: &mut Writer, c: &CollectionDef, call: &Call) {
         Call::Workflow { id, op, .. } => {
             w.leaf("id", &[], &id.to_string());
             match op {
-                WorkflowOp::Publish => {}
+                WorkflowOp::Publish {
+                    expected_draft_version,
+                } => write_expected(w, *expected_draft_version),
                 WorkflowOp::Unpublish { archive } => {
                     if *archive {
                         w.leaf("archive", &[], "true");
@@ -188,6 +238,18 @@ fn write_operation(w: &mut Writer, c: &CollectionDef, call: &Call) {
         }
     }
     w.close();
+}
+
+fn write_version(w: &mut Writer, version: ItemVersion) {
+    if version == ItemVersion::Draft {
+        w.leaf("version", &[], "draft");
+    }
+}
+
+fn write_expected(w: &mut Writer, expected: Option<i64>) {
+    if let Some(n) = expected {
+        w.leaf("expectedDraftVersion", &[], &n.to_string());
+    }
 }
 
 fn write_fields(w: &mut Writer, fields: Option<&[String]>) {
@@ -431,11 +493,13 @@ mod tests {
             collection: col(),
             id,
             fields: Some(vec!["title".into()]),
+            version: ItemVersion::Published,
         });
         round_trip(Call::Get {
             collection: col(),
             id,
             fields: None,
+            version: ItemVersion::Draft,
         });
         round_trip(Call::Delete {
             collection: col(),
@@ -454,6 +518,13 @@ mod tests {
             collection: col(),
             id,
             patch: rec(json!({"body": null, "views": -4})),
+            expected_draft_version: Some(12),
+        });
+        round_trip(Call::Update {
+            collection: col(),
+            id,
+            patch: rec(json!({"views": 1})),
+            expected_draft_version: None,
         });
         round_trip(Call::BulkUpdate {
             collection: col(),
@@ -500,6 +571,7 @@ mod tests {
                 limit: Some(25),
                 offset: 50,
                 total_count: true,
+                version: ItemVersion::Draft,
             },
         });
     }

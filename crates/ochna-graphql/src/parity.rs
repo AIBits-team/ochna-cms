@@ -146,6 +146,32 @@ pub enum LogicalOp {
         fields: Vec<String>,
         step: WorkflowOp,
     },
+    /// `get` of the draft version (`?version=draft`, `version: DRAFT`; ADR-017).
+    GetDraft {
+        collection: String,
+        id: String,
+        fields: Vec<String>,
+    },
+    /// `list` of the draft versions.
+    ListDraft(ListOp),
+    /// `update` of one item with an optimistic check on its pending draft
+    /// version (`expected_draft_version`; `Some(0)` expects none).
+    UpdateExpect {
+        collection: String,
+        id: String,
+        fields: Vec<String>,
+        data: Json,
+        expected_draft_version: Option<i64>,
+    },
+    /// What is pending on an item.
+    DraftInfo { collection: String, id: String },
+    /// Discard the pending draft version of an item; answers the item.
+    DiscardDraft {
+        collection: String,
+        id: String,
+        fields: Vec<String>,
+        expected_draft_version: Option<i64>,
+    },
 }
 
 /// The normalised result of an operation.
@@ -214,7 +240,7 @@ impl Parity {
             body,
         };
         match op {
-            LogicalOp::List(l) => {
+            LogicalOp::List(l) | LogicalOp::ListDraft(l) => {
                 let mut q = vec![format!("fields={}", enc(&l.fields.join(",")))];
                 if let Some(f) = &l.filter {
                     q.push(format!("filter={}", enc(&f.to_string())));
@@ -236,12 +262,60 @@ impl Parity {
                 if l.total_count {
                     q.push("meta=total_count".into());
                 }
+                if matches!(op, LogicalOp::ListDraft(_)) {
+                    q.push("version=draft".into());
+                }
                 req(
                     "GET",
                     format!("/items/{}?{}", l.collection, q.join("&")),
                     None,
                 )
             }
+            LogicalOp::GetDraft {
+                collection,
+                id,
+                fields,
+            } => req(
+                "GET",
+                format!(
+                    "/items/{collection}/{}?fields={}&version=draft",
+                    enc(id),
+                    enc(&fields.join(","))
+                ),
+                None,
+            ),
+            LogicalOp::UpdateExpect {
+                collection,
+                id,
+                data,
+                expected_draft_version,
+                ..
+            } => req(
+                "PATCH",
+                format!(
+                    "/items/{collection}/{}{}",
+                    enc(id),
+                    expected_query(*expected_draft_version)
+                ),
+                Some(data.clone()),
+            ),
+            LogicalOp::DraftInfo { collection, id } => {
+                req("GET", format!("/items/{collection}/{}/draft", enc(id)), None)
+            }
+            LogicalOp::DiscardDraft {
+                collection,
+                id,
+                expected_draft_version,
+                ..
+            } => req(
+                "DELETE",
+                format!(
+                    "/items/{collection}/{}/draft{}",
+                    enc(id),
+                    expected_query(*expected_draft_version)
+                ),
+                None,
+            ),
             LogicalOp::Get {
                 collection,
                 id,
@@ -301,9 +375,16 @@ impl Parity {
             } => {
                 let id = enc(id);
                 match step {
-                    WorkflowOp::Publish => {
-                        req("POST", format!("/items/{collection}/{id}/publish"), None)
-                    }
+                    WorkflowOp::Publish {
+                        expected_draft_version,
+                    } => req(
+                        "POST",
+                        format!(
+                            "/items/{collection}/{id}/publish{}",
+                            expected_query(*expected_draft_version)
+                        ),
+                        None,
+                    ),
                     WorkflowOp::Unpublish { archive } => req(
                         "POST",
                         format!(
@@ -344,8 +425,13 @@ impl Parity {
     pub fn graphql_request(&self, op: &LogicalOp) -> GraphqlRequest {
         let sel = |fields: &[String]| fields.join(" ");
         match op {
-            LogicalOp::List(l) => {
+            LogicalOp::List(l) | LogicalOp::ListDraft(l) => {
                 let n = self.n(&l.collection);
+                let version = if matches!(op, LogicalOp::ListDraft(_)) {
+                    ", version: DRAFT"
+                } else {
+                    ""
+                };
                 let mut vars = Map::new();
                 if let Some(f) = &l.filter {
                     vars.insert("filter".into(), f.clone());
@@ -368,7 +454,7 @@ impl Parity {
                     vars.insert("offset".into(), json!(v));
                 }
                 let query = format!(
-                    "query($filter: {f}, $sort: [{s}!], $limit: Int, $offset: Int) {{ {list}(filter: $filter, sort: $sort, limit: $limit, offset: $offset) {{ items {{ {fields} }}{count} }} }}",
+                    "query($filter: {f}, $sort: [{s}!], $limit: Int, $offset: Int) {{ {list}(filter: $filter, sort: $sort, limit: $limit, offset: $offset{version}) {{ items {{ {fields} }}{count} }} }}",
                     f = n.filter,
                     s = n.sort,
                     list = n.list,
@@ -395,6 +481,59 @@ impl Parity {
                     variables: json!({ "id": id }),
                 }
             }
+            LogicalOp::GetDraft {
+                collection,
+                id,
+                fields,
+            } => {
+                let n = self.n(collection);
+                GraphqlRequest {
+                    query: format!(
+                        "query($id: UUID!) {{ {}(id: $id, version: DRAFT) {{ {} }} }}",
+                        n.get,
+                        sel(fields)
+                    ),
+                    variables: json!({ "id": id }),
+                }
+            }
+            LogicalOp::UpdateExpect {
+                collection,
+                id,
+                fields,
+                data,
+                expected_draft_version,
+            } => {
+                let n = self.n(collection);
+                GraphqlRequest {
+                    query: format!(
+                        "mutation($id: UUID!, $data: {}!, $expected: BigInt) {{ {}(id: $id, data: $data, expected_draft_version: $expected) {{ {} }} }}",
+                        n.update_input,
+                        n.update,
+                        sel(fields)
+                    ),
+                    variables: json!({ "id": id, "data": data, "expected": expected_draft_version }),
+                }
+            }
+            LogicalOp::DraftInfo { collection, id } => GraphqlRequest {
+                query: format!(
+                    "query($id: UUID!) {{ {}(id: $id) {{ id version created_at updated_at created_by updated_by changed_fields }} }}",
+                    self.draft_root(collection)
+                ),
+                variables: json!({ "id": id }),
+            },
+            LogicalOp::DiscardDraft {
+                collection,
+                id,
+                fields,
+                expected_draft_version,
+            } => GraphqlRequest {
+                query: format!(
+                    "mutation($id: UUID!, $expected: BigInt) {{ {}(id: $id, expected_draft_version: $expected) {{ {} }} }}",
+                    self.discard_root(collection),
+                    sel(fields)
+                ),
+                variables: json!({ "id": id, "expected": expected_draft_version }),
+            },
             LogicalOp::Create {
                 collection,
                 fields,
@@ -491,7 +630,13 @@ impl Parity {
             } => {
                 let root = self.workflow_root(collection, step);
                 let (decl, args, vars) = match step {
-                    WorkflowOp::Publish => (String::new(), String::new(), json!({ "id": id })),
+                    WorkflowOp::Publish {
+                        expected_draft_version,
+                    } => (
+                        ", $expected: BigInt".to_string(),
+                        ", expected_draft_version: $expected".to_string(),
+                        json!({ "id": id, "expected": expected_draft_version }),
+                    ),
                     WorkflowOp::Unpublish { archive } => (
                         ", $archive: Boolean".to_string(),
                         ", archive: $archive".to_string(),
@@ -530,7 +675,7 @@ impl Parity {
     fn workflow_root(&self, collection: &str, step: &WorkflowOp) -> String {
         let w = self.n(collection).workflow.as_ref();
         match step {
-            WorkflowOp::Publish => {
+            WorkflowOp::Publish { .. } => {
                 w.map_or_else(|| format!("publish_{collection}"), |w| w.publish.clone())
             }
             WorkflowOp::Unpublish { .. } => w.map_or_else(
@@ -543,6 +688,20 @@ impl Parity {
         }
     }
 
+    fn draft_root(&self, collection: &str) -> String {
+        self.n(collection)
+            .workflow
+            .as_ref()
+            .map_or_else(|| format!("{collection}_draft"), |w| w.draft.clone())
+    }
+
+    fn discard_root(&self, collection: &str) -> String {
+        self.n(collection).workflow.as_ref().map_or_else(
+            || format!("discard_draft_{collection}"),
+            |w| w.discard.clone(),
+        )
+    }
+
     // ---------------------------------------------------- normalisation
 
     /// Normalise a REST reply for `op`.
@@ -553,7 +712,10 @@ impl Parity {
                 .unwrap_or("<no error code>")
                 .to_string();
             // A missing / invisible item is `null` in GraphQL.
-            if matches!(op, LogicalOp::Get { .. }) && reply.status == 404 && code == "not_found" {
+            if matches!(op, LogicalOp::Get { .. } | LogicalOp::GetDraft { .. })
+                && reply.status == 404
+                && code == "not_found"
+            {
                 return Outcome::Ok {
                     data: Json::Null,
                     total_count: None,
@@ -575,11 +737,17 @@ impl Parity {
         };
         let data = &reply.body["data"];
         let (data, total_count) = match op {
-            LogicalOp::List(_) | LogicalOp::Get { .. } => {
+            LogicalOp::List(_)
+            | LogicalOp::Get { .. }
+            | LogicalOp::ListDraft(_)
+            | LogicalOp::GetDraft { .. }
+            | LogicalOp::DraftInfo { .. } => {
                 (data.clone(), reply.body["meta"]["total_count"].as_u64())
             }
             LogicalOp::Create { fields, .. }
             | LogicalOp::Update { fields, .. }
+            | LogicalOp::UpdateExpect { fields, .. }
+            | LogicalOp::DiscardDraft { fields, .. }
             | LogicalOp::Workflow { fields, .. } => (project(data, fields), None),
             LogicalOp::CreateMany { fields, .. } | LogicalOp::UpdateMany { fields, .. } => (
                 Json::Array(
@@ -610,11 +778,20 @@ impl Parity {
         }
         let d = &body["data"];
         let (data, total_count) = match op {
-            LogicalOp::List(l) => {
+            LogicalOp::List(l) | LogicalOp::ListDraft(l) => {
                 let page = &d[&self.n(&l.collection).list];
                 (page["items"].clone(), page["total_count"].as_u64())
             }
-            LogicalOp::Get { collection, .. } => (d[&self.n(collection).get].clone(), None),
+            LogicalOp::Get { collection, .. } | LogicalOp::GetDraft { collection, .. } => {
+                (d[&self.n(collection).get].clone(), None)
+            }
+            LogicalOp::UpdateExpect { collection, .. } => {
+                (d[&self.n(collection).update].clone(), None)
+            }
+            LogicalOp::DraftInfo { collection, .. } => (d[&self.draft_root(collection)].clone(), None),
+            LogicalOp::DiscardDraft { collection, .. } => {
+                (d[&self.discard_root(collection)].clone(), None)
+            }
             LogicalOp::Create { collection, .. } => (d[&self.n(collection).create].clone(), None),
             LogicalOp::CreateMany { collection, .. } => {
                 (d[&self.n(collection).create_many].clone(), None)
@@ -695,6 +872,12 @@ fn target_value(t: &BulkTarget) -> Json {
 
 fn target_json(t: &BulkTarget) -> Json {
     json!({ target_key(t): target_value(t) })
+}
+
+fn expected_query(expected: Option<i64>) -> String {
+    expected
+        .map(|n| format!("?expected_draft_version={n}"))
+        .unwrap_or_default()
 }
 
 /// Percent-encode a query-string component.

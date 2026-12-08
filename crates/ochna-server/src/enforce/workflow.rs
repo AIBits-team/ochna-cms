@@ -12,14 +12,13 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use ochna_schema::workflow::{
     ARCHIVED, DRAFT, PUBLISH_AT, PUBLISHED, PUBLISHED_AT, STATUS, UNPUBLISH_AT,
 };
-use serde_json::Map;
 
-use super::*;
+use super::{versions::{Step, Transition, is_versioned, transition}, *};
 
 /// The activity action recorded for a step.
 fn activity_of(op: &WorkflowOp) -> &'static str {
     match op {
-        WorkflowOp::Publish => ochna_audit::actions::ITEM_PUBLISH,
+        WorkflowOp::Publish { .. } => ochna_audit::actions::ITEM_PUBLISH,
         WorkflowOp::Unpublish { .. } => ochna_audit::actions::ITEM_UNPUBLISH,
         WorkflowOp::Schedule { .. } => ochna_audit::actions::ITEM_SCHEDULE,
     }
@@ -41,7 +40,7 @@ impl ScheduleRun {
 /// Most items one scheduler transaction claims.
 pub const MAX_SCHEDULE_BATCH: u32 = 1000;
 
-fn not_enabled(collection: &str) -> ApiError {
+pub(super) fn not_enabled(collection: &str) -> ApiError {
     ApiError::http(
         StatusCode::UNPROCESSABLE_ENTITY,
         "workflow_not_enabled",
@@ -116,7 +115,7 @@ impl Enforcer {
         op: &WorkflowOp,
         direct: bool,
     ) -> Result<Ctx, ApiError> {
-        let mut cx = self.prepare_with(snapshot, who, collection, Action::Publish)?;
+        let cx = self.prepare_with(snapshot, who, collection, Action::Publish)?;
         let def = cx
             .snapshot
             .collection(collection)
@@ -148,9 +147,14 @@ impl Enforcer {
                 ),
             ));
         }
-        // Rows the step would not change stay untouched (and are not logged).
+        Ok(cx)
+    }
+
+    /// For flex collections (which have no draft versions): rows the step
+    /// would not change stay untouched, and so are not logged.
+    fn with_precondition(cx: &mut Ctx, op: &WorkflowOp) -> Result<(), ApiError> {
         let precondition = match op {
-            WorkflowOp::Publish => Some(json!({ (STATUS): { "_neq": PUBLISHED } })),
+            WorkflowOp::Publish { .. } => Some(json!({ (STATUS): { "_neq": PUBLISHED } })),
             WorkflowOp::Unpublish { .. } => Some(json!({ (STATUS): PUBLISHED })),
             WorkflowOp::Schedule { .. } => None,
         };
@@ -161,10 +165,10 @@ impl Enforcer {
                 None => p,
             });
         }
-        if matches!(op, WorkflowOp::Publish) {
+        if matches!(op, WorkflowOp::Publish { .. }) {
             cx.scope.presets.insert(PUBLISHED_AT.into(), json!("$NOW"));
         }
-        Ok(cx)
+        Ok(())
     }
 
     /// Publish, unpublish or schedule the items `target` selects, as `who`.
@@ -177,8 +181,24 @@ impl Enforcer {
         target: Target,
         op: WorkflowOp,
     ) -> Result<Vec<Record>, ApiError> {
-        let cx = self.prepare_workflow(self.schema.snapshot(), who, collection, &op, true)?;
+        let mut cx = self.prepare_workflow(self.schema.snapshot(), who, collection, &op, true)?;
         let mut tx = cx.backend.begin().await?;
+        // Typed collections: publishing applies a pending draft version,
+        // unpublishing folds it in (ADR-017).
+        if !matches!(op, WorkflowOp::Schedule { .. }) && is_versioned(&cx, collection) {
+            let mut rows = self
+                .workflow_versioned(&mut tx, &cx, who, collection, &target, &op, None)
+                .await?;
+            if rows.is_empty()
+                && let Target::Id(id) = target
+            {
+                // Idempotence: nothing changed, show the item.
+                rows = current_row(&mut tx, &cx, collection, id).await?;
+            }
+            tx.commit().await.map_err(db_error)?;
+            return Ok(rows);
+        }
+        Self::with_precondition(&mut cx, &op)?;
         let applied = apply(&mut tx, &cx, who, collection, target.clone(), &op).await?;
         let mut rows = applied.rows.clone();
         if let Some(w) = applied.write(who, collection, None, None, &op) {
@@ -219,7 +239,7 @@ impl Enforcer {
         op: WorkflowOp,
         change_set: Option<Uuid>,
     ) -> Result<Vec<Record>, ApiError> {
-        let cx = self.prepare_workflow(snapshot, who, collection, &op, false)?;
+        let mut cx = self.prepare_workflow(snapshot, who, collection, &op, false)?;
         if matches!(cx.backend, Backend::Flex(_)) {
             return Err(ApiError::http(
                 StatusCode::NOT_IMPLEMENTED,
@@ -229,6 +249,12 @@ impl Enforcer {
                 ),
             ));
         }
+        if !matches!(op, WorkflowOp::Schedule { .. }) {
+            return self
+                .workflow_versioned(conn, &cx, who, collection, &target, &op, change_set)
+                .await;
+        }
+        Self::with_precondition(&mut cx, &op)?;
         let applied = apply(&mut *conn, &cx, who, collection, target, &op).await?;
         if let Some(w) = applied.write(who, collection, change_set, None, &op) {
             record_items(&self.audit, &mut *conn, w).await?;
@@ -292,89 +318,67 @@ impl Enforcer {
         let def = snapshot
             .collection(collection)
             .ok_or_else(|| ApiError::internal("scheduled collection vanished"))?;
-        let (status, due) = if publish {
-            (DRAFT, PUBLISH_AT)
-        } else {
-            (PUBLISHED, UNPUBLISH_AT)
-        };
         let quote = ochna_schema::ident::quote_ident;
         // Identifiers come from the validated registry, values are bound.
-        let sql = format!(
-            "SELECT \"id\" FROM {t} WHERE {s} = $1 AND {d} <= $2::timestamptz \
-             ORDER BY {d}, \"id\" LIMIT $3 FOR UPDATE SKIP LOCKED",
-            t = quote(&def.table_name()),
-            s = quote(STATUS),
-            d = quote(due),
-        );
+        // Publishing claims drafts that are due and published items whose
+        // pending draft version is due (ADR-017); unpublishing claims
+        // published items.
+        let sql = if publish {
+            format!(
+                "SELECT t.\"id\" FROM {t} t WHERE t.{d} <= $2::timestamptz AND \
+                 (t.{s} = $1 OR (t.{s} = '{published}' AND EXISTS ( \
+                    SELECT 1 FROM ochna_item_drafts v \
+                    WHERE v.collection = $4 AND v.item_key = t.\"id\"))) \
+                 ORDER BY t.{d}, t.\"id\" LIMIT $3 FOR UPDATE OF t SKIP LOCKED",
+                t = quote(&def.table_name()),
+                s = quote(STATUS),
+                d = quote(PUBLISH_AT),
+                published = PUBLISHED,
+            )
+        } else {
+            format!(
+                "SELECT t.\"id\" FROM {t} t WHERE t.{s} = $1 AND t.{d} <= $2::timestamptz AND $4::text IS NOT NULL \
+                 ORDER BY t.{d}, t.\"id\" LIMIT $3 FOR UPDATE OF t SKIP LOCKED",
+                t = quote(&def.table_name()),
+                s = quote(STATUS),
+                d = quote(UNPUBLISH_AT),
+            )
+        };
+        let status = if publish { DRAFT } else { PUBLISHED };
         let mut tx = self.schema.pool().begin().await.map_err(db_error)?;
         let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(status)
             .bind(as_of.to_rfc3339_opts(SecondsFormat::Micros, true))
             .bind(i64::from(batch))
+            .bind(collection)
             .fetch_all(&mut *tx)
             .await
             .map_err(db_error)?;
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut patch = Map::new();
-        let mut scope = Scope::unrestricted();
-        if publish {
-            patch.insert(STATUS.into(), json!(PUBLISHED));
-            patch.insert(PUBLISH_AT.into(), Value::Null);
-            scope.presets.insert(PUBLISHED_AT.into(), json!("$NOW"));
-        } else {
-            patch.insert(STATUS.into(), json!(DRAFT));
-            patch.insert(UNPUBLISH_AT.into(), Value::Null);
-        }
         let mut vars = VarContext::anonymous();
         vars.now = as_of;
-        let touched: Vec<String> = patch
-            .keys()
-            .cloned()
-            .chain(scope.presets.keys().cloned())
-            .collect();
-        let out = ochna_query::execute_in(
-            &mut tx,
-            snapshot,
-            Operation::Update(UpdateOp {
-                collection: collection.to_string(),
-                target: Target::Ids(ids.clone()),
-                patch,
-            }),
-            scope,
-            vars.clone(),
-        )
-        .await
-        .map_err(ApiError::Query)?;
-        let changed = row_ids(&out.rows)?;
-        let backend = Backend::Typed(self.schema.pool().clone());
-        let full = full_rows(&backend, &mut tx, snapshot, &vars, collection, &changed)
-            .await
-            .map_err(ApiError::Query)?;
         let who = Accountability::anonymous();
-        record_items(
-            &self.audit,
-            &mut tx,
-            ItemWrite {
-                who: &who,
-                collection,
-                action: Action::Update,
-                ids: &changed,
-                touched,
-                full,
-                change_set: None,
-                actor: Some(Actor::system()),
-                workflow: Some(if publish {
-                    ochna_audit::actions::ITEM_PUBLISH
-                } else {
-                    ochna_audit::actions::ITEM_UNPUBLISH
-                }),
-            },
-        )
-        .await?;
+        let backend = Backend::Typed(self.schema.pool().clone());
+        let t = Transition {
+            snapshot,
+            backend: &backend,
+            audit: &self.audit,
+            scope: Scope::unrestricted(),
+            vars,
+            who: &who,
+            actor: Some(Actor::system()),
+            change_set: None,
+        };
+        let step = if publish {
+            Step::Publish
+        } else {
+            Step::Unpublish { archive: false }
+        };
+        let rows = transition(&mut tx, &t, collection, &ids, step, None).await?;
         tx.commit().await.map_err(db_error)?;
-        Ok(changed.len() as u64)
+        Ok(rows.len() as u64)
     }
 }
 
@@ -409,6 +413,8 @@ impl Applied {
             change_set,
             actor,
             workflow: Some(activity_of(op)),
+            before: HashMap::new(),
+            extra: HashMap::new(),
         })
     }
 }
@@ -463,8 +469,15 @@ async fn apply(
     .await
     .map_err(|e| map_query(who, e))?;
     if matches!(op, WorkflowOp::Schedule { .. }) {
-        for row in full.values() {
-            check_schedule(row)?;
+        // Only typed collections are scheduled (checked by the caller).
+        let drafts = ochna_audit::versions::get_drafts(conn, collection, &ids)
+            .await
+            .map_err(crate::audit::audit_error)?;
+        for (key, row) in &full {
+            let has_draft = Uuid::parse_str(key)
+                .ok()
+                .is_some_and(|id| drafts.contains_key(&id));
+            check_schedule(row, has_draft)?;
         }
     }
     Ok(Applied {
@@ -479,7 +492,7 @@ async fn apply(
 fn patch_of(op: &WorkflowOp) -> Result<Record, ApiError> {
     let mut patch = Record::new();
     match op {
-        WorkflowOp::Publish => {
+        WorkflowOp::Publish { .. } => {
             patch.insert(STATUS.into(), json!(PUBLISHED));
             // A pending schedule is consumed by publishing now.
             patch.insert(PUBLISH_AT.into(), Value::Null);
@@ -540,7 +553,7 @@ fn parse_future(field: &str, raw: &str) -> Result<DateTime<Utc>, ApiError> {
 
 /// What a schedule has to satisfy once the row is written: consistent with
 /// the item's status and ordered.
-fn check_schedule(row: &Record) -> Result<(), ApiError> {
+fn check_schedule(row: &Record, has_draft: bool) -> Result<(), ApiError> {
     let status = row.get(STATUS).and_then(Value::as_str);
     let at = |f: &str| {
         row.get(f)
@@ -548,11 +561,13 @@ fn check_schedule(row: &Record) -> Result<(), ApiError> {
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
     };
     let (publish_at, unpublish_at) = (at(PUBLISH_AT), at(UNPUBLISH_AT));
-    if publish_at.is_some() && status == Some(PUBLISHED) {
+    // A published item has something to publish only while it has a
+    // pending draft version (ADR-017).
+    if publish_at.is_some() && status == Some(PUBLISHED) && !has_draft {
         return Err(ApiError::http(
             StatusCode::CONFLICT,
             "invalid_state",
-            "an item that is already published cannot be scheduled for publication",
+            "an item that is already published has nothing to publish: save a draft version of it first (update it), or schedule only its unpublish_at",
         ));
     }
     if let (Some(p), Some(u)) = (publish_at, unpublish_at)

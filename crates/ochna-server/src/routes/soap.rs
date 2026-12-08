@@ -148,7 +148,12 @@ async fn run(
     // Permission first, like REST: what a caller may not touch must not be
     // distinguishable from what does not exist, and malformed input to a
     // collection the caller cannot reach must not reveal its fields.
-    if let Err(e) = enforcer.authorize(who, collection, action_of(verb.access())) {
+    let allowed = match verb.access() {
+        // Pending draft versions are for those who may update or publish.
+        Access::Draft => enforcer.authorize_editor(who, collection),
+        a => enforcer.authorize(who, collection, action_of(a)),
+    };
+    if let Err(e) = allowed {
         return Err(api_fault(e).await);
     }
     let snapshot = st.schema.snapshot();
@@ -170,6 +175,8 @@ fn action_of(a: Access) -> Action {
         Access::Update => Action::Update,
         Access::Delete => Action::Delete,
         Access::Publish => Action::Publish,
+        // never asked for directly: `run` checks update-or-publish itself
+        Access::Draft => Action::Update,
     }
 }
 
@@ -191,6 +198,7 @@ async fn execute(enforcer: &Enforcer, who: &Accountability, call: Call) -> Resul
                     limit,
                     offset,
                     total_count,
+                    version,
                 },
         } => {
             let out = enforcer
@@ -204,6 +212,7 @@ async fn execute(enforcer: &Enforcer, who: &Accountability, call: Call) -> Resul
                         limit,
                         offset,
                         total_count,
+                        version,
                     },
                 )
                 .await?;
@@ -216,17 +225,47 @@ async fn execute(enforcer: &Enforcer, who: &Accountability, call: Call) -> Resul
             collection,
             id,
             fields,
-        } => rows(vec![enforcer.get(who, &collection, id, fields).await?]),
+            version,
+        } => rows(vec![
+            enforcer
+                .get_version(who, &collection, id, fields, version)
+                .await?,
+        ]),
+        Call::Draft { collection, id } => {
+            Reply::Draft(enforcer.draft_info(who, &collection, id).await?)
+        }
+        Call::Discard {
+            collection,
+            id,
+            expected_draft_version,
+        } => rows(vec![
+            enforcer
+                .discard_draft(who, &collection, id, expected_draft_version)
+                .await?,
+        ]),
         Call::Create { collection, items } => rows(enforcer.create(who, &collection, items).await?),
         Call::Update {
             collection,
             id,
             patch,
+            expected_draft_version,
         } => {
             let updated = enforcer
-                .update(who, &collection, Target::Id(id), patch)
+                .update_with(
+                    who,
+                    &collection,
+                    Target::Id(id),
+                    patch,
+                    expected_draft_version,
+                )
                 .await?;
-            rows(vec![updated.into_iter().next().ok_or_else(not_found_item)?])
+            rows(vec![
+                updated
+                    .rows
+                    .into_iter()
+                    .next()
+                    .ok_or_else(not_found_item)?,
+            ])
         }
         Call::Delete { collection, id } => {
             let gone = enforcer.delete(who, &collection, Target::Id(id)).await?;

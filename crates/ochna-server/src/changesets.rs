@@ -54,7 +54,9 @@ impl ItemGate for Enforcer {
             let op = if unpublish {
                 WorkflowOp::Unpublish { archive: false }
             } else {
-                WorkflowOp::Publish
+                WorkflowOp::Publish {
+                    expected_draft_version: None,
+                }
             };
             return match self
                 .workflow_in(

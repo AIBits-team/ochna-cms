@@ -7,6 +7,7 @@
 //!   data commit or roll back together.
 //! * [`AuditService::list_activity`], [`AuditService::list_revisions`],
 //!   [`AuditService::get_revision`]: read it back.
+//! * [`versions`]: pending draft versions of published items (ADR-017).
 //! * [`Actor`]: who acted, independent of `ochna-auth`'s request types.
 //!
 //! The crate never decides permissions: callers (the server's routes) do.
@@ -16,6 +17,7 @@ mod error;
 mod migrate;
 mod model;
 mod service;
+pub mod versions;
 
 pub use delta::{delta, pick};
 pub use error::{AuditError, Result};

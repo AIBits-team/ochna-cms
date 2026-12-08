@@ -357,3 +357,90 @@ async fn relations_survive_the_promotion_of_either_side() {
     }
     env.cleanup().await;
 }
+
+/// Workflow visibility of the *related* collection: a reader sees only
+/// published authors through `expand` and GraphQL, whichever store holds them;
+/// an editor (who may create) sees drafts too.
+#[tokio::test(flavor = "multi_thread")]
+async fn related_items_respect_the_workflow_visibility_of_their_collection() {
+    for (a, p) in [
+        ("typed", "typed"),
+        ("flex", "typed"),
+        ("typed", "flex"),
+        ("flex", "flex"),
+    ] {
+        let env = Env::with_flex().await;
+        let (s, b) = env
+            .admin
+            .post(
+                "/schema/collections",
+                json!({"name": "author", "mode": a, "workflow": "draft_publish",
+                       "fields": [{"name": "name", "type": "string"}]}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{a}/{p}: {b}");
+        make(
+            &env,
+            "post",
+            p,
+            json!([{"name": "title", "type": "string"}, {"name": "author_id", "type": "uuid"}]),
+        )
+        .await;
+        let live = add(&env, "author", json!({"name": "Live"})).await;
+        let draft = add(&env, "author", json!({"name": "Draft"})).await;
+        let (s, b) = env
+            .admin
+            .post(&format!("/items/author/{live}/publish"), json!({}))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{a}/{p}: {b}");
+        add(&env, "post", json!({"title": "a", "author_id": live})).await;
+        add(&env, "post", json!({"title": "b", "author_id": draft})).await;
+
+        let reader = env.role("reader").await;
+        env.permissions(
+            &reader,
+            json!([{"collection": "post", "action": "read"},
+                   {"collection": "author", "action": "read"}]),
+        )
+        .await;
+        let (_, rc) = env.user("reader", Some(&reader)).await;
+        let (s, b) = rc.get("/items/post?expand=author&sort=title").await;
+        assert_eq!(s, StatusCode::OK, "{a}/{p}: {b}");
+        assert_eq!(b["data"][0]["author"]["name"], "Live", "{a}/{p}: {b}");
+        assert_eq!(
+            b["data"][1]["author"],
+            Value::Null,
+            "{a}/{p}: a draft author is invisible to a reader: {b}"
+        );
+        let g = gql(
+            &rc,
+            "{ post_list(sort: [{field: title}]) { items { title author { name } } } }",
+        )
+        .await;
+        assert_eq!(
+            g["data"]["post_list"]["items"][0]["author"]["name"], "Live",
+            "{a}/{p}: {g}"
+        );
+        assert_eq!(
+            g["data"]["post_list"]["items"][1]["author"],
+            Value::Null,
+            "{a}/{p}: {g}"
+        );
+        // the reverse direction: the author's posts are not workflow-gated
+        let g = gql(
+            &rc,
+            "{ author_list { items { name post_by_author_id { total_count } } } }",
+        )
+        .await;
+        assert_eq!(
+            g["data"]["author_list"]["items"].as_array().unwrap().len(),
+            1,
+            "{a}/{p}: reader sees one author: {g}"
+        );
+
+        // the admin sees both
+        let (_, b) = env.admin.get("/items/post?expand=author&sort=title").await;
+        assert_eq!(b["data"][1]["author"]["name"], "Draft", "{a}/{p}: {b}");
+        env.cleanup().await;
+    }
+}

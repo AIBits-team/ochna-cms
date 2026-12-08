@@ -642,6 +642,66 @@ mod tests {
     }
 
     #[test]
+    fn a_new_workflow_collection_is_instant_and_gets_a_status_index() {
+        let new = coll(vec![FieldDef::new("title", FieldType::String)]).with_workflow();
+        let plan = diff(None, Some(&new)).unwrap();
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("create_table", OpClass::Instant),
+                ("add_index", OpClass::Instant)
+            ]
+        );
+        assert!(!plan.requires_confirmation());
+    }
+
+    #[test]
+    fn enabling_the_workflow_keeps_existing_items_published_and_indexes_by_rewrite() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String)]);
+        let new = old.clone().with_workflow();
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        // four metadata-only columns, the default switch, and a scan for the index
+        assert_eq!(
+            classes(&plan),
+            vec![
+                ("add_column", OpClass::Instant),
+                ("add_column", OpClass::Instant),
+                ("add_column", OpClass::Instant),
+                ("add_column", OpClass::Instant),
+                ("set_default", OpClass::Instant),
+                ("add_index", OpClass::Rewrite),
+            ]
+        );
+        assert!(plan.requires_confirmation(), "the index scan is a rewrite");
+        // the status column is added with the default `published` (so old
+        // rows are published) and then switched to `draft` for new rows
+        let added = plan.operations.iter().find_map(|o| match &o.operation {
+            Operation::AddColumn { field, .. } if field.name == workflow::STATUS => {
+                Some(field.default.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(added, Some(Some(Value::String("published".into()))));
+        let switched = plan.operations.iter().find_map(|o| match &o.operation {
+            Operation::SetDefault { default, .. } => Some(default.clone()),
+            _ => None,
+        });
+        assert_eq!(switched, Some(Some(Value::String("draft".into()))));
+    }
+
+    #[test]
+    fn disabling_the_workflow_drops_its_columns_destructively() {
+        let old = coll(vec![FieldDef::new("title", FieldType::String)]).with_workflow();
+        let mut new = old.clone();
+        new.workflow = crate::model::WorkflowMode::None;
+        new.fields.retain(|f| !workflow::is_managed(&f.name));
+        let plan = diff(Some(&old), Some(&new)).unwrap();
+        assert!(plan.operations.iter().all(|o| o.operation.kind() == "drop_column"));
+        assert_eq!(plan.class(), OpClass::Destructive);
+        assert!(plan.requires_confirmation());
+    }
+
+    #[test]
     fn drop_table_is_destructive() {
         let old = coll(vec![]);
         let plan = diff(Some(&old), None).unwrap();

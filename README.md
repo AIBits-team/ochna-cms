@@ -23,6 +23,9 @@ production, and no releases exist yet.
 - **Authentication and permissions.** Email/password login with rotating refresh tokens,
   API tokens, login throttling, roles, and per-collection permissions with field allow-lists,
   row filters, validation and presets. A **Public** role governs anonymous access.
+- **Content workflow.** Opt-in draft / published / archived status per collection, drafts hidden from read-only callers,
+  a `publish` permission and scheduled publish and unpublish, the same in REST, GraphQL and SOAP
+  ([docs/content-workflow.md](docs/content-workflow.md)).
 - **Admin UI.** Content browser and editor, collection builder with plan review, roles and
   permission matrix, users and API tokens, plus a mock mode that needs no server.
 - **Omnichannel publishing.** Publish one approved, scheduled post to Telegram, a Facebook Page and Mastodon
@@ -33,8 +36,7 @@ production, and no releases exist yet.
 - **Local tooling.** docker compose for PostgreSQL, a no-Docker PostgreSQL script, `just`
   recipes, a server container image, and CI with PostgreSQL 16.
 
-Not built yet: GraphQL/SOAP, hybrid collections and promotion of Flex to typed storage, relations, file storage, publishing
-workflows, plugins, serving the admin from the server binary, and release packaging. See the
+Not built yet: GraphQL/SOAP, hybrid collections and promotion of Flex to typed storage, relations, file storage, omni-channel publishing, plugins, serving the admin from the server binary, and release packaging. See the
 [roadmap](docs/roadmap.md) for the plan and the current state.
 
 ## Quickstart

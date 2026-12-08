@@ -123,7 +123,8 @@ Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-pha
 | [003](adr/003-operation-ir-and-protocol-adapters.md) Operation IR | Every protocol converts to one IR; one enforcement point. | IR, enforcement point and the REST, GraphQL (`POST /graphql`, [ADR-006](adr/006-graphql-adapter.md)) and SOAP ([ADR-007](adr/007-soap-adapter.md)) adapters are implemented. |
 | [004](adr/004-single-binary-service-roles.md) One binary, service roles | All-in-one by default; split deployment later behind a gateway, with NATS. | One all-in-one process. No role selection, gateway or bus. |
 | [005](adr/005-svelte-spa-admin.md) Svelte SPA admin | Static Svelte 5 + SvelteKit SPA embedded in the binary. | The SPA exists and works against the real API (and an in-memory mock). It is **not** embedded or served by the binary; it is a separate static site. |
-| [012](adr/012-change-sets.md) Change sets | Agent writes are planned, decided by autonomy level, applied in one transaction with the author's scope, and undoable. | Implemented (`ochna-changeset`, `/change-sets`). Permission and publish operations are planned but cannot be applied yet. Agent authors, autonomy from agent accounts and activity logging wired in (ADR-012 amendment). |
+| [012](adr/012-change-sets.md) Change sets | Agent writes are planned, decided by autonomy level, applied in one transaction with the author's scope, and undoable. | Implemented (`ochna-changeset`, `/change-sets`). Permission operations are planned but cannot be applied yet; publish operations apply on collections with a content workflow. Agent authors, autonomy from agent accounts and activity logging wired in (ADR-012 amendment). |
+| [013](adr/013-content-workflow.md) Content workflow | Opt-in draft/publish status per collection, drafts hidden by one filter in the enforcement point, a `publish` permission, scheduled publishing claimed with `SKIP LOCKED`. | Implemented for typed collections and (without scheduling) flex, in REST, GraphQL and SOAP. See [content-workflow.md](content-workflow.md). |
 | [014](adr/014-omni-publishing.md) Omni publishing | Channels, posts and deliveries; claim with `SKIP LOCKED`, idempotency key stored before the call, per-platform handling of a lost answer, AEAD vault. | Implemented (`ochna-omni`, `/omni`), tested against local mocks of the three platforms; not run against the real ones. No admin UI. |
 
 ## Not built yet
@@ -134,6 +135,5 @@ Details: [api-phase0.md](api-phase0.md) (schema API) and [api-phase1.md](api-pha
 - NATS JetStream and Valkey: the compose file can start them (`--profile bus`), but the server
   does not connect to them, and the all-in-one server needs only PostgreSQL.
 - Embedding the admin in the server binary (so that one process serves both the API and the UI).
-- Relations between collections (`501 not_supported`), file storage, content workflows and
-  publishing, plugins. See the [roadmap](roadmap.md).
+- Relations between collections (`501 not_supported`), file storage, omni-channel publishing, content versions of published items, plugins. See the [roadmap](roadmap.md).
 - TLS termination in the server (use a reverse proxy). TLS to PostgreSQL works (rustls, system certificate store).

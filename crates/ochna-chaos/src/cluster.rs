@@ -43,9 +43,15 @@ impl Cluster {
             ("DATABASE_URL".to_string(), main_url.to_string()),
             ("OCHNA_FLEX_DATABASE_URL".to_string(), flex_url.to_string()),
             ("OCHNA_JWT_SECRET".to_string(), JWT_SECRET.to_string()),
-            ("OCHNA_ACCESS_TOKEN_TTL_SECS".to_string(), "86400".to_string()),
+            (
+                "OCHNA_ACCESS_TOKEN_TTL_SECS".to_string(),
+                "86400".to_string(),
+            ),
             ("OCHNA_ADMIN_EMAIL".to_string(), ADMIN_EMAIL.to_string()),
-            ("OCHNA_ADMIN_PASSWORD".to_string(), ADMIN_PASSWORD.to_string()),
+            (
+                "OCHNA_ADMIN_PASSWORD".to_string(),
+                ADMIN_PASSWORD.to_string(),
+            ),
             ("OCHNA_DB_MAX_CONNECTIONS".to_string(), "8".to_string()),
             ("OCHNA_FLEX_DB_MAX_CONNECTIONS".to_string(), "8".to_string()),
             ("RUST_LOG".to_string(), "info,sqlx=warn".to_string()),
@@ -168,7 +174,10 @@ impl Cluster {
                 && let Ok(Some(status)) = c.try_wait()
             {
                 self.nodes[idx].child = None;
-                return Err(format!("{} exited during startup: {status}", self.nodes[idx].id));
+                return Err(format!(
+                    "{} exited during startup: {status}",
+                    self.nodes[idx].id
+                ));
             }
             if ready_status(self.nodes[idx].addr).await == Some(200) {
                 return Ok(t.elapsed());
@@ -222,7 +231,14 @@ pub async fn login(addrs: &[SocketAddr], via: usize) -> Result<Api, String> {
     let probe = Api::new(addrs.to_vec(), String::new(), Duration::from_secs(60));
     let body = serde_json::json!({ "email": ADMIN_EMAIL, "password": ADMIN_PASSWORD });
     let r = probe
-        .raw(via, "POST", "/auth/login", Some(&body), false, Duration::from_secs(60))
+        .raw(
+            via,
+            "POST",
+            "/auth/login",
+            Some(&body),
+            false,
+            Duration::from_secs(60),
+        )
         .await
         .map_err(|e| format!("login: {e}"))?;
     let token = r.json()["data"]["access_token"]

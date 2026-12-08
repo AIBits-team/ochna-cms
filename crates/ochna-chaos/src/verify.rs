@@ -85,7 +85,9 @@ pub async fn registry_vs_physical(url: &str) -> Result<Vec<String>, String> {
     let mut diffs = Vec::new();
     for (coll, fields) in &registry {
         match physical.get(coll) {
-            None => diffs.push(format!("registry has '{coll}' but there is no table c_{coll}")),
+            None => diffs.push(format!(
+                "registry has '{coll}' but there is no table c_{coll}"
+            )),
             Some(cols) if cols != fields => diffs.push(format!(
                 "'{coll}': registry fields {fields:?} but table columns {cols:?}"
             )),
@@ -94,7 +96,9 @@ pub async fn registry_vs_physical(url: &str) -> Result<Vec<String>, String> {
     }
     for coll in physical.keys() {
         if !registry.contains_key(coll) {
-            diffs.push(format!("table c_{coll} exists but the registry does not know '{coll}'"));
+            diffs.push(format!(
+                "table c_{coll} exists but the registry does not know '{coll}'"
+            ));
         }
     }
     Ok(diffs)
@@ -133,7 +137,10 @@ fn normalise(collections: &Value) -> Value {
                 )
             })
             .collect();
-        out.insert(name, serde_json::json!({"mode": c["mode"], "fields": fields}));
+        out.insert(
+            name,
+            serde_json::json!({"mode": c["mode"], "fields": fields}),
+        );
     }
     serde_json::to_value(out).unwrap_or(Value::Null)
 }
@@ -156,12 +163,18 @@ pub async fn converged_now(api: &Api, main_url: &str) -> Result<Converged, Strin
         }
         let (v, cols) = node_schema(api, node).await?;
         if v != db {
-            return Err(format!("node {} serves schema v{v}, the database is at v{db}", node + 1));
+            return Err(format!(
+                "node {} serves schema v{v}, the database is at v{db}",
+                node + 1
+            ));
         }
         match &first {
             None => first = Some((v, cols)),
             Some((_, c0)) if *c0 != cols => {
-                return Err(format!("node {} serves a different content model at v{v}", node + 1));
+                return Err(format!(
+                    "node {} serves a different content model at v{v}",
+                    node + 1
+                ));
             }
             _ => {}
         }
@@ -200,7 +213,10 @@ async fn read_typed(url: &str, coll: &str) -> Result<Vec<ApiRow>, String> {
                 doc: crate::model::Doc {
                     tok: r.try_get("tok").map_err(|e: sqlx::Error| e.to_string())?,
                     n: i64::from(r.try_get::<i32, _>("n").map_err(|e| e.to_string())?),
-                    body: r.try_get::<Option<String>, _>("body").map_err(|e| e.to_string())?.unwrap_or_default(),
+                    body: r
+                        .try_get::<Option<String>, _>("body")
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default(),
                     chk: r.try_get("chk").map_err(|e| e.to_string())?,
                 },
             })
@@ -268,22 +284,41 @@ pub async fn check_ledger(shared: &Shared, main_url: &str) {
             if !r.doc.is_intact() {
                 shared.violation(
                     "corrupt_row",
-                    format!("{coll}/{}: {:?} is not what its token and n produce", r.id, r.doc),
+                    format!(
+                        "{coll}/{}: {:?} is not what its token and n produce",
+                        r.id, r.doc
+                    ),
                 );
             }
         }
         for (tok, rs) in &by_tok {
             if rs.len() > 1 {
-                shared.violation("duplicate_row", format!("{coll}: token {tok} exists {} times", rs.len()));
+                shared.violation(
+                    "duplicate_row",
+                    format!("{coll}: token {tok} exists {} times", rs.len()),
+                );
             }
             if !hist.contains_key(&(coll.to_string(), tok.to_string())) {
-                shared.violation("phantom_row", format!("{coll}/{} (token {tok}) was never written by the load", rs[0].id));
+                shared.violation(
+                    "phantom_row",
+                    format!(
+                        "{coll}/{} (token {tok}) was never written by the load",
+                        rs[0].id
+                    ),
+                );
             }
         }
         for ((c, tok), possible) in hist.iter().filter(|((c, _), _)| c == coll) {
-            let actual: State = by_tok.get(tok.as_str()).and_then(|r| r.first()).map(|r| r.doc.n);
+            let actual: State = by_tok
+                .get(tok.as_str())
+                .and_then(|r| r.first())
+                .map(|r| r.doc.n);
             if !possible.contains(&actual) {
-                let kind = if actual.is_none() { "acked_write_lost" } else { "wrong_state" };
+                let kind = if actual.is_none() {
+                    "acked_write_lost"
+                } else {
+                    "wrong_state"
+                };
                 shared.violation(
                     kind,
                     format!(
@@ -293,7 +328,10 @@ pub async fn check_ledger(shared: &Shared, main_url: &str) {
                 );
             }
         }
-        shared.log(format!("verified {coll}: {} rows in the database", rows.len()));
+        shared.log(format!(
+            "verified {coll}: {} rows in the database",
+            rows.len()
+        ));
     }
 }
 
@@ -313,7 +351,9 @@ pub async fn check_schema_ledger(shared: &Shared, events: &[SchemaEvent], api: &
         match (exists, present) {
             (Tri::Yes, false) => shared.violation(
                 "schema_change_lost",
-                format!("collection '{coll}' was created (acknowledged) but is not in the registry"),
+                format!(
+                    "collection '{coll}' was created (acknowledged) but is not in the registry"
+                ),
             ),
             (Tri::No, true) => shared.violation(
                 "schema_change_lost",
@@ -328,14 +368,20 @@ pub async fn check_schema_ledger(shared: &Shared, events: &[SchemaEvent], api: &
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|f| f.as_str().and_then(|s| s.split(':').next()).map(str::to_string))
+            .filter_map(|f| {
+                f.as_str()
+                    .and_then(|s| s.split(':').next())
+                    .map(str::to_string)
+            })
             .collect();
         for (f, t) in fields {
             let there = have.contains(f);
             match (t, there) {
                 (Tri::Yes, false) => shared.violation(
                     "schema_change_lost",
-                    format!("field '{coll}.{f}' was added (acknowledged) but is not in the registry"),
+                    format!(
+                        "field '{coll}.{f}' was added (acknowledged) but is not in the registry"
+                    ),
                 ),
                 (Tri::No, true) => shared.violation(
                     "schema_change_lost",

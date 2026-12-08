@@ -224,7 +224,15 @@ impl Ctx {
         self.slots.lock()[slot].busy = false;
     }
 
-    fn sample(&self, t_ms: u64, node: usize, coll: &'static str, write: bool, error: bool, started: Instant) {
+    fn sample(
+        &self,
+        t_ms: u64,
+        node: usize,
+        coll: &'static str,
+        write: bool,
+        error: bool,
+        started: Instant,
+    ) {
         self.shared.sample(Sample {
             t_ms,
             node,
@@ -235,10 +243,22 @@ impl Ctx {
         });
     }
 
-    fn unexpected(&self, what: &str, coll: &str, proto: Proto, node: usize, status: u16, code: &str) {
+    fn unexpected(
+        &self,
+        what: &str,
+        coll: &str,
+        proto: Proto,
+        node: usize,
+        status: u16,
+        code: &str,
+    ) {
         self.shared.violation(
             "unexpected_rejection",
-            format!("{what} on {coll} via {} on node {} answered {status} {code}", proto.name(), node + 1),
+            format!(
+                "{what} on {coll} via {} on node {} answered {status} {code}",
+                proto.name(),
+                node + 1
+            ),
         );
     }
 }
@@ -261,8 +281,20 @@ async fn run_job(cx: Arc<Ctx>, job: Job, node: usize, proto: Proto) {
             {
                 cx.unexpected("create", coll, proto, node, *status, code);
             }
-            let id = if let Res::Ok(id) = &r { Some(id.clone()) } else { None };
-            cx.finish_write(slot, Op::Create { n }, outcome_of(&r), r.describe(), proto, node, id);
+            let id = if let Res::Ok(id) = &r {
+                Some(id.clone())
+            } else {
+                None
+            };
+            cx.finish_write(
+                slot,
+                Op::Create { n },
+                outcome_of(&r),
+                r.describe(),
+                proto,
+                node,
+                id,
+            );
         }
         Job::Update { slot, id, n } => {
             let (coll, tok) = {
@@ -275,9 +307,24 @@ async fn run_job(cx: Arc<Ctx>, job: Job, node: usize, proto: Proto) {
             if let Res::Rejected { status, code } = &r
                 && *status < 500
             {
-                cx.unexpected("update of an acknowledged row", coll, proto, node, *status, code);
+                cx.unexpected(
+                    "update of an acknowledged row",
+                    coll,
+                    proto,
+                    node,
+                    *status,
+                    code,
+                );
             }
-            cx.finish_write(slot, Op::Update { n }, outcome_of(&r), r.describe(), proto, node, None);
+            cx.finish_write(
+                slot,
+                Op::Update { n },
+                outcome_of(&r),
+                r.describe(),
+                proto,
+                node,
+                None,
+            );
         }
         Job::Delete { slot, id } => {
             let coll = cx.slots.lock()[slot].coll;
@@ -286,9 +333,24 @@ async fn run_job(cx: Arc<Ctx>, job: Job, node: usize, proto: Proto) {
             if let Res::Rejected { status, code } = &r
                 && *status < 500
             {
-                cx.unexpected("delete of an acknowledged row", coll, proto, node, *status, code);
+                cx.unexpected(
+                    "delete of an acknowledged row",
+                    coll,
+                    proto,
+                    node,
+                    *status,
+                    code,
+                );
             }
-            cx.finish_write(slot, Op::Delete, outcome_of(&r), r.describe(), proto, node, None);
+            cx.finish_write(
+                slot,
+                Op::Delete,
+                outcome_of(&r),
+                r.describe(),
+                proto,
+                node,
+                None,
+            );
         }
         Job::Get { slot, id } => {
             let (coll, tok, possible) = {
@@ -298,7 +360,15 @@ async fn run_job(cx: Arc<Ctx>, job: Job, node: usize, proto: Proto) {
             let r = api.get(node, proto, coll, &id).await;
             cx.sample(t_ms, node, coll, false, r.is_availability_error(), started);
             match &r {
-                Res::Ok(Some(row)) => check_row(&cx, "read", coll, proto, node, row, Some((&tok, &id, &possible))),
+                Res::Ok(Some(row)) => check_row(
+                    &cx,
+                    "read",
+                    coll,
+                    proto,
+                    node,
+                    row,
+                    Some((&tok, &id, &possible)),
+                ),
                 Res::Ok(None) => {
                     if !possible.contains(&None) {
                         cx.shared.violation(
@@ -311,14 +381,23 @@ async fn run_job(cx: Arc<Ctx>, job: Job, node: usize, proto: Proto) {
                         );
                     }
                 }
-                Res::Rejected { status, code } if *status < 500 => {
-                    cx.unexpected("read of an acknowledged row", coll, proto, node, *status, code)
-                }
+                Res::Rejected { status, code } if *status < 500 => cx.unexpected(
+                    "read of an acknowledged row",
+                    coll,
+                    proto,
+                    node,
+                    *status,
+                    code,
+                ),
                 _ => {}
             }
             cx.release(slot);
         }
-        Job::List { coll, limit, offset } => {
+        Job::List {
+            coll,
+            limit,
+            offset,
+        } => {
             let r = api.list(node, proto, coll, limit, offset).await;
             cx.sample(t_ms, node, coll, false, r.is_availability_error(), started);
             match &r {
@@ -329,7 +408,11 @@ async fn run_job(cx: Arc<Ctx>, job: Job, node: usize, proto: Proto) {
                         if !seen.insert(row.id.clone()) {
                             cx.shared.violation(
                                 "duplicate_in_page",
-                                format!("{coll}: id {} twice in one page via {}", row.id, proto.name()),
+                                format!(
+                                    "{coll}: id {} twice in one page via {}",
+                                    row.id,
+                                    proto.name()
+                                ),
                             );
                         }
                     }
@@ -369,7 +452,10 @@ fn check_row(
         if row.doc.tok != *tok || row.id != *id {
             cx.shared.violation(
                 "wrong_row",
-                format!("{how} of {coll}/{id} returned {}/{} ({})", row.id, row.doc.tok, tok),
+                format!(
+                    "{how} of {coll}/{id} returned {}/{} ({})",
+                    row.id, row.doc.tok, tok
+                ),
             );
         } else if !possible.contains(&Some(row.doc.n)) {
             cx.shared.violation(

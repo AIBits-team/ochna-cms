@@ -45,6 +45,26 @@ fn auth_err(e: ochna_auth::AuthError) -> Error {
     }
 }
 
+/// How long the server keeps serving requests that are already in flight after
+/// SIGTERM/SIGINT before it exits anyway (`OCHNA_SHUTDOWN_GRACE_SECS`).
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Run `serve` (a server whose graceful shutdown is wired to the same event as
+/// `signalled`), but stop waiting for it `grace` after `signalled` fires: a
+/// request that never finishes must not keep the process alive forever.
+/// `None`: the grace period ran out.
+pub async fn with_shutdown_deadline<T>(
+    serve: impl std::future::Future<Output = T>,
+    signalled: impl std::future::Future<Output = ()>,
+    grace: Duration,
+) -> Option<T> {
+    tokio::pin!(serve);
+    tokio::select! {
+        r = &mut serve => Some(r),
+        () = async { signalled.await; tokio::time::sleep(grace).await } => None,
+    }
+}
+
 /// Deletes expired refresh tokens now and then; stops when dropped.
 struct PurgeTask(tokio::task::JoinHandle<()>);
 
@@ -171,5 +191,31 @@ impl Node {
             _policy: policy,
             _purge: purge,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_will_not_drain_is_abandoned_after_the_grace_period() {
+        let started = std::time::Instant::now();
+        let r = with_shutdown_deadline(
+            std::future::pending::<()>(),
+            std::future::ready(()),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(r.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // a server that finishes in time returns its result
+        let r = with_shutdown_deadline(
+            async { 7 },
+            std::future::pending::<()>(),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(r, Some(7));
     }
 }

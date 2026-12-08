@@ -121,8 +121,14 @@ fn one(
             (Duration::from_millis(hold), v)
         }
         FaultKind::Freeze => (freeze, 0),
-        FaultKind::SchemaWhileDown => (Duration::from_millis(rng.range(3000, 5000)), rng.below(2) as u8),
-        FaultKind::FlexDown => (Duration::from_millis(rng.range(3000, 6000)), rng.below(3) as u8),
+        FaultKind::SchemaWhileDown => (
+            Duration::from_millis(rng.range(3000, 5000)),
+            rng.below(2) as u8,
+        ),
+        FaultKind::FlexDown => (
+            Duration::from_millis(rng.range(3000, 6000)),
+            rng.below(3) as u8,
+        ),
     };
     Planned {
         kind,

@@ -160,8 +160,8 @@ fn fixed_rule_reasons(ops: &[OpPlan]) -> Vec<String> {
     for o in ops {
         if o.permission.needs_approver {
             out.push(format!(
-                "operation {} ({}) needs an administrator: the author may propose it, \
-                 a human administrator's approval applies it",
+                "operation {} ({}) needs an approver's rights: the author may propose it, \
+                 the approval of a person who may approve it applies it",
                 o.seq, o.summary
             ));
         }

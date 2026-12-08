@@ -96,6 +96,9 @@ async fn me(Authed(who): Authed, State(st): State<AppState>) -> Result<Json<Valu
         }
         None => (Value::Null, false, false),
     };
+    // What the caller may approve (ADR-015): administrators everything,
+    // otherwise their role's ability; agents never approve.
+    let approve_change_sets = st.auth.approval_level(&who).await?;
     let mut body = json!({
         "id": user.id,
         "email": user.email,
@@ -104,6 +107,7 @@ async fn me(Authed(who): Authed, State(st): State<AppState>) -> Result<Json<Valu
         "role": role,
         "admin": admin,
         "app_access": app_access,
+        "approve_change_sets": approve_change_sets,
     });
     // An agent sees its owner as the user, plus who it is and its effective flags.
     if let Some(agent_id) = who.agent_id {

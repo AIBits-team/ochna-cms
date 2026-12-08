@@ -24,10 +24,10 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use ochna_auth::Accountability;
+use ochna_audit::AuditService;
+use ochna_auth::{Accountability, AuthService, Budget};
 use ochna_changeset::{
     ChangeOp, ChangeSet, ChangeSetService, Decision, ListFilter, PlanReport, Proposal, Status,
-    is_author,
 };
 use ochna_mcp::{Backend, McpOptions, ReadParams as McpReadParams, ToolError};
 use ochna_query::Output;
@@ -47,14 +47,24 @@ pub struct ServerBackend {
     enforcer: Enforcer,
     schema: SchemaService,
     changesets: ChangeSetService,
+    auth: AuthService,
+    audit: AuditService,
 }
 
 impl ServerBackend {
-    pub fn new(enforcer: Enforcer, schema: SchemaService, changesets: ChangeSetService) -> Self {
+    pub fn new(
+        enforcer: Enforcer,
+        schema: SchemaService,
+        changesets: ChangeSetService,
+        auth: AuthService,
+        audit: AuditService,
+    ) -> Self {
         ServerBackend {
             enforcer,
             schema,
             changesets,
+            auth,
+            audit,
         }
     }
 }
@@ -189,6 +199,16 @@ impl Backend for ServerBackend {
         }
     }
 
+    /// Every tool call of an agent counts against `max_tool_calls_per_day`
+    /// (ADR-015); the same refusal as REST gives, `429
+    /// agent_budget_exceeded`.
+    async fn before_tool(&self, who: &Accountability, _tool: &str) -> Result<(), ToolError> {
+        match crate::budget::consume(&self.auth, &self.audit, who, Budget::ToolCalls).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(tool_error(e).await),
+        }
+    }
+
     async fn propose_changes(
         &self,
         who: &Accountability,
@@ -216,6 +236,12 @@ impl Backend for ServerBackend {
         // No headers here: a non-agent caller counts as a person, whose sets
         // always wait for an explicit approval.
         let author = crate::routes::change_sets::author_of(who, &axum::http::HeaderMap::new());
+        // One proposal, whatever happens to it (ADR-015): the same budget as REST.
+        if let Err(e) =
+            crate::budget::consume(&self.auth, &self.audit, who, Budget::Proposals).await
+        {
+            return Err(tool_error(e).await);
+        }
         let p = match self
             .changesets
             .propose(Proposal { title, reason, ops }, author)
@@ -241,8 +267,11 @@ impl Backend for ServerBackend {
             Ok(s) => s,
             Err(e) => return Err(changeset_error(e).await),
         };
-        if !(who.is_effective_admin() || is_author(&set, who)) {
-            return Err(ToolError::not_found("change set not found"));
+        // The same visibility as REST: administrators, the author, approvers.
+        match self.changesets.can_view(&set, who).await {
+            Ok(true) => {}
+            Ok(false) => return Err(ToolError::not_found("change set not found")),
+            Err(e) => return Err(changeset_error(e).await),
         }
         Ok(json!({
             "change_set": change_set_view(&set),
@@ -266,15 +295,20 @@ impl Backend for ServerBackend {
             .map(str::parse::<Status>)
             .transpose()
             .map_err(ToolError::invalid_arguments)?;
-        // Own sets only: the agent's, or for a person theirs and their agents'.
-        let filter = ListFilter {
-            status,
-            author_id: who.agent_id,
-            mine: (!who.is_agent()).then_some(who.user_id),
-            limit: Some(limit),
-            offset: 0,
-        };
-        let sets = match self.changesets.list(filter).await {
+        // The same visibility as REST: an agent its own sets, a person
+        // theirs and their agents', approvers and administrators all.
+        let sets = match self
+            .changesets
+            .list_visible(
+                who,
+                ListFilter {
+                    status,
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
             Ok(s) => s,
             Err(e) => return Err(changeset_error(e).await),
         };
@@ -311,6 +345,8 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         state.enforcer(),
         state.schema.clone(),
         state.changesets.clone(),
+        state.auth.clone(),
+        state.audit.clone(),
     ));
     let service = ochna_mcp::streamable_http_service(backend, options);
     Router::new()

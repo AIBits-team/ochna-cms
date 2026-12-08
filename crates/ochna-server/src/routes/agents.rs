@@ -1,4 +1,6 @@
 //! Agent administration (ADR-010): agents, their tokens, pause and resume.
+//! Every agent comes with today's `usage` against its daily budgets
+//! (ADR-015); `GET /agents/mine` lets an owner see their own agents.
 //!
 //! Administrators only (the [`HumanAdmin`] extractor comes first in every handler),
 //! and never through an agent token: an agent cannot create or change agents
@@ -11,7 +13,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use chrono::{DateTime, Utc};
-use ochna_auth::{AgentStatus, AgentUpdate, AutonomyLevel, NewAgent};
+use ochna_auth::{Agent, AgentStatus, AgentUpdate, AutonomyLevel, NewAgent};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -19,13 +21,14 @@ use uuid::Uuid;
 use super::{data, parse_uuid};
 use crate::{
     error::ApiError,
-    extract::{ApiJson, HumanAdmin},
+    extract::{ApiJson, Authed, HumanAdmin},
     state::AppState,
 };
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/agents", get(list_agents).post(create_agent))
+        .route("/agents/mine", get(my_agents))
         .route(
             "/agents/{id}",
             get(get_agent).patch(update_agent).delete(delete_agent),
@@ -48,8 +51,39 @@ where
     Ok(Some(Option::<T>::deserialize(d)?))
 }
 
+/// The agents with today's usage (daily counters, reset at 00:00 UTC) next to
+/// their budgets.
+async fn with_usage(st: &AppState, agents: Vec<Agent>) -> Result<Value, ApiError> {
+    let ids: Vec<Uuid> = agents.iter().map(|a| a.id).collect();
+    let mut usage = st.auth.agent_usage(&ids).await?;
+    Ok(Value::Array(
+        agents
+            .iter()
+            .map(|a| {
+                let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
+                v["usage"] = serde_json::to_value(usage.remove(&a.id)).unwrap_or(Value::Null);
+                v
+            })
+            .collect(),
+    ))
+}
+
 async fn list_agents(_a: HumanAdmin, State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(data(st.auth.list_agents(None).await?))
+    let agents = st.auth.list_agents(None).await?;
+    Ok(data(with_usage(&st, agents).await?))
+}
+
+/// The caller's own agents (any signed-in person, read only): what the agent
+/// panel shows. An agent token cannot ask.
+async fn my_agents(
+    Authed(who): Authed,
+    State(st): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    if who.is_agent() {
+        return Err(ApiError::forbidden("agents cannot list agents"));
+    }
+    let agents = st.auth.list_agents(Some(who.user_id)).await?;
+    Ok(data(with_usage(&st, agents).await?))
 }
 
 #[derive(Deserialize)]
@@ -69,6 +103,8 @@ struct CreateAgentBody {
     max_runs_per_day: Option<i32>,
     #[serde(default)]
     max_tokens_per_day: Option<i64>,
+    #[serde(default)]
+    max_tool_calls_per_day: Option<i32>,
 }
 
 async fn create_agent(
@@ -86,9 +122,11 @@ async fn create_agent(
             cap_role_id: b.cap_role_id,
             max_runs_per_day: b.max_runs_per_day,
             max_tokens_per_day: b.max_tokens_per_day,
+            max_tool_calls_per_day: b.max_tool_calls_per_day,
         })
         .await?;
-    Ok((StatusCode::CREATED, data(agent)))
+    let agent = with_usage(&st, vec![agent]).await?;
+    Ok((StatusCode::CREATED, data(agent[0].clone())))
 }
 
 async fn get_agent(
@@ -97,7 +135,8 @@ async fn get_agent(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&id, "agent")?;
-    Ok(data(st.auth.get_agent(id).await?))
+    let agent = with_usage(&st, vec![st.auth.get_agent(id).await?]).await?;
+    Ok(data(agent[0].clone()))
 }
 
 #[derive(Deserialize)]
@@ -114,6 +153,8 @@ struct PatchAgentBody {
     max_runs_per_day: Option<Option<i32>>,
     #[serde(default, deserialize_with = "nullable")]
     max_tokens_per_day: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "nullable")]
+    max_tool_calls_per_day: Option<Option<i32>>,
 }
 
 async fn update_agent(
@@ -132,11 +173,13 @@ async fn update_agent(
         cap_role_id: b.cap_role_id,
         max_runs_per_day: b.max_runs_per_day,
         max_tokens_per_day: b.max_tokens_per_day,
+        max_tool_calls_per_day: b.max_tool_calls_per_day,
     };
     if upd.is_empty() {
         return Err(ApiError::invalid_operation("nothing to update"));
     }
-    Ok(data(st.auth.update_agent(id, upd).await?))
+    let agent = with_usage(&st, vec![st.auth.update_agent(id, upd).await?]).await?;
+    Ok(data(agent[0].clone()))
 }
 
 async fn delete_agent(
@@ -155,7 +198,8 @@ async fn pause_agent(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&id, "agent")?;
-    Ok(data(st.auth.pause_agent(id).await?))
+    let agent = with_usage(&st, vec![st.auth.pause_agent(id).await?]).await?;
+    Ok(data(agent[0].clone()))
 }
 
 async fn resume_agent(
@@ -164,7 +208,8 @@ async fn resume_agent(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&id, "agent")?;
-    Ok(data(st.auth.resume_agent(id).await?))
+    let agent = with_usage(&st, vec![st.auth.resume_agent(id).await?]).await?;
+    Ok(data(agent[0].clone()))
 }
 
 async fn list_agent_tokens(

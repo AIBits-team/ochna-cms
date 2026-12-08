@@ -32,6 +32,13 @@ pub enum ChangeSetError {
     #[error("{0}")]
     Forbidden(String),
 
+    /// The caller may approve change sets in general but not this one:
+    /// `approval_level_too_low` (the set's risk class is above the role's
+    /// ability) or `separation_of_duties` (they proposed it themselves, or
+    /// their agent did). ADR-015.
+    #[error("{message}")]
+    ApprovalDenied { code: &'static str, message: String },
+
     /// The change set is not in a state that allows this transition.
     #[error("{0}")]
     InvalidState(String),
@@ -71,6 +78,7 @@ impl ChangeSetError {
             ChangeSetError::Validation(_) => "validation_error",
             ChangeSetError::NotFound(_) => "not_found",
             ChangeSetError::Forbidden(_) => "forbidden",
+            ChangeSetError::ApprovalDenied { code, .. } => code,
             ChangeSetError::InvalidState(_) => "invalid_state",
             ChangeSetError::Conflict { .. } => "change_set_conflict",
             ChangeSetError::ApplyFailed { .. } => "apply_failed",

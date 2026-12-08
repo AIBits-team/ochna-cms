@@ -428,7 +428,8 @@ async fn me_for_a_user_without_role() {
     assert_eq!(
         b["data"],
         json!({"id": id, "email": "norole0@example.com", "first_name": null, "last_name": null,
-               "role": null, "admin": false, "app_access": false})
+               "role": null, "admin": false, "app_access": false,
+               "approve_change_sets": "none"})
     );
     env.cleanup().await;
 }

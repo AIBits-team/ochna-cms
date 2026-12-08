@@ -321,13 +321,13 @@ describe('administration', () => {
   });
 
   it('roles: create, conflict, patch, delete, public pseudo role', async () => {
-    const role = await admin.createRole({ name: 'Reviewer', description: 'x' });
-    expect(role).toMatchObject({ name: 'Reviewer', admin_access: false, app_access: false, is_system: false });
-    expect(await code(admin.createRole({ name: 'reviewer' }))).toBe('409 role_exists');
+    const role = await admin.createRole({ name: 'Proofreader', description: 'x' });
+    expect(role).toMatchObject({ name: 'Proofreader', admin_access: false, app_access: false, is_system: false, approve_change_sets: 'none' });
+    expect(await code(admin.createRole({ name: 'proofreader' }))).toBe('409 role_exists');
     expect((await admin.updateRole(role.id, { app_access: true })).app_access).toBe(true);
     expect((await admin.getRole('public')).id).toBe('public');
     expect(await code(admin.updateRole('public', { name: 'x' }))).toBe('400 invalid_operation');
-    expect((await admin.listRoles()).map((r) => r.name)).toEqual(['Administrator', 'Editor', 'Reviewer']);
+    expect((await admin.listRoles()).map((r) => r.name)).toEqual(['Administrator', 'Editor', 'Proofreader', 'Reviewer']);
     await admin.deleteRole(role.id);
     expect(await code(admin.deleteRole(mockState().roles[0].id))).toBe('409 role_in_use'); // built-in
     expect(await code(admin.deleteRole(mockState().roles[1].id))).toBe('409 role_in_use'); // has users

@@ -260,11 +260,7 @@ async fn execute(enforcer: &Enforcer, who: &Accountability, call: Call) -> Resul
                 )
                 .await?;
             rows(vec![
-                updated
-                    .rows
-                    .into_iter()
-                    .next()
-                    .ok_or_else(not_found_item)?,
+                updated.rows.into_iter().next().ok_or_else(not_found_item)?,
             ])
         }
         Call::Delete { collection, id } => {

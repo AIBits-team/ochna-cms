@@ -340,13 +340,7 @@ impl Enforcer {
             patch,
         });
         let (out, draft_version) = self
-            .write(
-                who,
-                collection,
-                Action::Update,
-                op,
-                expected_draft_version,
-            )
+            .write(who, collection, Action::Update, op, expected_draft_version)
             .await?;
         Ok(Updated {
             rows: out.rows,

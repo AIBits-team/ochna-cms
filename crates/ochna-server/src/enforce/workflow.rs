@@ -13,7 +13,10 @@ use ochna_schema::workflow::{
     ARCHIVED, DRAFT, PUBLISH_AT, PUBLISHED, PUBLISHED_AT, STATUS, UNPUBLISH_AT,
 };
 
-use super::{versions::{Step, Transition, is_versioned, transition}, *};
+use super::{
+    versions::{Step, Transition, is_versioned, transition},
+    *,
+};
 
 /// The activity action recorded for a step.
 fn activity_of(op: &WorkflowOp) -> &'static str {

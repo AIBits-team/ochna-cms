@@ -193,7 +193,11 @@ impl ApplyHook for SchemaAudit<'_> {
                     .map_err(db)?;
             }
             Change::UpdateCollection { collection, .. } => {
-                if report.collection.as_ref().is_some_and(|d| !d.has_workflow()) {
+                if report
+                    .collection
+                    .as_ref()
+                    .is_some_and(|d| !d.has_workflow())
+                {
                     ochna_audit::versions::delete_collection_drafts(tx, collection)
                         .await
                         .map_err(db)?;

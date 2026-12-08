@@ -164,7 +164,10 @@ pub enum LogicalOp {
         expected_draft_version: Option<i64>,
     },
     /// What is pending on an item.
-    DraftInfo { collection: String, id: String },
+    DraftInfo {
+        collection: String,
+        id: String,
+    },
     /// Discard the pending draft version of an item; answers the item.
     DiscardDraft {
         collection: String,
@@ -299,9 +302,11 @@ impl Parity {
                 ),
                 Some(data.clone()),
             ),
-            LogicalOp::DraftInfo { collection, id } => {
-                req("GET", format!("/items/{collection}/{}/draft", enc(id)), None)
-            }
+            LogicalOp::DraftInfo { collection, id } => req(
+                "GET",
+                format!("/items/{collection}/{}/draft", enc(id)),
+                None,
+            ),
             LogicalOp::DiscardDraft {
                 collection,
                 id,
@@ -788,7 +793,9 @@ impl Parity {
             LogicalOp::UpdateExpect { collection, .. } => {
                 (d[&self.n(collection).update].clone(), None)
             }
-            LogicalOp::DraftInfo { collection, .. } => (d[&self.draft_root(collection)].clone(), None),
+            LogicalOp::DraftInfo { collection, .. } => {
+                (d[&self.draft_root(collection)].clone(), None)
+            }
             LogicalOp::DiscardDraft { collection, .. } => {
                 (d[&self.discard_root(collection)].clone(), None)
             }

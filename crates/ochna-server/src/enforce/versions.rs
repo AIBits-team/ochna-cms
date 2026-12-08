@@ -311,13 +311,7 @@ impl Enforcer {
                 if !published.is_empty() {
                     let (drafted, version) = self
                         .save_drafts(
-                            &mut *conn,
-                            cx,
-                            who,
-                            collection,
-                            &published,
-                            &u.patch,
-                            expected,
+                            &mut *conn, cx, who, collection, &published, &u.patch, expected,
                             change_set,
                         )
                         .await?;
@@ -474,7 +468,12 @@ impl Enforcer {
             };
             before.insert(
                 key.clone(),
-                snapshot_of(&existing.get(&id).map(|d| d.patch.clone()).unwrap_or_default()),
+                snapshot_of(
+                    &existing
+                        .get(&id)
+                        .map(|d| d.patch.clone())
+                        .unwrap_or_default(),
+                ),
             );
             full.insert(key.clone(), snapshot_of(&merged));
             extra.insert(key.clone(), json!({ "draft_version": version }));
@@ -546,9 +545,16 @@ impl Enforcer {
             return Err(version_conflict(n, current));
         }
         if let Some(draft) = drafts.get(&id) {
-            let pre = full_rows(&cx.backend, &mut tx, &cx.snapshot, &cx.vars, collection, &ids)
-                .await
-                .map_err(|e| map_query(who, e))?;
+            let pre = full_rows(
+                &cx.backend,
+                &mut tx,
+                &cx.snapshot,
+                &cx.vars,
+                collection,
+                &ids,
+            )
+            .await
+            .map_err(|e| map_query(who, e))?;
             let key = id.to_string();
             let live = pre
                 .get(&key)
@@ -886,7 +892,9 @@ fn check_versioned(cx: &Ctx, collection: &str) -> Result<(), ApiError> {
         return Err(ApiError::http(
             StatusCode::NOT_IMPLEMENTED,
             "not_supported",
-            format!("'{collection}' is a flex collection: draft versions are not supported there yet"),
+            format!(
+                "'{collection}' is a flex collection: draft versions are not supported there yet"
+            ),
         ));
     }
     Ok(())
@@ -918,7 +926,13 @@ async fn resolve_ids(
     };
     let out = cx
         .backend
-        .run_in(conn, &cx.snapshot, Operation::Read(op), scope, cx.vars.clone())
+        .run_in(
+            conn,
+            &cx.snapshot,
+            Operation::Read(op),
+            scope,
+            cx.vars.clone(),
+        )
         .await
         .map_err(ApiError::Query)?;
     if out.rows.len() > ochna_query::MAX_BATCH {

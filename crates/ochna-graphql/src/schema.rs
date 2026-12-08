@@ -830,7 +830,7 @@ fn add_mutations(
     if has_data {
         let cname = coll.name.clone();
         let plan = plan.clone();
-        let f = 
+        let f =
             Field::new(&n.update, TypeRef::named(object), move |ctx| {
                 let (cname, plan) = (cname.clone(), plan.clone());
                 FieldFuture::new(async move {
@@ -1149,11 +1149,9 @@ fn draft_type(coll: &CollectionDef, w: &crate::names::WorkflowNames) -> Object {
                         Some(Json::Array(a)) => a.clone(),
                         _ => Vec::new(),
                     };
-                    Ok(Some(FieldValue::list(
-                        items.iter().map(|v| {
-                            FieldValue::value(Value::String(v.as_str().unwrap_or("").to_string()))
-                        }),
-                    )))
+                    Ok(Some(FieldValue::list(items.iter().map(|v| {
+                        FieldValue::value(Value::String(v.as_str().unwrap_or("").to_string()))
+                    }))))
                 })
             },
         )

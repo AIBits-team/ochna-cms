@@ -594,6 +594,10 @@ pub fn collection_of(op: &Op) -> &str {
 pub fn is_write(op: &Op) -> bool {
     !matches!(
         op,
-        Op::List(_) | Op::Get { .. } | Op::ListDraft(_) | Op::GetDraft { .. } | Op::DraftInfo { .. }
+        Op::List(_)
+            | Op::Get { .. }
+            | Op::ListDraft(_)
+            | Op::GetDraft { .. }
+            | Op::DraftInfo { .. }
     )
 }

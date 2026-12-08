@@ -376,6 +376,7 @@ async fn soap_serves_flex_collections_and_agrees_with_rest() {
                 limit: Some(10),
                 offset: 0,
                 total_count: true,
+                ..Default::default()
             },
         };
         let wire = Wire(admin.clone());
@@ -392,6 +393,7 @@ async fn soap_serves_flex_collections_and_agrees_with_rest() {
             collection: "pflex".into(),
             id,
             fields: None,
+            version: Default::default(),
         };
         parity::run(&wire, &wire, &snap, &get, v)
             .await
@@ -406,6 +408,7 @@ async fn soap_serves_flex_collections_and_agrees_with_rest() {
                 collection: "pflex".into(),
                 id,
                 patch: rec(json!({"views": 99, "body": null})),
+                expected_draft_version: None,
             },
             v,
         )
@@ -493,6 +496,7 @@ async fn soap_serves_flex_collections_and_agrees_with_rest() {
                     )
                 ),
                 Ok(Reply::Deleted(n)) => format!("deleted {n}"),
+                Ok(Reply::Draft(_)) => "draft".to_string(),
                 Err(f) => format!(
                     "fault {} {} {}",
                     f.status,

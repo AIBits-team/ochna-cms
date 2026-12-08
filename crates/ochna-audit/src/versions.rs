@@ -203,7 +203,11 @@ pub fn overlay(row: &mut Map<String, Value>, draft: &DraftVersion) {
     if row.contains_key("updated_at") {
         row.insert(
             "updated_at".into(),
-            Value::String(draft.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
+            Value::String(
+                draft
+                    .updated_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            ),
         );
     }
 }
@@ -235,7 +239,10 @@ mod tests {
             .unwrap();
         overlay(&mut row, &draft(json!({"title": "new", "hidden": 1})));
         assert_eq!(row["title"], "new");
-        assert!(!row.contains_key("hidden"), "a field the read does not show stays hidden");
+        assert!(
+            !row.contains_key("hidden"),
+            "a field the read does not show stays hidden"
+        );
         assert_eq!(row["updated_at"], "2026-12-08T10:00:00.000000Z");
     }
 }

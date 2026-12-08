@@ -26,6 +26,10 @@ pub mod actions {
     pub const CHANGE_SET_REJECT: &str = "change_set.reject";
     pub const CHANGE_SET_APPLY: &str = "change_set.apply";
     pub const CHANGE_SET_UNDO: &str = "change_set.undo";
+    /// An agent's daily budget (ADR-015) refused a request. Keyed under the
+    /// pseudo collection `$agents` (item = the agent id); recorded for the
+    /// first refusal of a day and every 100th after it.
+    pub const AGENT_BUDGET_EXCEEDED: &str = "agent.budget_exceeded";
 }
 
 /// The pseudo collection under which schema revisions are stored: the item key

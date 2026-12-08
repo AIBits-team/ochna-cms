@@ -2523,3 +2523,150 @@ async fn graphql_options_come_from_the_environment() {
     let e = get(vec![("OCHNA_GRAPHQL_MAX_DEPTH", "-1")]).unwrap_err();
     assert!(e.to_string().contains("OCHNA_GRAPHQL_MAX_DEPTH"), "{e}");
 }
+
+// ------------------------------------------------- content workflow (ADR-013)
+
+/// A `post` collection with the workflow, an editor (may publish) and a
+/// writer (may not).
+async fn workflow_env() -> (Env, Client, Client, String) {
+    let env = Env::new().await;
+    let (s, b) = env
+        .admin
+        .post(
+            "/schema/collections",
+            json!({"name": "post", "workflow": "draft_publish",
+                   "fields": [{"name": "title", "type": "string", "nullable": false}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let perms = |actions: &[&str]| {
+        Value::Array(
+            actions
+                .iter()
+                .map(|a| json!({"collection": "post", "action": a}))
+                .collect(),
+        )
+    };
+    env.permissions("public", perms(&["read"])).await;
+    let writer_role = env.role("writer").await;
+    env.permissions(&writer_role, perms(&["read", "create", "update"]))
+        .await;
+    let editor_role = env.role("editor").await;
+    env.permissions(
+        &editor_role,
+        perms(&["read", "create", "update", "publish"]),
+    )
+    .await;
+    let (_, writer) = env.user("writer", Some(&writer_role)).await;
+    let (_, editor) = env.user("editor", Some(&editor_role)).await;
+    let (s, b) = env
+        .admin
+        .post("/items/post", json!({"title": "first"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["data"]["id"].as_str().unwrap().to_string();
+    (env, writer, editor, id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_workflow_mutations_follow_the_publish_permission_and_default_visibility() {
+    let (env, writer, editor, id) = workflow_env().await;
+    let publish = "mutation($id: UUID!) { publish_post(id: $id) { id status published_at } }";
+
+    // the writer may edit but not publish; the public sees no draft
+    fails(&writer, publish, json!({"id": id}), "forbidden").await;
+    let d = ok(&env.anon, "{ post_list { items { title } total_count } }", json!({})).await;
+    assert_eq!(d["post_list"]["total_count"], 0);
+    let d = ok(&writer, "{ post_list { items { title status } } }", json!({})).await;
+    assert_eq!(titles(&d["post_list"]["items"]), ["first"]);
+    let d = ok(&env.anon, "query($id: UUID!) { post(id: $id) { title } }", json!({"id": id})).await;
+    assert!(d["post"].is_null());
+
+    // managed fields are not part of the input types
+    fails(
+        &editor,
+        "mutation { create_post(data: { title: \"x\", status: \"published\" }) { id } }",
+        json!({}),
+        "invalid_request",
+    )
+    .await;
+    // anonymous callers cannot publish
+    fails(&env.anon, publish, json!({"id": id}), "unauthenticated").await;
+
+    // the editor publishes (idempotently); everybody sees it
+    let d = ok(&editor, publish, json!({"id": id})).await;
+    assert_eq!(d["publish_post"]["status"], "published");
+    assert!(d["publish_post"]["published_at"].is_string());
+    ok(&editor, publish, json!({"id": id})).await;
+    let d = ok(&env.anon, "{ post_list { items { title status } } }", json!({})).await;
+    assert_eq!(titles(&d["post_list"]["items"]), ["first"]);
+
+    // unpublish, with and without archive; bulk by keys and by filter
+    let d = ok(
+        &editor,
+        "mutation($id: UUID!) { unpublish_post(id: $id) { status } }",
+        json!({"id": id}),
+    )
+    .await;
+    assert_eq!(d["unpublish_post"]["status"], "draft");
+    let d = ok(
+        &editor,
+        "mutation($keys: [UUID!]) { publish_post_many(keys: $keys) { id status } }",
+        json!({"keys": [id]}),
+    )
+    .await;
+    assert_eq!(d["publish_post_many"].as_array().unwrap().len(), 1);
+    let d = ok(
+        &editor,
+        "mutation { unpublish_post_many(filter: {status: {_eq: \"published\"}}, archive: true) { status } }",
+        json!({}),
+    )
+    .await;
+    assert_eq!(d["unpublish_post_many"][0]["status"], "archived");
+    fails(
+        &editor,
+        "mutation($keys: [UUID!]) { publish_post_many(keys: $keys, filter: {}) { id } }",
+        json!({"keys": [id]}),
+        "invalid_operation",
+    )
+    .await;
+
+    // schedule: a date left out stays, null clears it, the past is refused
+    let when = "2099-01-01T00:00:00Z";
+    let sched = "mutation($id: UUID!, $at: DateTime) { schedule_post(id: $id, publish_at: $at) { publish_at unpublish_at } }";
+    let d = ok(&editor, sched, json!({"id": id, "at": when})).await;
+    assert!(d["schedule_post"]["publish_at"].as_str().unwrap().starts_with("2099-01-01"));
+    let d = ok(&editor, sched, json!({"id": id, "at": null})).await;
+    assert!(d["schedule_post"]["publish_at"].is_null());
+    fails(&editor, sched, json!({"id": id, "at": "2001-01-01T00:00:00Z"}), "invalid_value").await;
+    fails(&writer, sched, json!({"id": id, "at": when}), "forbidden").await;
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_has_no_workflow_fields_for_collections_that_did_not_opt_in() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let (_, mutation_fields) = {
+        let (s, b) = gql(
+            &env.admin,
+            "{ __schema { mutationType { fields { name } } } }",
+            json!({}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        (s, b["data"]["__schema"]["mutationType"]["fields"].clone())
+    };
+    let names: Vec<&str> = mutation_fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert!(names.contains(&"create_article"));
+    assert!(
+        !names.iter().any(|n| n.starts_with("publish_") || n.starts_with("schedule_")),
+        "{names:?}"
+    );
+    env.cleanup().await;
+}

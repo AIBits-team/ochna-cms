@@ -2572,3 +2572,105 @@ async fn another_node_serves_the_new_wsdl_after_a_schema_change() {
     drop((n1, n2));
     db.cleanup().await;
 }
+
+// ------------------------------------------------- content workflow (ADR-013)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn soap_workflow_operations_exist_only_for_opted_in_collections_and_agree_with_rest() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let (s, b) = env
+        .admin
+        .post(
+            "/schema/collections",
+            json!({"name": "post", "workflow": "draft_publish",
+                   "fields": [{"name": "title", "type": "string", "nullable": false}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let perms = |actions: &[&str]| {
+        Value::Array(
+            actions
+                .iter()
+                .map(|a| json!({"collection": "post", "action": a}))
+                .collect(),
+        )
+    };
+    env.permissions("public", perms(&["read"])).await;
+    let writer_role = env.role("writer").await;
+    env.permissions(&writer_role, perms(&["read", "create", "update"]))
+        .await;
+    let editor_role = env.role("editor").await;
+    env.permissions(&editor_role, perms(&["read", "create", "update", "publish"]))
+        .await;
+    let (_, writer) = env.user("writer", Some(&writer_role)).await;
+    let (_, editor) = env.user("editor", Some(&editor_role)).await;
+
+    // the WSDL has the three verbs for `post` only
+    let (s, _) = env.admin.get("/soap?wsdl").await;
+    assert_eq!(s, StatusCode::OK);
+    let wsdl = generate_wsdl(&snapshot(&env), ENDPOINT_PLACEHOLDER);
+    for op in ["publish_post", "unpublish_post", "schedule_post"] {
+        assert!(wsdl.contains(&format!("name=\"{op}\"")), "{op}");
+    }
+    assert!(!wsdl.contains("publish_article") && !wsdl.contains("schedule_article"));
+
+    let (s, b) = env
+        .admin
+        .post("/items/post", json!({"title": "first"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = uuid(b["data"]["id"].as_str().unwrap());
+    let publish = Call::Workflow {
+        collection: "post".into(),
+        id,
+        op: ochna_query::WorkflowOp::Publish,
+    };
+
+    // drafts are hidden from the public in SOAP as in REST
+    let list_all = list("post", ListArgs::default());
+    let o = agree(&env, &env.anon, &list_all).await;
+    assert!(rows(&o).is_empty());
+    let o = agree(&env, &writer, &list_all).await;
+    assert_eq!(rows(&o).len(), 1);
+
+    // the writer cannot publish; REST and SOAP say the same
+    let o = agree(&env, &writer, &publish).await;
+    assert_eq!(o, failed(403, "forbidden"));
+    let o = agree(&env, &env.anon, &publish).await;
+    assert_eq!(o, failed(401, "unauthenticated"));
+
+    // the editor publishes in SOAP 1.1 and 1.2 (idempotent, so repeatable)
+    for v in BOTH {
+        let reply = soap(&env, &editor, &publish, v).await.expect("publish");
+        let Reply::Rows { rows, .. } = reply else {
+            panic!("expected rows")
+        };
+        assert_eq!(rows[0]["status"], "published", "{v:?}");
+    }
+    let o = agree(&env, &env.anon, &list_all).await;
+    assert_eq!(rows(&o).len(), 1);
+
+    // unpublish to archived, schedule in the past is refused identically
+    let archive = Call::Workflow {
+        collection: "post".into(),
+        id,
+        op: ochna_query::WorkflowOp::Unpublish { archive: true },
+    };
+    let reply = soap(&env, &editor, &archive, SoapVersion::V12).await.expect("unpublish");
+    let Reply::Rows { rows, .. } = reply else {
+        panic!("expected rows")
+    };
+    assert_eq!(rows[0]["status"], "archived");
+    let past = Call::Workflow {
+        collection: "post".into(),
+        id,
+        op: ochna_query::WorkflowOp::Schedule {
+            publish_at: Some(Some("2001-01-01T00:00:00Z".into())),
+            unpublish_at: None,
+        },
+    };
+    let o = agree(&env, &editor, &past).await;
+    assert_eq!(o, failed(400, "invalid_value"));
+    env.cleanup().await;
+}

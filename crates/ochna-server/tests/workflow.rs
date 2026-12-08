@@ -921,3 +921,166 @@ async fn enabling_the_workflow_on_a_flex_collection_keeps_its_items_visible() {
     assert_eq!(titles(&b), ["old"]);
     env.cleanup().await;
 }
+
+// ---------------------------------------------------- agents, change sets
+
+/// An agent owned by the workflow editor, capped by a role that may do what
+/// the editor does, at `level`. Returns its client.
+async fn agent(w: &Wf, name: &str, level: &str) -> Client {
+    let cap = w.env.role(&format!("cap-{name}")).await;
+    w.env
+        .permissions(
+            &cap,
+            json!([
+                {"collection": "post", "action": "read"},
+                {"collection": "post", "action": "create"},
+                {"collection": "post", "action": "update"},
+                {"collection": "post", "action": "publish"},
+            ]),
+        )
+        .await;
+    let (owner_id, _) = {
+        let role = w.env.role(&format!("owner-{name}")).await;
+        w.env
+            .permissions(
+                &role,
+                json!([
+                    {"collection": "post", "action": "read"},
+                    {"collection": "post", "action": "create"},
+                    {"collection": "post", "action": "update"},
+                    {"collection": "post", "action": "publish"},
+                ]),
+            )
+            .await;
+        w.env.user(&format!("owner-{name}"), Some(&role)).await
+    };
+    let (s, b) = w
+        .env
+        .admin
+        .post(
+            "/agents",
+            json!({"name": name, "owner_user_id": owner_id, "cap_role_id": cap, "autonomy_level": level}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = b["data"]["id"].as_str().unwrap().to_string();
+    let (s, b) = w
+        .env
+        .admin
+        .post(&format!("/agents/{id}/tokens"), json!({"name": "run"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    Client::bearer(&w.env.node, b["data"]["token"].as_str().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_below_the_publish_level_cannot_publish_directly() {
+    let w = Wf::new().await;
+    let id = w.create("hello").await;
+    let edit = agent(&w, "editbot", "edit").await;
+    let publisher = agent(&w, "pubbot", "publish").await;
+    let uri = format!("/items/post/{id}");
+
+    // an agent may write drafts at level edit ...
+    let (s, b) = edit.post("/items/post", json!({"title": "by bot"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["data"]["status"], "draft");
+    // ... but publishing, unpublishing and scheduling need level publish
+    let (s, b) = edit.post(&format!("{uri}/publish"), json!({})).await;
+    assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "autonomy_too_low"));
+    let (s, b) = edit.post(&format!("{uri}/unpublish"), json!({})).await;
+    assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "autonomy_too_low"));
+    let (s, b) = edit
+        .put(&format!("{uri}/schedule"), json!({"publish_at": in_future(3600)}))
+        .await;
+    assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "autonomy_too_low"));
+    let (s, b) = edit.post("/items/post/publish", json!({"keys": [id]})).await;
+    assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "autonomy_too_low"));
+    assert_eq!(w.status(&id).await, "draft");
+
+    let (s, b) = publisher.post(&format!("{uri}/publish"), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(w.status(&id).await, "published");
+    // the log says who: the agent, on behalf of its owner
+    let revs = w.revisions(&id).await;
+    assert_eq!(revs[0]["actor"]["kind"], "agent", "{revs:?}");
+    w.env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_operation_in_a_change_set_applies_and_undoes() {
+    let w = Wf::new().await;
+    let id = w.create("hello").await;
+    let edit = agent(&w, "editbot", "edit").await;
+    let publisher = agent(&w, "pubbot", "publish").await;
+    let propose = |c: Client, op: Value| async move {
+        let (s, b) = c
+            .post("/change-sets", json!({"title": "t", "reason": "r", "ops": [op]}))
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        b["data"].clone()
+    };
+
+    // level edit: a publish operation waits for a person
+    let d = propose(edit, json!({"kind": "publish", "collection": "post", "key": id})).await;
+    assert_eq!(d["decision"]["outcome"], "needs_approval", "{d}");
+    assert_eq!(d["applied"], false);
+    assert_eq!(w.status(&id).await, "draft");
+    let set = d["change_set"]["id"].as_str().unwrap().to_string();
+    let (s, b) = w
+        .env
+        .admin
+        .post(&format!("/change-sets/{set}/approve"), json!({}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(w.status(&id).await, "published");
+
+    // undo: the opposite step
+    let (s, b) = w
+        .env
+        .admin
+        .post(&format!("/change-sets/{set}/undo"), json!({}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["data"]["change_set"]["status"], "applied");
+    assert_eq!(w.status(&id).await, "draft");
+
+    // level publish: applies at once
+    let d = propose(
+        publisher.clone(),
+        json!({"kind": "publish", "collection": "post", "key": id}),
+    )
+    .await;
+    assert_eq!(d["decision"]["outcome"], "auto_apply", "{d}");
+    assert_eq!(d["applied"], true);
+    assert_eq!(w.status(&id).await, "published");
+    // and unpublish, also at once
+    let d = propose(
+        publisher,
+        json!({"kind": "publish", "collection": "post", "key": id, "unpublish": true}),
+    )
+    .await;
+    assert_eq!(d["applied"], true, "{d}");
+    assert_eq!(w.status(&id).await, "draft");
+
+    // an item created by a change set is a draft, and a schema operation can
+    // turn the workflow on in a change set
+    let d = propose(
+        w.env.admin.clone(),
+        json!({"kind": "schema", "action": "create_collection",
+               "name": "faq", "workflow": "draft_publish",
+               "fields": [{"name": "q", "type": "string"}]}),
+    )
+    .await;
+    let set = d["change_set"]["id"].as_str().unwrap().to_string();
+    let (s, b) = w
+        .env
+        .admin
+        .post(&format!("/change-sets/{set}/approve"), json!({}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = w.env.admin.post("/items/faq", json!({"q": "why"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["data"]["status"], "draft");
+    w.env.cleanup().await;
+}

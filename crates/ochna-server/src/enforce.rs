@@ -523,7 +523,9 @@ async fn run_write(
     action: Action,
     op: Operation,
 ) -> Result<Output, ApiError> {
+    let mut op = op;
     reject_managed(&cx.snapshot, &op)?;
+    default_status(&cx.snapshot, &mut op);
     let out = cx
         .backend
         .run_in(
@@ -728,6 +730,27 @@ fn reject_managed(snapshot: &SchemaSnapshot, op: &Operation) -> Result<(), ApiEr
         }
     }
     Ok(())
+}
+
+/// New items of a workflow collection are drafts. Written explicitly rather
+/// than left to a column default: a flex collection that got its workflow
+/// later reads items without a stored status as published (the status
+/// attribute's default is `published` there, see `flex.rs`).
+fn default_status(snapshot: &SchemaSnapshot, op: &mut Operation) {
+    if !snapshot
+        .collection(op.collection())
+        .is_some_and(|c| c.has_workflow())
+    {
+        return;
+    }
+    if let Operation::Create(c) = op {
+        for item in &mut c.items {
+            item.insert(
+                ochna_schema::workflow::STATUS.into(),
+                Value::String(ochna_schema::workflow::DRAFT.into()),
+            );
+        }
+    }
 }
 
 fn map_query(who: &Accountability, e: QueryError) -> ApiError {

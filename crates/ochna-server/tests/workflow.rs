@@ -823,3 +823,101 @@ async fn the_background_task_publishes_by_itself() {
     assert!(ok.is_some(), "the scheduler task did not publish the item");
     env.cleanup().await;
 }
+
+// -------------------------------------------------------------------- flex
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flex_collections_publish_and_hide_drafts_but_do_not_schedule() {
+    let env = Env::with_flex().await;
+    let (s, b) = env
+        .admin
+        .post(
+            "/schema/collections",
+            json!({"name": "page", "mode": "flex", "workflow": "draft_publish",
+                   "fields": [{"name": "title", "type": "string", "nullable": false}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let role = env.role("editor").await;
+    env.permissions(
+        &role,
+        json!([
+            {"collection": "page", "action": "read"},
+            {"collection": "page", "action": "create"},
+            {"collection": "page", "action": "update"},
+            {"collection": "page", "action": "publish"},
+        ]),
+    )
+    .await;
+    env.permissions("public", json!([{"collection": "page", "action": "read"}]))
+        .await;
+    let (_, editor) = env.user("editor", Some(&role)).await;
+
+    let (s, b) = editor.post("/items/page", json!({"title": "one"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["data"]["status"], "draft");
+    let id = b["data"]["id"].as_str().unwrap().to_string();
+    let (_, b) = env.anon.get("/items/page").await;
+    assert_eq!(titles(&b), Vec::<String>::new());
+    let (_, b) = editor.get("/items/page").await;
+    assert_eq!(titles(&b), ["one"]);
+
+    let (s, b) = editor.post(&format!("/items/page/{id}/publish"), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["data"]["status"], "published");
+    let (_, b) = env.anon.get("/items/page").await;
+    assert_eq!(titles(&b), ["one"]);
+    // the status cannot be written directly
+    let (s, b) = editor.patch(&format!("/items/page/{id}"), json!({"status": "draft"})).await;
+    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_value"));
+    let (s, _) = editor.post(&format!("/items/page/{id}/unpublish"), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, b) = env.anon.get("/items/page").await;
+    assert_eq!(titles(&b), Vec::<String>::new());
+
+    // scheduling needs the typed store's row locks
+    let (s, b) = editor
+        .put(
+            &format!("/items/page/{id}/schedule"),
+            json!({"publish_at": in_future(3600)}),
+        )
+        .await;
+    assert_eq!((s, code(&b)), (StatusCode::NOT_IMPLEMENTED, "not_supported"));
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enabling_the_workflow_on_a_flex_collection_keeps_its_items_visible() {
+    let env = Env::with_flex().await;
+    let (s, b) = env
+        .admin
+        .post(
+            "/schema/collections",
+            json!({"name": "page", "mode": "flex",
+                   "fields": [{"name": "title", "type": "string", "nullable": false}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    env.permissions("public", json!([{"collection": "page", "action": "read"}]))
+        .await;
+    let (s, _) = env.admin.post("/items/page", json!({"title": "old"})).await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (s, b) = env
+        .admin
+        .patch("/schema/collections/page", json!({"workflow": "draft_publish", "confirm": true}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // the existing item has no status yet and stays visible
+    let (_, b) = env.admin.get("/items/page?fields=title,status").await;
+    assert_eq!(b["data"][0]["status"], "published", "{b}");
+    let (_, b) = env.anon.get("/items/page").await;
+    assert_eq!(titles(&b), ["old"]);
+    // a new one is a draft
+    let (s, b) = env.admin.post("/items/page", json!({"title": "new"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["data"]["status"], "draft");
+    let (_, b) = env.anon.get("/items/page").await;
+    assert_eq!(titles(&b), ["old"]);
+    env.cleanup().await;
+}

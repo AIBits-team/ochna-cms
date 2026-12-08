@@ -93,6 +93,8 @@ pub struct Node {
     /// The change set service of this node (tests use it directly to set an
     /// author's autonomy level, which the REST layer takes from the account).
     pub changesets: ochna_changeset::ChangeSetService,
+    /// The omnichannel publishing engine, when configured.
+    pub omni: Option<ochna_omni::Omni>,
     pub router: Router,
     /// This node's enforcement point (tests drive the scheduler through it).
     pub enforcer: enforce::Enforcer,
@@ -100,6 +102,7 @@ pub struct Node {
     _sync: SyncTasks,
     _policy: ListenerHandle,
     _purge: PurgeTask,
+    _omni_worker: Option<ochna_omni::WorkerHandle>,
 }
 
 impl Node {
@@ -188,7 +191,24 @@ impl Node {
             service = service.with_flex_hook(flex.clone());
         }
         let sync = sync::spawn(service.clone(), sync_cfg);
+        let (omni, omni_worker) = match &opts.omni {
+            Some(settings) => {
+                let engine = ochna_omni::Omni::start(
+                    service.pool().clone(),
+                    settings.vault.clone(),
+                    settings.config.clone(),
+                )
+                .await
+                .map_err(|e| Error::Config(format!("omnichannel publishing: {e}")))?;
+                let worker = settings
+                    .worker
+                    .then(|| engine.spawn_worker(service.node_id().to_string()));
+                (Some(engine), worker)
+            }
+            None => (None, None),
+        };
         let state = AppState::new(service.clone(), auth.clone())
+            .with_omni(omni.clone(), omni_worker.is_some())
             .with_flex(flex)
             .with_graphql(opts.graphql.clone())
             .with_soap(opts.soap.clone())
@@ -220,12 +240,14 @@ impl Node {
             service,
             auth,
             changesets,
+            omni,
             router,
             enforcer,
             _scheduler: scheduler,
             _sync: sync,
             _policy: policy,
             _purge: purge,
+            _omni_worker: omni_worker,
         })
     }
 }

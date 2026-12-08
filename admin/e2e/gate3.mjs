@@ -86,6 +86,16 @@ const expect = (cond, message) => {
   if (!cond) throw new Error(message);
 };
 
+/** GraphQL over HTTP, with curl. */
+const gql = (token, query) => curl('POST', '/graphql', { token, body: { query } });
+/** A SOAP 1.1 call for `list_articles` with the given field names; returns status and the XML text. */
+async function soapList(token, fields) {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:o="urn:ochna:soap:v1"><soap:Body><o:list_articles><o:fields>${fields.map((f) => `<o:field>${f}</o:field>`).join('')}</o:fields><o:limit>50</o:limit></o:list_articles></soap:Body></soap:Envelope>`;
+  const { stdout } = await run('curl', ['-s', '-w', '\n%{http_code}', '-X', 'POST', `${API}/soap`, '-H', `Authorization: Bearer ${token}`, '-H', 'Content-Type: text/xml; charset=utf-8', '--data-binary', xml]);
+  const at = stdout.lastIndexOf('\n');
+  return { status: Number(stdout.slice(at + 1)), body: stdout.slice(0, at) };
+}
+
 /** A real curl call against the real server. */
 async function curl(method, path, { token, body } = {}) {
   const args = ['-s', '-i', '-X', method, `${API}${path}`];
@@ -346,6 +356,18 @@ if (real) {
     const back = await curl('GET', `/items/articles/${created.body.data.id}`, { token: t });
     expect(back.body.data.subtitle === 'A subtitle', `read back: ${JSON.stringify(back.body)}`);
   });
+
+  await step('the field is in GraphQL and in SOAP, without a restart', async () => {
+    const t = await login(PEOPLE.reviewer.email, PEOPLE.reviewer.password);
+    const g = await gql(t, '{ articles_list(limit: 50) { items { title subtitle } } }');
+    expect(g.status === 200 && !g.body.errors, `graphql: ${g.status} ${JSON.stringify(g.body).slice(0, 300)}`);
+    expect(g.body.data.articles_list.items.some((i) => i.title === 'Via REST' && i.subtitle === 'A subtitle'), `graphql items: ${JSON.stringify(g.body.data)}`);
+    const s = await soapList(t, ['title', 'subtitle']);
+    expect(s.status === 200, `soap: ${s.status} ${s.body.slice(0, 300)}`);
+    expect(/<subtitle>A subtitle<\/subtitle>/.test(s.body), `soap body: ${s.body.slice(0, 400)}`);
+    const wsdl = await curl('GET', '/soap?wsdl', { token: t });
+    expect(/name="subtitle"/.test(String(wsdl.body)), 'the WSDL describes subtitle');
+  });
 }
 
 await step('undo from the same review screen removes the field again', async () => {
@@ -372,6 +394,11 @@ await step('after the undo the content form has no subtitle and REST agrees', as
     const schema = await curl('GET', '/schema', { token: t });
     const articles = schema.body.collections.find((c) => c.name === 'articles');
     expect(!articles.fields.some((f) => f.name === 'subtitle'), 'REST schema must not list subtitle after the undo');
+    const g = await gql(t, '{ articles_list(limit: 1) { items { subtitle } } }');
+    expect(Array.isArray(g.body.errors) && g.body.errors.length > 0, `GraphQL must reject subtitle after the undo: ${JSON.stringify(g.body).slice(0, 200)}`);
+    const s = await soapList(t, ['title']);
+    expect(s.status === 200 && !/subtitle/.test(s.body), 'SOAP no longer returns subtitle');
+    expect(!/name="subtitle"/.test(String((await curl('GET', '/soap?wsdl', { token: t })).body)), 'the WSDL no longer describes subtitle');
   }
 });
 

@@ -137,15 +137,34 @@ impl Omni {
                 .await?;
                 continue;
             }
-            // The channel's bucket, shared by every node (row lock).
-            let (tokens, rate): (f64, i32) = sqlx::query_as(
+            // The channel's bucket, shared by every node (row lock). Never
+            // wait for the lock: another claimer holds it, so that channel is
+            // taken care of (and waiting here could deadlock two claimers
+            // that lock channels in different orders).
+            let locked: Option<(f64, i32)> = sqlx::query_as(
                 "SELECT LEAST(burst::float8, bucket_tokens + GREATEST(0, EXTRACT(EPOCH FROM now() - bucket_updated_at)) \
                         * rate_per_minute / 60.0), rate_per_minute \
-                 FROM ochna_omni_channels WHERE id = $1 FOR UPDATE",
+                 FROM ochna_omni_channels WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED",
+            )
+            .bind(channel_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((tokens, rate)) = locked else {
+                limited.push(channel_id);
+                continue;
+            };
+            // One call at a time per channel (across all nodes): a platform
+            // limit or outage is seen by the next claim, and order is kept.
+            let (busy,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM ochna_omni_deliveries WHERE channel_id = $1 AND state = 'sending')",
             )
             .bind(channel_id)
             .fetch_one(&mut *tx)
             .await?;
+            if busy {
+                limited.push(channel_id);
+                continue;
+            }
             if tokens < 1.0 {
                 sqlx::query(
                     "UPDATE ochna_omni_channels SET bucket_tokens = $2, bucket_updated_at = now() WHERE id = $1",
@@ -689,11 +708,9 @@ impl Omni {
         let mut set: JoinSet<()> = JoinSet::new();
         let mut processed = 0;
         loop {
-            let mut claimed_any = false;
             while set.len() < self.cfg.concurrency.max(1) {
                 match self.claim_next(node).await? {
                     Some(c) => {
-                        claimed_any = true;
                         processed += 1;
                         let me = self.clone();
                         set.spawn(async move {
@@ -710,9 +727,6 @@ impl Omni {
                 return Ok(processed);
             }
             set.join_next().await;
-            if !claimed_any && set.is_empty() {
-                return Ok(processed);
-            }
         }
     }
 

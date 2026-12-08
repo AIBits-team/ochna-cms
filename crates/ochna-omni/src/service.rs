@@ -105,6 +105,11 @@ impl Omni {
         &self.cfg
     }
 
+    /// The activity log service (read side).
+    pub fn audit(&self) -> &AuditService {
+        &self.audit
+    }
+
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }

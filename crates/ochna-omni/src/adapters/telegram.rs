@@ -122,8 +122,10 @@ impl Telegram {
             retry_after,
             transport: None,
             credentials_invalid: code == 401,
-            // A 5xx may have happened after the message was created.
-            outcome_unknown: code >= 500,
+            // A 5xx may have happened after the message was created (500, 502,
+            // 504: a gateway or the server failed while handling it). 503 means
+            // the service refused to handle the request at all.
+            outcome_unknown: code >= 500 && code != 503,
         })
     }
 

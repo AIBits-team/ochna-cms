@@ -188,7 +188,10 @@ impl State {
                     for id in &media_ids {
                         match media.get(id) {
                             None => {
-                                return m_err(422, "Validation failed: Media attachments not found");
+                                return m_err(
+                                    422,
+                                    "Validation failed: Media attachments not found",
+                                );
                             }
                             Some(m) if m.polls_left > 0 => {
                                 return m_err(

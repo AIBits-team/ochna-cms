@@ -18,6 +18,7 @@ supersedes an earlier one rather than rewriting it.
 | [010](010-agent-principals.md) | Agents as principals with an owner, a permission cap and an autonomy level | Proposed |
 | [011](011-mcp-server.md) | MCP server for agents: read tools over Streamable HTTP, schema annotations | Proposed |
 | [012](012-change-sets.md) | Change sets: every agent write is planned, decided, applied in one transaction and undoable | Proposed |
+| [014](014-omni-publishing.md) | Omnichannel publishing: channels, posts, deliveries, at-least-once with idempotency | Proposed |
 
 Start a new ADR by copying [template.md](template.md) to the next free number. See
 [CONTRIBUTING.md](../../CONTRIBUTING.md#adr-and-rfc-process) for the process.

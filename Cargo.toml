@@ -13,6 +13,7 @@ members = [
     "crates/ochna-changeset",
     "crates/ochna-mcp",
     "crates/ochna-audit",
+    "crates/ochna-omni",
     "conformance",
 ]
 
@@ -35,6 +36,7 @@ ochna-soap = { path = "crates/ochna-soap" }
 ochna-changeset = { path = "crates/ochna-changeset" }
 ochna-mcp = { path = "crates/ochna-mcp" }
 ochna-audit = { path = "crates/ochna-audit" }
+ochna-omni = { path = "crates/ochna-omni" }
 
 # external
 arc-swap = "1"

@@ -8,26 +8,57 @@
 //! (see [`ochna_schema::FlexHook`]), so a flex change that is refused rolls the
 //! registry change back.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use ochna_core::{Error, Result};
 use std::time::Duration;
 
-use ochna_flex::{AttributePatch, AttributeSpec, CollectionOptions, FlexConfig, FlexStore};
+use ochna_flex::{
+    AttributePatch, AttributeSpec, CollectionMeta, CollectionOptions, FlexConfig, FlexStore,
+    Promotion,
+};
 use ochna_query::QueryError;
 use ochna_schema::{
-    Change, CollectionDef, FieldDef, FlexHook, HookFuture, SchemaService, SchemaSnapshot,
-    WorkflowMode, workflow,
+    Change, CollectionDef, CollectionMode, FieldDef, FlexHook, HookFuture, SchemaService,
+    SchemaSnapshot, WorkflowMode, ident, workflow,
 };
 use serde_json::Value as Json;
-use tracing::{info, warn};
+use sqlx::{AssertSqlSafe, PgConnection};
+use tracing::{error, info, warn};
 
 /// The node's connection to the flex database.
 pub struct FlexRuntime {
     store: FlexStore,
     /// Apply the flex migrations when (re)connecting.
     migrate: bool,
+    /// Promotions whose registry transaction has not ended yet: the flex side
+    /// stays locked until [`FlexHook::settle`] says how it ended.
+    pending: PendingMap,
 }
+
+type PendingMap = Arc<Mutex<HashMap<String, Pending>>>;
+
+static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct Pending {
+    promotion: Promotion,
+    /// Identifies this entry for the watchdog.
+    token: u64,
+}
+
+/// Longest a promotion waits for the flex collection's lock (a long-running
+/// write holds it) before it gives up with `409`.
+const PROMOTION_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Items copied per statement.
+const PROMOTION_BATCH: u32 = 1000;
+/// A promotion whose registry transaction never reports back (the request was
+/// cancelled between the copy and the commit) releases the flex lock after
+/// this long. The flex data are still there (nothing is deleted before the
+/// commit is known), so the worst outcome is a leftover flex collection.
+const PROMOTION_MAX_HOLD: Duration = Duration::from_secs(120);
 
 /// How often the flex database is probed once it is up.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
@@ -46,6 +77,7 @@ impl FlexRuntime {
         let rt = Arc::new(FlexRuntime {
             store,
             migrate: cfg.migrate,
+            pending: PendingMap::default(),
         });
         match rt.bring_up(schema).await {
             Ok(()) => {
@@ -100,6 +132,7 @@ impl FlexRuntime {
         Arc::new(FlexRuntime {
             store,
             migrate: false,
+            pending: PendingMap::default(),
         })
     }
 
@@ -340,14 +373,228 @@ async fn mirror(
     Ok(())
 }
 
+/// A failure while copying into the typed table: data the table refuses is a
+/// conflict with the data, anything else keeps its class.
+fn copy_error(e: sqlx::Error) -> Error {
+    if let sqlx::Error::Database(db) = &e
+        && db
+            .code()
+            .is_some_and(|c| c.starts_with("22") || c.starts_with("23"))
+    {
+        return Error::conflict(format!(
+            "cannot copy the items into the typed table: {}",
+            db.message()
+        ));
+    }
+    e.into()
+}
+
+/// The change moves a flex collection into a typed table.
+fn promotion_of(change: &Change) -> Option<&str> {
+    match change {
+        Change::UpdateCollection { collection, patch }
+            if patch.mode == Some(CollectionMode::Typed) =>
+        {
+            Some(collection)
+        }
+        _ => None,
+    }
+}
+
+/// What must hold for a flex collection to become a typed one: every stored
+/// attribute is a declared field of the same type (an inferred attribute that
+/// was never declared has no column to go to), and every declared field has
+/// its attribute.
+fn check_promotable(meta: &CollectionMeta, def: &CollectionDef) -> Result<()> {
+    let undeclared: Vec<&str> = meta
+        .attributes
+        .keys()
+        .filter(|a| def.field(a).is_none())
+        .map(String::as_str)
+        .collect();
+    if !undeclared.is_empty() {
+        return Err(Error::validation(format!(
+            "cannot promote '{}': attributes {} exist in the flex database but are not declared fields \
+             (they were inferred from written values). Declare them with POST /schema/collections/{}/fields \
+             (an existing attribute is adopted, its values kept), then promote again",
+            def.name,
+            undeclared.join(", "),
+            def.name
+        )));
+    }
+    for f in &def.fields {
+        match meta.attribute(&f.name) {
+            None => {
+                return Err(Error::conflict(format!(
+                    "cannot promote '{}': declared field '{}' has no attribute in the flex database \
+                     (restart a node to repair the mirror, then retry)",
+                    def.name, f.name
+                )));
+            }
+            Some(a) if a.value_type != f.field_type => {
+                return Err(Error::conflict(format!(
+                    "cannot promote '{}': field '{}' is {} in the registry but {} in the flex database",
+                    def.name, f.name, f.field_type, a.value_type
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// `INSERT ... SELECT FROM jsonb_to_recordset($1)`: one statement copies a
+/// batch of canonical records (decimals as strings, timestamps as RFC 3339)
+/// into the typed table, keeping id and timestamps.
+fn promotion_insert_sql(def: &CollectionDef) -> String {
+    let mut cols = vec![
+        ("id".to_string(), "uuid"),
+        ("created_at".to_string(), "timestamptz"),
+        ("updated_at".to_string(), "timestamptz"),
+    ];
+    cols.extend(def.fields.iter().map(|f| (f.name.clone(), f.field_type.pg_type())));
+    let list = cols
+        .iter()
+        .map(|(n, _)| ident::quote_ident(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let defs = cols
+        .iter()
+        .map(|(n, t)| format!("{} {t}", ident::quote_ident(n)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "INSERT INTO {} ({list}) SELECT {list} FROM jsonb_to_recordset($1::jsonb) AS t({defs})",
+        ident::quote_ident(&def.table_name())
+    )
+}
+
+impl FlexRuntime {
+    /// Copy every item of the flex collection into the typed table that the
+    /// plan just created, on the registry transaction `conn`, and keep the
+    /// flex side locked until [`FlexHook::settle`].
+    async fn promote(&self, conn: &mut PgConnection, def: &CollectionDef) -> Result<()> {
+        let mut p = self
+            .store
+            .begin_promotion(&def.name, PROMOTION_LOCK_TIMEOUT)
+            .await
+            .map_err(map_query)?;
+        check_promotable(p.meta(), def)?;
+        let expected = p.count().await.map_err(map_query)?;
+        let sql = promotion_insert_sql(def);
+        let mut copied: i64 = 0;
+        loop {
+            let rows = p.next_batch(PROMOTION_BATCH).await.map_err(map_query)?;
+            if rows.is_empty() {
+                break;
+            }
+            copied += i64::try_from(rows.len()).unwrap_or(i64::MAX);
+            let batch = Json::Array(rows.into_iter().map(Json::Object).collect());
+            sqlx::query(AssertSqlSafe(sql.clone()))
+                .bind(batch)
+                .execute(&mut *conn)
+                .await
+                .map_err(copy_error)?;
+        }
+        let stored: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*) FROM {}",
+            ident::quote_ident(&def.table_name())
+        )))
+        .fetch_one(&mut *conn)
+        .await?;
+        if copied != expected || stored != expected {
+            return Err(Error::Internal(format!(
+                "promotion of '{}' copied {copied} items and the table holds {stored}, but the flex database has {expected}",
+                def.name
+            )));
+        }
+        info!(collection = %def.name, items = expected, "flex items copied into the typed table");
+        let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                def.name.clone(),
+                Pending {
+                    promotion: p,
+                    token,
+                },
+            );
+        // A request that is cancelled right here never reaches `settle`.
+        let (name, pending) = (def.name.clone(), self.pending.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(PROMOTION_MAX_HOLD).await;
+            let stale = {
+                let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
+                match map.get(&name) {
+                    Some(e) if e.token == token => map.remove(&name),
+                    _ => None,
+                }
+            };
+            if let Some(e) = stale {
+                error!(collection = %name, "a promotion was never settled; releasing the flex lock (the flex data are untouched)");
+                let _ = e.promotion.abort().await;
+            }
+        });
+        Ok(())
+    }
+}
+
+
 impl FlexHook for FlexRuntime {
     fn apply<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        change: &'a Change,
+        _old: Option<&'a CollectionDef>,
+        new: Option<&'a CollectionDef>,
+    ) -> HookFuture<'a> {
+        Box::pin(async move {
+            if promotion_of(change).is_some() {
+                let def = new.ok_or_else(|| Error::Internal("promotion without a target".into()))?;
+                return self.promote(conn, def).await;
+            }
+            mirror(&self.store, change, new).await.map_err(map_query)
+        })
+    }
+
+    fn preflight<'a>(
         &'a self,
         change: &'a Change,
         _old: Option<&'a CollectionDef>,
         new: Option<&'a CollectionDef>,
     ) -> HookFuture<'a> {
-        Box::pin(async move { mirror(&self.store, change, new).await.map_err(map_query) })
+        Box::pin(async move {
+            let (Some(name), Some(def)) = (promotion_of(change), new) else {
+                return Ok(());
+            };
+            let meta = self.store.fresh_registry(name).await.map_err(map_query)?;
+            check_promotable(&meta, def)
+        })
+    }
+
+    fn settle<'a>(&'a self, change: &'a Change, committed: bool) -> HookFuture<'a> {
+        Box::pin(async move {
+            let Some(name) = promotion_of(change) else {
+                return Ok(());
+            };
+            let entry = self
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(name);
+            let Some(entry) = entry else {
+                return Ok(());
+            };
+            if committed {
+                entry.promotion.finish().await.map_err(|e| {
+                    error!(collection = %name, error = %e, "the collection is typed now but its flex data could not be removed; they are a harmless leftover");
+                    map_query(e)
+                })
+            } else {
+                entry.promotion.abort().await.map_err(map_query)
+            }
+        })
     }
 }
 

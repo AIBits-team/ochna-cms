@@ -159,7 +159,7 @@ pub fn compile(op: &Operation) -> Result<Vec<String>> {
                 .to_string(PostgresQueryBuilder),
         ],
         // Registry-only: the planner marks these `flex` and never compiles them.
-        Operation::SetFlexOptions { .. } => Vec::new(),
+        Operation::SetFlexOptions { .. } | Operation::PromoteCollection { .. } => Vec::new(),
     })
 }
 

@@ -659,6 +659,50 @@ impl FlexStore {
         Ok(())
     }
 
+    /// Start moving a whole collection out of the flex database (promotion to a
+    /// typed collection, ADR-018): lock the collection's registry row
+    /// `FOR UPDATE` in a transaction that the returned [`Promotion`] keeps
+    /// open. Writers (`FOR SHARE`) and registry changes wait until it is
+    /// [finished](Promotion::finish) or [aborted](Promotion::abort); readers are
+    /// not blocked. Fails with `Conflict` when the lock is not obtained within
+    /// `lock_timeout` (a long-running writer).
+    pub async fn begin_promotion(
+        &self,
+        collection: &str,
+        lock_timeout: Duration,
+    ) -> Result<Promotion> {
+        let mut tx = self.inner.pool.begin().await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "SET LOCAL lock_timeout = '{}ms'",
+            lock_timeout.as_millis().max(1)
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let meta = match self.lock_collection(&mut tx, collection).await {
+            Err(QueryError::Database(sqlx::Error::Database(e)))
+                if e.code().as_deref() == Some("55P03") =>
+            {
+                return Err(QueryError::Conflict {
+                    constraint: None,
+                    message: format!(
+                        "cannot lock '{collection}' for promotion: a write or a registry change is holding it; retry"
+                    ),
+                });
+            }
+            other => other?,
+        };
+        sqlx::query("SET LOCAL lock_timeout = 0")
+            .execute(&mut *tx)
+            .await?;
+        self.inner.cache.invalidate(collection);
+        Ok(Promotion {
+            tx,
+            meta: Arc::new(meta),
+            store: self.clone(),
+            last: None,
+        })
+    }
+
     // ----- helpers -----
 
     /// Lock the collection row for a registry change and load its registry.
@@ -973,6 +1017,90 @@ impl FlexStore {
             rows,
             total_count: None,
         })
+    }
+}
+
+/// A collection locked for promotion to a typed collection (see
+/// [`FlexStore::begin_promotion`]). Dropping it without [`finish`](Self::finish)
+/// rolls the transaction back and releases the lock.
+pub struct Promotion {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    meta: Arc<CollectionMeta>,
+    store: FlexStore,
+    /// Keyset cursor of [`Promotion::next_batch`].
+    last: Option<Uuid>,
+}
+
+impl Promotion {
+    /// The registry as of the lock (nothing can change it while it is held).
+    pub fn meta(&self) -> &CollectionMeta {
+        &self.meta
+    }
+
+    /// Number of entities in the collection.
+    pub async fn count(&mut self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM flex_entities WHERE collection = $1")
+                .bind(&self.meta.name)
+                .fetch_one(&mut *self.tx)
+                .await?,
+        )
+    }
+
+    /// The next up-to-`limit` entities in id order, as canonical records
+    /// (`id`, `created_at`, `updated_at` and one key per attribute that has a
+    /// value); empty when everything was read.
+    pub async fn next_batch(&mut self, limit: u32) -> Result<Vec<Record>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM flex_entities WHERE collection = $1 AND ($2::uuid IS NULL OR id > $2) \
+             ORDER BY id LIMIT $3",
+        )
+        .bind(&self.meta.name)
+        .bind(self.last)
+        .bind(i64::from(limit.max(1)))
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let Some(last) = ids.last() else {
+            return Ok(Vec::new());
+        };
+        self.last = Some(*last);
+        let scope = Scope::default();
+        let vars = VarContext::anonymous();
+        let cx = Cx {
+            meta: &self.meta,
+            scope: &scope,
+            vars: &vars,
+        };
+        load_rows(&mut self.tx, &cx, &ids).await
+    }
+
+    /// The collection now lives elsewhere and committed there: delete it from
+    /// the flex database (entities, values, attributes, unique indexes) and
+    /// commit, which also lets the writers that waited fail with
+    /// `UnknownCollection`.
+    pub async fn finish(mut self) -> Result<()> {
+        let name = self.meta.name.clone();
+        for a in self.meta.attributes.values().filter(|a| a.unique) {
+            drop_unique_index(&mut self.tx, a.id).await?;
+        }
+        sqlx::query("DELETE FROM flex_entities WHERE collection = $1")
+            .bind(&name)
+            .execute(&mut *self.tx)
+            .await?;
+        sqlx::query("DELETE FROM flex_collections WHERE name = $1")
+            .bind(&name)
+            .execute(&mut *self.tx)
+            .await?;
+        self.store.notify(&mut self.tx, &name).await?;
+        self.tx.commit().await?;
+        self.store.inner.cache.invalidate(&name);
+        Ok(())
+    }
+
+    /// Give up: roll back and release the lock. Nothing changed.
+    pub async fn abort(self) -> Result<()> {
+        self.tx.rollback().await?;
+        Ok(())
     }
 }
 

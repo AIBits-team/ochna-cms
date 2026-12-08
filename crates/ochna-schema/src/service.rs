@@ -32,7 +32,9 @@ use uuid::Uuid;
 
 use crate::{
     field::{FieldDef, FieldType, validate_default},
-    model::{CollectionDef, SchemaHandle, SchemaSnapshot, WorkflowMode},
+    model::{
+        CollectionDef, CollectionMode, FlexSettings, SchemaHandle, SchemaSnapshot, WorkflowMode,
+    },
     planner::{self, CompiledOp, OpClass, Plan},
     store, workflow,
 };
@@ -116,6 +118,10 @@ pub struct CollectionPatch {
     /// adds the managed fields (existing items become `published`); turning it
     /// off drops them, which is `destructive` and needs `confirm`.
     pub workflow: Option<WorkflowMode>,
+    /// Promote a flex collection to `typed` (ADR-018): a `rewrite` change that
+    /// creates the table and copies the items. The other direction is refused,
+    /// and so is combining this with any other change.
+    pub mode: Option<CollectionMode>,
 }
 
 /// Boxed future returned by a [`FlexHook`].
@@ -134,12 +140,37 @@ pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 /// startup reconciliation repairs for additions (see `docs/flex.md`).
 pub trait FlexHook: Send + Sync {
     /// `old`/`new`: the collection before and after (`None` on create / drop).
+    /// `conn` is the registry transaction: a change that moves data into the
+    /// main database (promotion, ADR-018) writes through it, so the data and
+    /// the registry commit or roll back together.
     fn apply<'a>(
         &'a self,
+        conn: &'a mut PgConnection,
         change: &'a Change,
         old: Option<&'a CollectionDef>,
         new: Option<&'a CollectionDef>,
     ) -> HookFuture<'a>;
+
+    /// Checks that need the flex side but change nothing, run once the change
+    /// is planned and also for dry runs: an error refuses the change before
+    /// anything is touched. The default accepts everything.
+    fn preflight<'a>(
+        &'a self,
+        _change: &'a Change,
+        _old: Option<&'a CollectionDef>,
+        _new: Option<&'a CollectionDef>,
+    ) -> HookFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Called after the registry transaction ended, `committed` says how. A
+    /// hook that kept something open across the commit (the lock of a
+    /// promotion) finishes or abandons it here. Not called for changes applied
+    /// on a caller-owned transaction ([`SchemaService::apply_in`]), which
+    /// therefore refuse such changes. The default does nothing.
+    fn settle<'a>(&'a self, _change: &'a Change, _committed: bool) -> HookFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -363,16 +394,20 @@ impl SchemaService {
         hook: &H,
     ) -> Result<ChangeReport> {
         let mut tx = self.pool.begin().await?;
-        let mut result = self.apply_in_tx(&mut tx, &change, opts).await;
+        let mut result = self.apply_in_tx(&mut tx, &change, opts, true).await;
         if let Ok(report) = &result
             && report.applied
             && let Err(e) = hook.after_apply(&mut tx, &change, report).await
         {
             result = Err(e);
         }
-        match result {
+        let settle = self.flex.is_some() && wants_settle(&change);
+        let outcome = match result {
             Ok(report) if report.applied => {
-                tx.commit().await?;
+                if let Err(e) = tx.commit().await {
+                    self.settle(&change, false, settle).await;
+                    return Err(e.into());
+                }
                 info!(
                     node = %self.node_id,
                     change = change.name(),
@@ -385,7 +420,8 @@ impl SchemaService {
                 if let Err(e) = self.refresh_if_stale().await {
                     warn!(error = %e, "post-commit snapshot refresh failed; sync loop will retry");
                 }
-                Ok(report)
+                self.settle(&change, true, settle).await;
+                return Ok(report);
             }
             Ok(report) => {
                 // Dry run, needs confirmation, or no-op: nothing to keep.
@@ -399,6 +435,19 @@ impl SchemaService {
                 warn!(change = change.name(), error = %e, "schema change failed and was rolled back");
                 Err(e)
             }
+        };
+        self.settle(&change, false, settle).await;
+        outcome
+    }
+
+    /// Tell the flex hook how the registry transaction ended (see
+    /// [`FlexHook::settle`]). Failures are logged: the change itself is decided.
+    async fn settle(&self, change: &Change, committed: bool, wanted: bool) {
+        let (true, Some(hook)) = (wanted, &self.flex) else {
+            return;
+        };
+        if let Err(e) = hook.settle(change, committed).await {
+            warn!(change = change.name(), committed, error = %e, "flex settle failed");
         }
     }
 
@@ -420,7 +469,7 @@ impl SchemaService {
         change: &Change,
         opts: ApplyOptions,
     ) -> Result<ChangeReport> {
-        self.apply_in_tx(conn, change, opts).await
+        self.apply_in_tx(conn, change, opts, false).await
     }
 
     async fn apply_in_tx(
@@ -428,6 +477,7 @@ impl SchemaService {
         tx: &mut PgConnection,
         change: &Change,
         opts: ApplyOptions,
+        owns_transaction: bool,
     ) -> Result<ChangeReport> {
         // Cheap, DB-free validation first.
         precheck(change)?;
@@ -452,6 +502,14 @@ impl SchemaService {
             ));
         }
         let plan = planner::diff(old.as_ref(), new.as_ref())?;
+        if !owns_transaction && wants_settle(change) {
+            return Err(Error::validation(
+                "promoting a flex collection needs a transaction of its own and cannot be part of a change set",
+            ));
+        }
+        if flex_change && let Some(hook) = &self.flex {
+            hook.preflight(change, old.as_ref(), new.as_ref()).await?;
+        }
         let compiled = plan.compile()?;
         let class = plan.class();
         let current_version = store::current_version_conn(tx).await?;
@@ -486,7 +544,8 @@ impl SchemaService {
         .await?;
         execute_ddl(tx, &report.operations, version, &self.node_id).await?;
         if flex_change && let Some(hook) = &self.flex {
-            hook.apply(change, old.as_ref(), new.as_ref()).await?;
+            hook.apply(&mut *tx, change, old.as_ref(), new.as_ref())
+                .await?;
         }
 
         // Delivered by Postgres only if/when this transaction commits.
@@ -500,6 +559,11 @@ impl SchemaService {
         report.version = version;
         Ok(report)
     }
+}
+
+/// Changes whose flex side stays open until the registry transaction ends.
+fn wants_settle(change: &Change) -> bool {
+    matches!(change, Change::UpdateCollection { patch, .. } if patch.mode == Some(CollectionMode::Typed))
 }
 
 /// Validation that needs no database.
@@ -580,6 +644,27 @@ async fn resolve(
                 )));
             }
             let mut new = old.clone();
+            if let Some(mode) = patch.mode.filter(|m| *m != old.mode) {
+                if old.mode != CollectionMode::Flex || mode != CollectionMode::Typed {
+                    return Err(Error::validation(format!(
+                        "cannot change the mode of '{collection}' from {} to {mode}: only a flex collection can be promoted to typed",
+                        old.mode
+                    )));
+                }
+                if wants_flex
+                    || patch.description.is_some()
+                    || patch.agent_hint.is_some()
+                    || patch.workflow.is_some()
+                {
+                    return Err(Error::validation(
+                        "promoting a collection to typed cannot be combined with other changes",
+                    ));
+                }
+                new.mode = CollectionMode::Typed;
+                new.flex = FlexSettings::default();
+                new.validate()?;
+                return Ok((Some(old), Some(new)));
+            }
             if let Some(i) = patch.infer_attributes {
                 new.flex.infer_attributes = i;
             }

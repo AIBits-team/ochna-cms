@@ -410,6 +410,17 @@ impl Env {
         Env::from_parts(db, Some(flex_db), node).await
     }
 
+    /// Like [`Env::with_flex`], but the node reaches the flex database through
+    /// the URL `make_url` derives from it (a proxy that a test can cut, say).
+    pub async fn with_flex_url(make_url: impl FnOnce(&TestDb) -> String) -> Env {
+        let db = TestDb::create().await;
+        let flex_db = TestDb::create().await;
+        let mut opts = test_options();
+        opts.flex = Some(ochna_flex::FlexConfig::new(make_url(&flex_db)));
+        let node = db.node_opts("n1", SyncConfig::default(), opts).await;
+        Env::from_parts(db, Some(flex_db), node).await
+    }
+
     /// A pool on the flex database (panics when there is none).
     pub async fn flex_pool(&self) -> PgPool {
         self.flex_db

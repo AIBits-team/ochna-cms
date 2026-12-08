@@ -2,7 +2,7 @@
 //! XML. [`Call`] is the SOAP counterpart of a REST request: the server turns
 //! it into calls on the enforcement point and a [`Reply`] back into XML.
 
-use ochna_query::{Filter, Record, SortSpec, Target};
+use ochna_query::{Filter, Record, SortSpec, Target, WorkflowOp};
 use uuid::Uuid;
 
 /// What kind of permission an operation needs.
@@ -12,6 +12,7 @@ pub enum Access {
     Create,
     Update,
     Delete,
+    Publish,
 }
 
 /// Arguments of a list request (the same as `GET /items/{collection}`).
@@ -61,6 +62,12 @@ pub enum Call {
         collection: String,
         target: Option<Target>,
     },
+    /// Publish, unpublish or schedule one item (ADR-013).
+    Workflow {
+        collection: String,
+        id: Uuid,
+        op: WorkflowOp,
+    },
 }
 
 impl Call {
@@ -72,7 +79,8 @@ impl Call {
             | Call::Update { collection, .. }
             | Call::Delete { collection, .. }
             | Call::BulkUpdate { collection, .. }
-            | Call::BulkDelete { collection, .. } => collection,
+            | Call::BulkDelete { collection, .. }
+            | Call::Workflow { collection, .. } => collection,
         }
     }
 
@@ -86,6 +94,11 @@ impl Call {
             Call::Delete { .. } => Verb::Delete,
             Call::BulkUpdate { .. } => Verb::BulkUpdate,
             Call::BulkDelete { .. } => Verb::BulkDelete,
+            Call::Workflow { op, .. } => match op {
+                WorkflowOp::Publish => Verb::Publish,
+                WorkflowOp::Unpublish { .. } => Verb::Unpublish,
+                WorkflowOp::Schedule { .. } => Verb::Schedule,
+            },
         }
     }
 }

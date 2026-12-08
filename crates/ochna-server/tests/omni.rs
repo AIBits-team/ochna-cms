@@ -43,7 +43,11 @@ impl Platforms {
     }
 
     fn options(&self, worker: bool) -> ServerOptions {
-        let cfg = OmniConfig {
+        self.options_with(worker, |_| {})
+    }
+
+    fn options_with(&self, worker: bool, tweak: impl FnOnce(&mut OmniConfig)) -> ServerOptions {
+        let mut cfg = OmniConfig {
             allow_insecure_urls: true,
             request_timeout: Duration::from_millis(800),
             media_poll_interval: Duration::from_millis(10),
@@ -52,6 +56,7 @@ impl Platforms {
             poll_interval: Duration::from_millis(100),
             ..Default::default()
         };
+        tweak(&mut cfg);
         let mut opts = test_options();
         opts.omni = Some(OmniSettings {
             vault: Vault::new(KEY, []).unwrap(),
@@ -233,6 +238,74 @@ async fn exit_gate_a_scheduled_post_approved_by_a_person_reaches_three_platforms
             .count(),
         3
     );
+    env.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_gate_with_faults_delivers_once_to_each_platform() {
+    let p = Platforms::start().await;
+    let env = Env::with_options(p.options_with(true, |c| {
+        c.backoff_base = Duration::from_millis(60);
+        c.backoff_cap = Duration::from_millis(300);
+    }))
+    .await;
+    let channels = connect_all(&env, &p).await;
+    let approver_role = role_with(
+        &env,
+        "social-approver",
+        json!([
+            {"collection": "ochna_omni_publish", "action": "update"},
+            {"collection": "ochna_omni_posts", "action": "create"},
+            {"collection": "ochna_omni_posts", "action": "read"},
+        ]),
+    )
+    .await;
+    let (_, approver) = env.user("approver", Some(&approver_role)).await;
+
+    // Telegram: answered 429 once; Facebook and Mastodon: the post is created
+    // and the answer is lost (the crash-between-send-and-ack window).
+    p.tg.inject(Fault::RateLimit(1));
+    p.fb.inject(Fault::AcceptThenDrop);
+    p.ms.inject(Fault::AcceptThenDrop);
+
+    let publish_at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+    let (s, b) = approver
+        .post(
+            "/omni/posts",
+            json!({"body": "faulty launch", "channel_ids": channels,
+                   "publish_at": publish_at, "approve": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let post = b["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(b["data"]["status"], "approved");
+
+    let ok = wait_until(Duration::from_secs(20), || async {
+        let (_, b) = approver.get(&format!("/omni/posts/{post}")).await;
+        b["data"]["deliveries"]
+            .as_array()
+            .is_some_and(|d| d.len() == 3 && d.iter().all(|x| x["state"] == "sent"))
+    })
+    .await;
+    assert!(ok.is_some(), "all three deliveries should end up sent");
+    tokio::time::sleep(Duration::from_millis(700)).await; // would a duplicate show up?
+
+    assert_eq!(p.tg.messages().len(), 1, "Telegram: delivered once");
+    assert_eq!(p.fb.posts().len(), 1, "Facebook: delivered once");
+    assert_eq!(p.ms.statuses().len(), 1, "Mastodon: delivered once");
+    // Telegram's 429 is a definite "not processed": a second call is fine.
+    assert_eq!(p.tg.requests_to("sendMessage").len(), 2);
+    // Facebook's retry only looked the post up; it never published twice.
+    assert_eq!(p.fb.publish_requests().len(), 1);
+    // Mastodon's retry reused the idempotency key.
+    let keys: Vec<_> = p
+        .ms
+        .status_requests()
+        .iter()
+        .map(|r| r.header("idempotency-key").map(str::to_string))
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
     env.cleanup().await;
 }
 

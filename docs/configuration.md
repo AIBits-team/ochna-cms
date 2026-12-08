@@ -21,7 +21,7 @@ For a first run you only need `DATABASE_URL` and either `OCHNA_JWT_SECRET` or
 
 | Variable | Default | Meaning |
 | -------- | ------- | ------- |
-| `DATABASE_URL` | **required** | PostgreSQL 16 connection URL, for example `postgres://user:pass@host:5432/dbname`. A Unix socket works too: `postgres://user@localhost/dbname?host=/path/to/socket/dir&port=5432`. TLS to the database is **not supported** (the build has no TLS feature): `sslmode=require` fails with `TLS upgrade required ... without TLS support`. Use a trusted network or a local proxy. The server creates and migrates its own tables at startup (`ochna_*` tables plus one `c_<collection>` table per collection), so the user needs permission to create tables. |
+| `DATABASE_URL` | **required** | PostgreSQL 16 connection URL, for example `postgres://user:pass@host:5432/dbname`. A Unix socket works too: `postgres://user@localhost/dbname?host=/path/to/socket/dir&port=5432`. TLS to the database is supported (rustls; the server trusts the operating system's certificate store): add `?sslmode=require` (encrypt) or `sslmode=verify-full` (encrypt and verify the server certificate), and `sslrootcert=/path/ca.pem` for a private CA. `sslmode=require` was checked against a local PostgreSQL 16 with `ssl=on`; `verify-full` follows sqlx's documented behaviour but has not been run here. The server creates and migrates its own tables at startup (`ochna_*` tables plus one `c_<collection>` table per collection), so the user needs permission to create tables. |
 | `OCHNA_BIND` | `127.0.0.1:8080` | Listen address, `ip:port`. A host name is not accepted. Use `0.0.0.0:8080` in a container (the Docker image sets it). The default is reachable from the local machine only. |
 | `OCHNA_NODE_ID` | random, `node-` plus 8 hex digits | Label of this node, reported in `/ready` and in schema responses. Set a stable value when you run several nodes against one database and want to tell them apart. |
 | `OCHNA_DB_MAX_CONNECTIONS` | `10` | Size of the PostgreSQL connection pool. |
@@ -57,9 +57,9 @@ the socket directory is shared into the container; no TCP, and `peer` authentica
 
 Things that trip people up, all verified against the test cluster: the socket file is
 `<dir>/.s.PGSQL.<port>`, so the URL's **port must be the server's port** (default 5432) even though no
-TCP is involved; a wrong port is a plain "No such file or directory". `~/.pgpass` is honoured. TLS is
-**not available** (same as `DATABASE_URL`), so TCP to a remote host is only acceptable on a trusted network;
-the Unix socket does not have the problem. For `peer` authentication add a line such as
+TCP is involved; a wrong port is a plain "No such file or directory". `~/.pgpass` is honoured. TLS works as for
+`DATABASE_URL` (`sslmode=require` / `verify-full`), so TCP to a remote host can be encrypted; the Unix socket
+needs no TLS. For `peer` authentication add a line such as
 `local flex flex peer` to `pg_hba.conf` (the OS user running the server must be named like the role) and
 omit the password from the URL.
 

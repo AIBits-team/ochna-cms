@@ -93,6 +93,8 @@ the enforcement point, batched (one read per relation per request).
 - **No foreign keys.** Across databases a constraint is impossible, and between a flex and a typed table there is nothing to
   reference. Integrity is not enforced for any relation that touches flex (dangling ids read as `null`/empty). Typed-typed
   relations keep the same convention-only semantics as before.
+- Permissions, row filters, field lists **and workflow visibility** (a draft author is invisible to a reader) of the related collection
+  are tested on REST `expand` and GraphQL in every combination of storage modes (`flex_relations.rs`).
 - Promotion keeps relations working (tested: either side promoted, expand and GraphQL answer the same afterwards).
 
 Not done: **SOAP** has no relation traversal (it has none for typed either), **filters across a relation** (`author.name`) are

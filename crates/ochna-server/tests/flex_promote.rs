@@ -661,10 +661,11 @@ fn pg_addr() -> String {
 async fn promotion_with_the_flex_database_unreachable_is_a_503_and_changes_nothing() {
     let proxy = Proxy::start(&pg_addr(), 0).await;
     let port = proxy.port;
+    let real = pg_addr();
     let env = Env::with_flex_url(move |flex| {
-        let url = flex.url();
-        let db = url.rsplit('/').next().unwrap().to_string();
-        format!("postgres://postgres@127.0.0.1:{port}/{db}")
+        // keep the user and password of the test URL (CI's PostgreSQL needs
+        // them), point only the host and port at the proxy
+        flex.url().replacen(&real, &format!("127.0.0.1:{port}"), 1)
     })
     .await;
     note(&env, "flex").await;

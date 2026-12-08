@@ -8,7 +8,7 @@ description = "Omnichannel publishing for Ochna: channel adapters, post schedule
 
 [features]
 # The mock platform servers (axum) used by the tests and by local demos.
-test-support = ["dep:axum"]
+test-support = ["dep:axum", "dep:http-body"]
 
 [dependencies]
 ochna-auth.workspace = true
@@ -29,6 +29,7 @@ tracing.workspace = true
 url = "2"
 uuid.workspace = true
 axum = { workspace = true, optional = true }
+http-body = { version = "1", optional = true }
 
 [dev-dependencies]
 axum.workspace = true

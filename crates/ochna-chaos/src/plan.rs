@@ -81,8 +81,8 @@ pub struct Planned {
     pub quiet: Duration,
     /// How long the fault lasts (down time, freeze, outage), where it has one.
     pub hold: Duration,
-    /// Kind-specific: (b) 0 fast, 1 immediate, 2 terminate backends, 3 stopped for `hold`;
-    /// (d) 0 kill -9, 1 freeze; (e) 0 fast, 1 immediate.
+    /// Kind-specific: (b) 0 fast, 1 immediate, 2 terminate backends, 3 stopped for `hold`, 4 stopped for `hold` with a node started meanwhile;
+    /// (d) 0 kill -9, 1 freeze; (e) 0 fast, 1 immediate, 2 fast and a node is restarted during the outage.
     pub variant: u8,
 }
 
@@ -114,14 +114,15 @@ fn one(
         FaultKind::Kill | FaultKind::Term => (Duration::from_millis(rng.range(1000, 3000)), 0),
         FaultKind::PgRestart => {
             // 0 fast, 1 immediate, 2 terminate backends; in the long profile also
-            // 3: stopped for several seconds (longer than a pool's acquire timeout)
-            let v = rng.below(if long_outages { 4 } else { 3 }) as u8;
-            let hold = if v == 3 { rng.range(3000, 14000) } else { 0 };
+            // 3: stopped for several seconds (longer than a pool's acquire timeout),
+            // 4: like 3, and a node is started while PostgreSQL is down
+            let v = rng.below(if long_outages { 5 } else { 3 }) as u8;
+            let hold = if v >= 3 { rng.range(3000, 14000) } else { 0 };
             (Duration::from_millis(hold), v)
         }
         FaultKind::Freeze => (freeze, 0),
         FaultKind::SchemaWhileDown => (Duration::from_millis(rng.range(3000, 5000)), rng.below(2) as u8),
-        FaultKind::FlexDown => (Duration::from_millis(rng.range(3000, 6000)), rng.below(2) as u8),
+        FaultKind::FlexDown => (Duration::from_millis(rng.range(3000, 6000)), rng.below(3) as u8),
     };
     Planned {
         kind,

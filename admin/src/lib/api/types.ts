@@ -40,6 +40,12 @@ export interface Collection {
   description?: string;
   /** Guidance for AI agents (optional, plain text). */
   agent_hint?: string;
+  /** How the items are stored: a table per collection (`typed`, the default) or flex (EAV, ADR-008). */
+  mode?: 'typed' | 'flex';
+  /** Flex collections only: define unknown fields from written values. */
+  infer_attributes?: boolean;
+  /** Flex collections only: most attributes (declared and inferred). */
+  max_attributes?: number;
   fields: Field[];
 }
 

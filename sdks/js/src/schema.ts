@@ -20,9 +20,14 @@ export interface SchemaField {
   default: unknown;
 }
 
+/** How a collection stores its items: a table per collection, or flex (entity-attribute-value). */
+export type CollectionMode = 'typed' | 'flex';
+
 export interface SchemaCollection {
   id?: string;
   name: string;
+  /** Storage mode; absent in schemas from before modes existed, which means `typed`. */
+  mode?: CollectionMode;
   fields: SchemaField[];
 }
 

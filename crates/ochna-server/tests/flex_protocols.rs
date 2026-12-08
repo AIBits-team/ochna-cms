@@ -541,13 +541,18 @@ async fn openapi_describes_flex_collections_like_typed_ones() {
     }
     let schemas = &doc["components"]["schemas"];
     // the component schemas of both collections are identical but for the name
+    // and the declared storage mode (`x-ochna-mode`)
+    assert_eq!(schemas["ptyped"]["x-ochna-mode"], "typed");
+    assert_eq!(schemas["pflex"]["x-ochna-mode"], "flex");
     for suffix in ["", "Create", "Update"] {
-        let t = schemas[format!("ptyped{suffix}")]
-            .to_string()
-            .replace("ptyped", "X");
-        let f = schemas[format!("pflex{suffix}")]
-            .to_string()
-            .replace("pflex", "X");
+        let strip = |mut v: Value, from: &str| {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("x-ochna-mode");
+            }
+            v.to_string().replace(from, "X")
+        };
+        let t = strip(schemas[format!("ptyped{suffix}")].clone(), "ptyped");
+        let f = strip(schemas[format!("pflex{suffix}")].clone(), "pflex");
         assert_ne!(t, "null", "ptyped{suffix}");
         assert_eq!(t, f, "schema {suffix}");
     }

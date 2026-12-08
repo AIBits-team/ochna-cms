@@ -145,6 +145,10 @@ fn collection_schemas(c: &CollectionDef) -> [(String, Value); 3] {
     if let Some(hint) = &c.agent_hint {
         read["x-agent-hint"] = json!(hint);
     }
+    // How the collection stores its items (`typed` table or `flex` EAV rows,
+    // ADR-008): the same API either way, but the performance profile and the
+    // schema-change cost differ, so clients and generators may want to know.
+    read["x-ochna-mode"] = json!(c.mode.as_str());
     let mut create = json!({
         "type": "object",
         "properties": write_props,

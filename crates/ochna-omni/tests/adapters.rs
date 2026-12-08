@@ -10,10 +10,12 @@ use ochna_omni::{
 use serde_json::json;
 
 fn cfg(tg: Option<&MockTelegram>, fb: Option<&MockFacebook>) -> OmniConfig {
-    let mut c = OmniConfig::default();
-    c.allow_insecure_urls = true;
-    c.request_timeout = Duration::from_millis(800);
-    c.media_poll_interval = Duration::from_millis(10);
+    let mut c = OmniConfig {
+        allow_insecure_urls: true,
+        request_timeout: Duration::from_millis(800),
+        media_poll_interval: Duration::from_millis(10),
+        ..Default::default()
+    };
     if let Some(t) = tg {
         c.telegram_api_base = t.base_url();
     }

@@ -105,15 +105,16 @@ pub struct Env {
 }
 
 pub fn test_config(tg: &MockTelegram, fb: &MockFacebook) -> OmniConfig {
-    let mut c = OmniConfig::default();
-    c.allow_insecure_urls = true;
-    c.request_timeout = Duration::from_millis(800);
-    c.media_poll_interval = Duration::from_millis(10);
-    c.telegram_api_base = tg.base_url();
-    c.facebook_graph_base = fb.base_url();
-    c.facebook_api_version = "v25.0".into();
-    c.poll_interval = Duration::from_millis(100);
-    c
+    OmniConfig {
+        allow_insecure_urls: true,
+        request_timeout: Duration::from_millis(800),
+        media_poll_interval: Duration::from_millis(10),
+        telegram_api_base: tg.base_url(),
+        facebook_graph_base: fb.base_url(),
+        facebook_api_version: "v25.0".into(),
+        poll_interval: Duration::from_millis(100),
+        ..Default::default()
+    }
 }
 
 impl Env {

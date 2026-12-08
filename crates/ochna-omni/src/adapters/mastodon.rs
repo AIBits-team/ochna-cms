@@ -281,10 +281,9 @@ impl Channel for Mastodon {
         if let Ok((_, inst)) = self
             .json_call(self.http.get(&self.url("/api/v2/instance")))
             .await
+            && let Some(n) = inst["configuration"]["statuses"]["max_characters"].as_u64()
         {
-            if let Some(n) = inst["configuration"]["statuses"]["max_characters"].as_u64() {
-                config.insert("max_characters".into(), json!(n));
-            }
+            config.insert("max_characters".into(), json!(n));
         }
         Ok(AccountInfo {
             display_name: format!(

@@ -107,6 +107,10 @@ export interface RoleRef {
   name: string;
 }
 
+/** The highest risk class of change set a person may approve (ADR-015). Administrators: `destructive`. */
+export const APPROVAL_LEVELS = ['none', 'instant', 'rewrite', 'destructive'] as const;
+export type ApprovalLevel = (typeof APPROVAL_LEVELS)[number];
+
 export interface CurrentUser {
   id: string;
   email: string;
@@ -115,6 +119,8 @@ export interface CurrentUser {
   role: RoleRef | null;
   admin: boolean;
   app_access: boolean;
+  /** What the caller may approve; absent on servers before ADR-015. */
+  approve_change_sets?: ApprovalLevel;
 }
 
 /* --------------------------------------------------------------- items */
@@ -156,11 +162,15 @@ export interface Role {
   app_access: boolean;
   /** Built-in roles (Administrator, Public) cannot be deleted. */
   is_system?: boolean;
+  /** Highest risk class of change set holders may approve (ADR-015). */
+  approve_change_sets?: ApprovalLevel;
   created_at?: string;
   updated_at?: string;
 }
 
-export type RoleInput = Partial<Pick<Role, 'name' | 'description' | 'admin_access' | 'app_access'>>;
+export type RoleInput = Partial<
+  Pick<Role, 'name' | 'description' | 'admin_access' | 'app_access' | 'approve_change_sets'>
+>;
 
 export const PERMISSION_ACTIONS = ['create', 'read', 'update', 'delete'] as const;
 export type PermissionAction = (typeof PERMISSION_ACTIONS)[number];
@@ -245,10 +255,25 @@ export interface Agent {
   autonomy_level: AutonomyLevel;
   /** Role whose permissions cap the agent; null = the owner's role only. */
   cap_role_id: string | null;
+  /** Change set proposals per UTC day (enforced). */
   max_runs_per_day: number | null;
+  /** Stored only: Ochna cannot see model tokens. */
   max_tokens_per_day: number | null;
+  /** MCP tool calls per UTC day (enforced). */
+  max_tool_calls_per_day?: number | null;
+  /** Today's counters (UTC day). */
+  usage?: AgentUsage;
   created_at: string;
   updated_at: string;
+}
+
+export interface AgentUsage {
+  day: string;
+  resets_at: string;
+  proposals: number;
+  tool_calls: number;
+  proposals_denied: number;
+  tool_calls_denied: number;
 }
 
 export interface AgentInput {
@@ -259,6 +284,7 @@ export interface AgentInput {
   cap_role_id?: string | null;
   max_runs_per_day?: number | null;
   max_tokens_per_day?: number | null;
+  max_tool_calls_per_day?: number | null;
 }
 
 export interface AgentToken {
@@ -275,4 +301,131 @@ export interface AgentToken {
 /** Response of POST /agents/{id}/tokens: the secret is never shown again. */
 export interface CreatedAgentToken extends AgentToken {
   token: string;
+}
+
+/* ------------------------------------------------------- change sets (ADR-012, ADR-015) */
+
+export type ChangeSetStatus = 'proposed' | 'approved' | 'applied' | 'rejected' | 'failed' | 'undone' | 'superseded';
+
+export interface ChangeSetAuthor {
+  kind: 'user' | 'api_token' | 'agent';
+  id: string;
+  on_behalf_of?: string | null;
+  autonomy?: AutonomyLevel | null;
+}
+
+/** One operation of a change set, as the author sent it (`docs/change-sets.md#operations`). */
+export type ChangeOp = { kind: string; [key: string]: unknown };
+
+export interface StoredChangeOp {
+  seq: number;
+  kind: string;
+  class: PlanClass;
+  payload: ChangeOp;
+  /** Null for non-administrators (redacted) or before apply. */
+  inverse: ChangeOp[] | null;
+  inverse_redacted?: boolean;
+}
+
+export interface PlanStepPreview {
+  kind: string;
+  class: PlanClass;
+  description: string;
+  sql?: string[];
+}
+
+export interface OpPlan {
+  seq: number;
+  kind: string;
+  summary: string;
+  class: PlanClass;
+  affected_rows: number;
+  permission: { allowed: boolean; reason?: string; needs_approver?: boolean };
+  error?: string;
+  warnings?: string[];
+  reversible: boolean;
+  steps?: PlanStepPreview[];
+}
+
+export interface ChangeSetPlan {
+  base_schema_version: number;
+  risk: PlanClass;
+  valid: boolean;
+  permitted: boolean;
+  requires_human: boolean;
+  reasons?: string[];
+  planned_at: string;
+  ops: OpPlan[];
+}
+
+export interface ChangeSetDecision {
+  outcome: 'auto_apply' | 'needs_approval' | 'refused';
+  reasons?: string[];
+}
+
+export interface Ability {
+  allowed: boolean;
+  /** Why not: `forbidden`, `approval_level_too_low`, `separation_of_duties`, `invalid_state`, `not_reversible`. */
+  code?: string;
+  reason?: string;
+}
+
+/** What the signed-in person may do with a change set right now (computed by the server). */
+export interface ChangeSetAbilities {
+  approve: Ability;
+  reject: Ability;
+  undo: Ability;
+  /** An undo would be applied at once rather than left proposed. */
+  undo_applies_now: boolean;
+}
+
+export interface ChangeSet {
+  id: string;
+  title: string;
+  reason: string;
+  status: ChangeSetStatus;
+  risk: PlanClass;
+  author: ChangeSetAuthor;
+  /** An agent's name or a user's email. */
+  author_name?: string | null;
+  on_behalf_of_name?: string | null;
+  decided_by?: string | null;
+  decided_by_name?: string | null;
+  base_schema_version: number;
+  plan: ChangeSetPlan | null;
+  decision: ChangeSetDecision | null;
+  created_at: string;
+  decided_at: string | null;
+  applied_at: string | null;
+  undo_of: string | null;
+  error: string | null;
+  ops: StoredChangeOp[];
+  abilities?: ChangeSetAbilities;
+}
+
+export interface ChangeSetFilter {
+  status?: ChangeSetStatus;
+  risk?: PlanClass;
+  /** The person who asked: authored it or one of their agents did. */
+  author?: string;
+  agent?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/** Answer of an undo request. `applied` is true when it ran at once. */
+export interface UndoResult {
+  change_set: ChangeSet;
+  applied: boolean;
+}
+
+/** One entry of a change set's activity trail (`GET /change-sets/{id}/activity`). */
+export interface ChangeSetActivity {
+  id: number;
+  at: string;
+  actor: { kind: string; id?: string; on_behalf_of?: string | null };
+  action: string;
+  collection: string | null;
+  item: string | null;
+  summary: Record<string, unknown>;
 }

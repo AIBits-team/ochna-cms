@@ -14,10 +14,12 @@
  *    access token expire so the refresh path can be tried
  */
 import {
+  APPROVAL_LEVELS,
   AUTONOMY_LEVELS,
   PERMISSION_ACTIONS,
   type Agent,
   type AgentToken,
+  type ApprovalLevel,
   type ApiToken,
   type Collection,
   type Field,
@@ -50,9 +52,10 @@ import {
   worstClass,
   type MockOperation
 } from './schema';
-import { MOCK_CREDENTIALS, buildSeed, type MockAccount, type MockRole } from './seed';
+import { ChangeSetEngine, EngineError, type Caller } from './changesets';
+import { MOCK_AGENT, MOCK_CREDENTIALS, buildSeed, type MockAccount, type MockRole } from './seed';
 
-export { MOCK_CREDENTIALS };
+export { MOCK_AGENT, MOCK_CREDENTIALS };
 
 /* -------------------------------------------------------------------- state */
 
@@ -87,6 +90,7 @@ interface MockState {
   tokens: StoredToken[];
   agents: Agent[];
   agentTokens: StoredAgentToken[];
+  engine: ChangeSetEngine;
   sessions: Map<string, Session>;
   access: Map<string, AccessToken>;
   /** refresh token -> session; `used` ones trigger reuse detection. */
@@ -106,6 +110,8 @@ export interface MockOptions {
   accessTtlMs?: number;
   /** Start without demo items. */
   noItems?: boolean;
+  /** Seed the editor's demo agent and its fixed token (on in the app, off by default in tests). */
+  demoAgent?: boolean;
 }
 
 const config = { latencyMs: 60, maxLoginFailures: 5, lockoutMs: 15_000, accessTtlMs: 15 * 60_000 };
@@ -130,8 +136,9 @@ function randomToken(len = 24): string {
 const nowIso = () => new Date().toISOString();
 
 function freshState(opts: MockOptions = {}): MockState {
-  const seed = buildSeed({ items: !opts.noItems });
-  return {
+  const seed = buildSeed({ items: !opts.noItems, demoAgent: opts.demoAgent });
+  const created = '2026-01-01T09:00:00.000Z';
+  const next: MockState = {
     version: 1,
     nodeId: 'mock-node-1',
     collections: seed.collections,
@@ -140,17 +147,40 @@ function freshState(opts: MockOptions = {}): MockState {
     permissions: seed.permissions,
     users: seed.users,
     tokens: [],
-    agents: [],
-    agentTokens: [],
+    agents: seed.agents,
+    agentTokens: seed.agentTokens.map((t, i) => ({
+      id: `00000000-0000-4000-8000-0000000000d${i}`,
+      agent_id: t.agent_id,
+      name: 'demo',
+      prefix: t.secret.slice(10, 18),
+      created_at: created,
+      expires_at: null,
+      last_used_at: null,
+      revoked_at: null,
+      secret: t.secret
+    })),
+    engine: undefined as unknown as ChangeSetEngine,
     sessions: new Map(),
     access: new Map(),
     refresh: new Map(),
     failures: new Map(),
     lockedUntil: new Map()
   };
+  next.engine = new ChangeSetEngine({
+    collections: () => next.collections,
+    items: () => next.items,
+    users: () => next.users,
+    roles: () => next.roles,
+    agents: () => next.agents,
+    schemaChanged: () => ++next.version,
+    uuid,
+    nowIso
+  });
+  next.engine.permissionsOf = (roleId) => next.permissions[roleId] ?? [];
+  return next;
 }
 
-let state: MockState = freshState();
+let state: MockState = freshState({ demoAgent: true });
 
 export function resetMockBackend(opts: MockOptions = {}): void {
   config.latencyMs = opts.latencyMs ?? 60;
@@ -213,11 +243,25 @@ const SYSTEM_FIELDS = ['id', 'created_at', 'updated_at'];
 
 type Principal =
   | { kind: 'anonymous' }
-  | { kind: 'user'; user: MockAccount; role: MockRole | null; admin: boolean };
+  | {
+      kind: 'user';
+      user: MockAccount;
+      role: MockRole | null;
+      admin: boolean;
+      /** Set when the request came with an agent token. */
+      agent?: Agent;
+      credential: 'session' | 'api_token' | 'agent';
+    };
 
-function principalFor(user: MockAccount): Principal {
+function principalFor(user: MockAccount, credential: 'session' | 'api_token' = 'session'): Principal {
   const role = state.roles.find((r) => r.id === user.role_id) ?? null;
-  return { kind: 'user', user, role, admin: role?.admin_access === true };
+  return { kind: 'user', user, role, admin: role?.admin_access === true, credential };
+}
+
+/** The caller as the change set engine knows them. */
+function callerOf(p: Principal): Caller {
+  const u = requireUser(p);
+  return { user: u.user, role: u.role, admin: u.admin, agent: u.agent, credential: u.credential };
 }
 
 function authenticate(headers: Headers): Principal {
@@ -234,7 +278,7 @@ function authenticate(headers: Headers): Principal {
     const user = state.users.find((u) => u.id === t.user_id);
     if (!user || user.status !== 'active') return fail(401, 'token_invalid', 'invalid token');
     t.last_used_at = nowIso();
-    return principalFor(user);
+    return principalFor(user, 'api_token');
   }
 
   if (token.startsWith('ochna_agt_')) {
@@ -250,7 +294,7 @@ function authenticate(headers: Headers): Principal {
     t.last_used_at = nowIso();
     const p = principalFor(owner);
     const cap = state.roles.find((r) => r.id === agent.cap_role_id);
-    return p.kind === 'user' ? { ...p, admin: p.admin && cap?.admin_access === true } : p;
+    return p.kind === 'user' ? { ...p, admin: p.admin && cap?.admin_access === true, agent, credential: 'agent' } : p;
   }
 
   const a = state.access.get(token);
@@ -365,7 +409,8 @@ function me(p: Principal): Response {
     last_name: u.user.last_name,
     role: u.role ? { id: u.role.id, name: u.role.name } : null,
     admin: u.admin,
-    app_access: u.admin || u.role?.app_access === true
+    app_access: u.admin || u.role?.app_access === true,
+    approve_change_sets: state.engine.approvalLevel(callerOf(p))
   });
 }
 
@@ -1000,6 +1045,14 @@ function validatePermissions(raw: unknown): Permission[] {
   });
 }
 
+function approvalLevelOf(b: Record<string, unknown>): ApprovalLevel | undefined {
+  if (b.approve_change_sets === undefined) return undefined;
+  if (!(APPROVAL_LEVELS as readonly unknown[]).includes(b.approve_change_sets)) {
+    return fail(422, 'validation_error', `approve_change_sets must be one of ${APPROVAL_LEVELS.join(', ')}`);
+  }
+  return b.approve_change_sets as ApprovalLevel;
+}
+
 function handleRoles(method: string, path: string, body: unknown): Response | null {
   const m = /^\/roles(?:\/([^/]+)(\/permissions)?)?$/.exec(path);
   if (!m) return null;
@@ -1009,7 +1062,7 @@ function handleRoles(method: string, path: string, body: unknown): Response | nu
     if (method === 'GET') return data(200, [...state.roles].sort((a, b) => a.name.localeCompare(b.name)));
     if (method === 'POST') {
       const b = bodyObject(body);
-      checkKnownKeys(b, ['name', 'description', 'admin_access', 'app_access']);
+      checkKnownKeys(b, ['name', 'description', 'admin_access', 'app_access', 'approve_change_sets']);
       const name = strField(b, 'name', true)!.trim();
       if (!name) fail(422, 'validation_error', 'name must not be empty');
       if (state.roles.some((r) => r.name.toLowerCase() === name.toLowerCase()) || name.toLowerCase() === 'public') {
@@ -1023,6 +1076,7 @@ function handleRoles(method: string, path: string, body: unknown): Response | nu
         admin_access: b.admin_access === true,
         app_access: b.app_access === true || b.admin_access === true,
         is_system: false,
+        approve_change_sets: approvalLevelOf(b) ?? 'none',
         created_at: stamp,
         updated_at: stamp
       };
@@ -1048,7 +1102,9 @@ function handleRoles(method: string, path: string, body: unknown): Response | nu
     if (role.id === 'public') return fail(400, 'invalid_operation', 'the public role cannot be edited');
     const real = role as MockRole;
     const b = bodyObject(body);
-    checkKnownKeys(b, ['name', 'description', 'admin_access', 'app_access']);
+    checkKnownKeys(b, ['name', 'description', 'admin_access', 'app_access', 'approve_change_sets']);
+    const level = approvalLevelOf(b);
+    if (level !== undefined) real.approve_change_sets = level;
     const name = strField(b, 'name');
     if (name !== undefined) {
       if (!name.trim()) fail(422, 'validation_error', 'name must not be empty');
@@ -1271,19 +1327,35 @@ function applyAgentFields(agent: Agent, b: Record<string, unknown>): void {
   if (runs !== undefined) agent.max_runs_per_day = runs;
   const toks = nullableInt(b, 'max_tokens_per_day');
   if (toks !== undefined) agent.max_tokens_per_day = toks;
+  const calls = nullableInt(b, 'max_tool_calls_per_day');
+  if (calls !== undefined) agent.max_tool_calls_per_day = calls;
 }
 
-const AGENT_KEYS = ['name', 'description', 'owner_user_id', 'autonomy_level', 'cap_role_id', 'max_runs_per_day', 'max_tokens_per_day'];
+const AGENT_KEYS = ['name', 'description', 'owner_user_id', 'autonomy_level', 'cap_role_id', 'max_runs_per_day', 'max_tokens_per_day', 'max_tool_calls_per_day'];
+
+/** An agent with today's counters next to its budgets. */
+function withUsage(agent: Agent): Agent {
+  const u = state.engine.usageOf(agent.id);
+  return {
+    ...agent,
+    usage: { day: u.day, resets_at: state.engine.resetsAt(), proposals: u.proposals, tool_calls: u.tool_calls, proposals_denied: u.proposals_denied, tool_calls_denied: u.tool_calls_denied }
+  };
+}
 
 function handleAgents(method: string, path: string, body: unknown, p: Principal): Response | null {
   const m = /^\/agents(?:\/([^/]+)(?:\/(pause|resume|tokens)(?:\/([^/]+))?)?)?$/.exec(path);
   if (!m) return null;
+  if (method === 'GET' && path === '/agents/mine') {
+    const me = requireUser(p);
+    if (me.agent) fail(403, 'forbidden', 'an agent cannot list agents');
+    return data(200, state.agents.filter((a) => a.owner_user_id === me.user.id).map(withUsage));
+  }
   const admin = requireAdmin(p);
   const id = m[1] ? decodeURIComponent(m[1]) : null;
   const sub = m[2] ?? null;
   const tokenId = m[3] ? decodeURIComponent(m[3]) : null;
   if (!id) {
-    if (method === 'GET') return data(200, [...state.agents].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())));
+    if (method === 'GET') return data(200, [...state.agents].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())).map(withUsage));
     if (method === 'POST') {
       const b = bodyObject(body);
       checkKnownKeys(b, AGENT_KEYS);
@@ -1299,6 +1371,7 @@ function handleAgents(method: string, path: string, body: unknown, p: Principal)
         cap_role_id: null,
         max_runs_per_day: null,
         max_tokens_per_day: null,
+        max_tool_calls_per_day: null,
         created_at: stamp,
         updated_at: stamp
       };
@@ -1310,7 +1383,7 @@ function handleAgents(method: string, path: string, body: unknown, p: Principal)
   }
   const agent = state.agents.find((a) => a.id === id) ?? fail(404, 'not_found', 'agent not found');
   if (sub === null) {
-    if (method === 'GET') return data(200, agent);
+    if (method === 'GET') return data(200, withUsage(agent));
     if (method === 'PATCH') {
       const b = bodyObject(body);
       checkKnownKeys(b, [...AGENT_KEYS, 'status']);
@@ -1371,6 +1444,142 @@ function handleAgents(method: string, path: string, body: unknown, p: Principal)
   return null;
 }
 
+
+/* ------------------------------------------------------------------ change sets */
+
+/** Run engine code and turn its errors into the HTTP errors of the server. */
+function engine<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof EngineError) throw new HttpError(e.status, e.code, e.message, e.details, e.code === 'agent_budget_exceeded' ? { 'Retry-After': '3600' } : {});
+    throw e;
+  }
+}
+
+function handleChangeSets(method: string, path: string, query: URLSearchParams, body: unknown, p: Principal): Response | null {
+  const m = /^\/change-sets(?:\/([^/]+)(?:\/(activity|approve|reject|undo))?)?$/.exec(path);
+  if (!m) return null;
+  const c = callerOf(p);
+  const e = state.engine;
+  const id = m[1] ? decodeURIComponent(m[1]) : null;
+  const sub = m[2] ?? null;
+  if (!id) {
+    if (method === 'GET') {
+      const status = query.get('status');
+      const risk = query.get('risk');
+      if (risk && !['instant', 'rewrite', 'destructive'].includes(risk)) fail(400, 'invalid_request', `unknown risk class '${risk}'`);
+      return data(200, e.list(c, { status, risk, author: query.get('author'), agent: query.get('agent'), limit: Number(query.get('limit') ?? 50) }));
+    }
+    if (method === 'POST') {
+      const b = bodyObject(body);
+      const out = engine(() =>
+        e.propose(c, { title: typeof b.title === 'string' ? b.title : '', reason: typeof b.reason === 'string' ? b.reason : '', ops: (Array.isArray(b.ops) ? b.ops : []) as never })
+      );
+      return data(201, { change_set: out.set, plan: out.plan, decision: out.decision, applied: out.applied });
+    }
+    return null;
+  }
+  if (!sub && method === 'GET') return data(200, engine(() => e.get(id, c)));
+  if (sub === 'activity' && method === 'GET') return data(200, engine(() => e.trail(id, c)));
+  if (sub === 'approve' && method === 'POST') return data(200, engine(() => e.approve(id, c)));
+  if (sub === 'reject' && method === 'POST') {
+    const b = isObj(body) ? body : {};
+    return data(200, engine(() => e.reject(id, c, typeof b.note === 'string' ? b.note : null)));
+  }
+  if (sub === 'undo' && method === 'POST') {
+    const out = engine(() => e.undo(id, c));
+    return data(201, { change_set: out.set, applied: out.applied });
+  }
+  return null;
+}
+
+/* -------------------------------------------------------------------------- mcp */
+
+const MCP_TOOLS = [
+  { name: 'describe_collection', description: 'Describe one collection: its fields and types.', inputSchema: { type: 'object', properties: { collection: { type: 'string' } }, required: ['collection'] } },
+  { name: 'propose_changes', description: 'Propose a change set (schema or content changes) for a person to review.', inputSchema: { type: 'object', properties: { title: { type: 'string' }, reason: { type: 'string' }, ops: { type: 'array' } }, required: ['title', 'ops'] } },
+  { name: 'get_change_set', description: 'Read one change set the agent may see.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+  { name: 'list_change_sets', description: "List the agent's own change sets.", inputSchema: { type: 'object', properties: { status: { type: 'string' }, limit: { type: 'number' } } } }
+];
+
+const rpcResult = (id: unknown, result: unknown) => json(200, { jsonrpc: '2.0', id, result });
+
+
+function handleMcp(method: string, path: string, body: unknown, p: Principal): Response | null {
+  if (path !== '/mcp') return null;
+  if (method !== 'POST') return json(405, errorBody('method_not_allowed', 'the MCP endpoint takes POST requests'));
+  const me = requireUser(p);
+  const b = isObj(body) ? body : {};
+  const id = b.id ?? null;
+  const params = isObj(b.params) ? b.params : {};
+  const answer = (res: Response) => res;
+  const fromTool = (run: () => unknown): Response => {
+    try {
+      const value = run();
+      return json(200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value, isError: false } });
+    } catch (err) {
+      const he = err instanceof EngineError ? err : err instanceof HttpError ? err : null;
+      if (!he) throw err;
+      const error = { code: he.code, message: he.message, status: he.status, ...(he.details === undefined ? {} : { details: he.details }) };
+      return json(200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ error }) }], structuredContent: { error }, isError: true } });
+    }
+  };
+  switch (b.method) {
+    case 'initialize':
+      return answer(rpcResult(id, { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'ochna-mock', version: '0' } }));
+    case 'tools/list':
+      return answer(rpcResult(id, { tools: MCP_TOOLS }));
+    case 'tools/call': {
+      const name = String(params.name ?? '');
+      const args = isObj(params.arguments) ? params.arguments : {};
+      if (!MCP_TOOLS.some((t) => t.name === name)) return answer(json(200, { jsonrpc: '2.0', id, error: { code: -32602, message: `unknown tool '${name}'` } }));
+      const c = callerOf(me);
+      return fromTool(() => {
+        if (c.agent) state.engine.consume(c.agent, 'tool_calls');
+        switch (name) {
+          case 'describe_collection': {
+            const col = state.collections.find((x) => x.name === args.collection);
+            if (!col) throw new EngineError(404, 'not_found', `collection '${String(args.collection)}' not found`);
+            try {
+              scopeFor(me, col.name, 'read');
+            } catch (err) {
+              if (err instanceof HttpError) throw new EngineError(403, 'forbidden', `no read access to '${col.name}'`);
+              throw err;
+            }
+            return { name: col.name, fields: [...SYSTEM_FIELDS.map((n) => ({ name: n, system: true })), ...col.fields.map((f) => ({ name: f.name, type: f.type, nullable: f.nullable, unique: f.unique }))] };
+          }
+          case 'propose_changes': {
+            const out = state.engine.propose(c, { title: String(args.title ?? ''), reason: String(args.reason ?? ''), ops: (Array.isArray(args.ops) ? args.ops : []) as never });
+            return {
+              id: out.set.id,
+              status: out.set.status,
+              risk: out.plan.risk,
+              applied: out.applied,
+              decision: out.decision,
+              next_step: out.applied
+                ? 'Applied: the change is live. A person can undo it.'
+                : out.set.status === 'proposed'
+                  ? `Not applied yet: a person must approve change set ${out.set.id} in Ochna before anything changes. Tell the user, and check back with get_change_set.`
+                  : 'Refused: nothing was changed. Fix the problems in decision.reasons and propose again.',
+              plan: out.plan,
+              change_set: { id: out.set.id, title: out.set.title, status: out.set.status, risk: out.set.risk }
+            };
+          }
+          case 'get_change_set': {
+            const set = state.engine.get(String(args.id ?? ''), c);
+            return { change_set: { id: set.id, title: set.title, status: set.status, risk: set.risk, applied_at: set.applied_at }, decision: set.decision, plan: set.plan };
+          }
+          default:
+            return { change_sets: state.engine.list(c, { status: typeof args.status === 'string' ? args.status : null, limit: typeof args.limit === 'number' ? args.limit : 20 }).map((s) => ({ id: s.id, title: s.title, status: s.status, risk: s.risk })) };
+        }
+      });
+    }
+    default:
+      return answer(json(200, { jsonrpc: '2.0', id, error: { code: -32601, message: `method not found: ${String(b.method)}` } }));
+  }
+}
+
 /* ----------------------------------------------------------------------- router */
 
 function readBody(init?: RequestInit): unknown {
@@ -1404,7 +1613,9 @@ function handle(method: string, url: URL, init?: RequestInit): Response {
     handleUsers(method, path, query, body, p) ??
     (path.startsWith('/roles') ? (requireAdmin(p), handleRoles(method, path, body)) : null) ??
     handleTokens(method, path, query, body, p) ??
-    handleAgents(method, path, body, p);
+    handleAgents(method, path, body, p) ??
+    handleChangeSets(method, path, query, body, p) ??
+    handleMcp(method, path, body, p);
   return res ?? fail(404, 'not_found', `no route for ${method} ${path}`);
 }
 

@@ -11,7 +11,7 @@ use axum::{
 use ochna_core::{Error, Value};
 use ochna_schema::{
     ApplyOptions, Change, ChangeReport, CollectionDef, CollectionMode, CollectionPatch, FieldDef,
-    FieldPatch, FieldType, FlexSettings, SchemaService, SchemaSnapshot,
+    FieldPatch, FieldType, FlexSettings, SchemaService, SchemaSnapshot, WorkflowMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -131,6 +131,11 @@ struct CreateCollectionBody {
     description: Option<String>,
     #[serde(default)]
     agent_hint: Option<String>,
+    /// `none` (default) or `draft_publish`: items get a `status` and the
+    /// publish / unpublish / schedule operations (ADR-013). The managed
+    /// workflow fields are added to `fields`.
+    #[serde(default)]
+    workflow: WorkflowMode,
     #[serde(default)]
     fields: Vec<FieldDef>,
     #[serde(default)]
@@ -183,6 +188,7 @@ async fn create_collection(
     };
     def.description = body.description;
     def.agent_hint = body.agent_hint;
+    def.workflow = body.workflow;
     let report = st
         .schema
         .apply_with(Change::CreateCollection(def), opts, &st.schema_audit(&who))
@@ -231,6 +237,10 @@ struct PatchCollectionBody {
     description: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option_text")]
     agent_hint: Option<Option<String>>,
+    /// Turn the draft / publish workflow on (`draft_publish`; the items that
+    /// exist become `published`) or off (`none`; drops the managed fields, a
+    /// `destructive` change that needs `confirm`).
+    workflow: Option<WorkflowMode>,
     #[serde(default)]
     confirm: bool,
 }
@@ -250,9 +260,10 @@ async fn update_collection(
         && body.max_attributes.is_none()
         && body.description.is_none()
         && body.agent_hint.is_none()
+        && body.workflow.is_none()
     {
         return Err(Error::validation(
-            "nothing to change: give description, agent_hint, infer_attributes and/or max_attributes",
+            "nothing to change: give description, agent_hint, workflow, infer_attributes and/or max_attributes",
         )
         .into());
     }
@@ -261,6 +272,7 @@ async fn update_collection(
         agent_hint: body.agent_hint,
         infer_attributes: body.infer_attributes,
         max_attributes: body.max_attributes,
+        workflow: body.workflow,
     };
     let report = st
         .schema

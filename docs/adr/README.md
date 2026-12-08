@@ -18,6 +18,7 @@ supersedes an earlier one rather than rewriting it.
 | [010](010-agent-principals.md) | Agents as principals with an owner, a permission cap and an autonomy level | Proposed |
 | [011](011-mcp-server.md) | MCP server for agents: read tools over Streamable HTTP, schema annotations | Proposed |
 | [012](012-change-sets.md) | Change sets: every agent write is planned, decided, applied in one transaction and undoable | Proposed |
+| [013](013-content-workflow.md) | Content workflow: opt-in draft/publish status, a `publish` permission and scheduled publishing | Proposed |
 | [016](016-resilience.md) | Resilience: schema freshness lease, readiness semantics, 503 for an unavailable database, flex isolation, request timeout | Proposed |
 
 Start a new ADR by copying [template.md](template.md) to the next free number. See

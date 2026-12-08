@@ -2,7 +2,7 @@
 //! by tests and the parity helper). Both walk the same typed element layout
 //! that [`crate::wsdl`] declares and [`crate::decode`] reads.
 
-use ochna_query::{Filter, Op, Target, ir::Record};
+use ochna_query::{Filter, Op, Target, WorkflowOp, ir::Record};
 use ochna_schema::{CollectionDef, FieldType, SchemaSnapshot};
 use serde_json::Value;
 
@@ -159,6 +159,33 @@ fn write_operation(w: &mut Writer, c: &CollectionDef, call: &Call) {
             write_record(w, c, "data", patch);
         }
         Call::BulkDelete { target, .. } => write_target(w, c, target.as_ref()),
+        Call::Workflow { id, op, .. } => {
+            w.leaf("id", &[], &id.to_string());
+            match op {
+                WorkflowOp::Publish => {}
+                WorkflowOp::Unpublish { archive } => {
+                    if *archive {
+                        w.leaf("archive", &[], "true");
+                    }
+                }
+                WorkflowOp::Schedule {
+                    publish_at,
+                    unpublish_at,
+                } => {
+                    for (tag, v) in [("publishAt", publish_at), ("unpublishAt", unpublish_at)] {
+                        match v {
+                            None => {}
+                            Some(None) => {
+                                w.empty(tag, &[("xsi:nil", "true")]);
+                            }
+                            Some(Some(t)) => {
+                                w.leaf(tag, &[], t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     w.close();
 }

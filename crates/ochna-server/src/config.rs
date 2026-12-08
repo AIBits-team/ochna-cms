@@ -10,6 +10,64 @@ use uuid::Uuid;
 /// Default maximum request body (2 MiB).
 pub const DEFAULT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Default seconds between scheduler passes.
+pub const DEFAULT_SCHEDULER_INTERVAL_SECS: u64 = 10;
+/// Default most items one scheduler transaction claims.
+pub const DEFAULT_SCHEDULER_BATCH: u32 = 100;
+
+/// The background task that publishes and unpublishes items on schedule
+/// (`publish_at` / `unpublish_at`, ADR-013). Every node runs one; they need no
+/// coordination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerOptions {
+    /// Time between passes; `None` turns the task off on this node (scheduled
+    /// items then wait for a node that has it on).
+    pub interval: Option<std::time::Duration>,
+    /// Most items one pass claims per collection and direction in one
+    /// transaction (1 to 1000); a pass repeats until nothing is left due.
+    pub batch: u32,
+}
+
+impl Default for SchedulerOptions {
+    fn default() -> Self {
+        SchedulerOptions {
+            interval: Some(std::time::Duration::from_secs(
+                DEFAULT_SCHEDULER_INTERVAL_SECS,
+            )),
+            batch: DEFAULT_SCHEDULER_BATCH,
+        }
+    }
+}
+
+impl SchedulerOptions {
+    /// `OCHNA_SCHEDULER_INTERVAL_SECS` (0 = off) and `OCHNA_SCHEDULER_BATCH`.
+    pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let number = |key: &str| -> Result<Option<u64>> {
+            match get(key).filter(|s| !s.trim().is_empty()) {
+                None => Ok(None),
+                Some(raw) => raw.trim().parse::<u64>().map(Some).map_err(|_| {
+                    Error::Config(format!("{key} must be a non-negative number, got '{raw}'"))
+                }),
+            }
+        };
+        let secs =
+            number("OCHNA_SCHEDULER_INTERVAL_SECS")?.unwrap_or(DEFAULT_SCHEDULER_INTERVAL_SECS);
+        let batch = match number("OCHNA_SCHEDULER_BATCH")? {
+            None => DEFAULT_SCHEDULER_BATCH,
+            Some(n) if (1..=1000).contains(&n) => n as u32,
+            Some(n) => {
+                return Err(Error::Config(format!(
+                    "OCHNA_SCHEDULER_BATCH must be between 1 and 1000, got {n}"
+                )));
+            }
+        };
+        Ok(SchedulerOptions {
+            interval: (secs > 0).then(|| std::time::Duration::from_secs(secs)),
+            batch,
+        })
+    }
+}
+
 /// Which browser origins may call the API.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CorsPolicy {
@@ -86,6 +144,8 @@ pub struct ServerOptions {
     /// The flex database (`OCHNA_FLEX_*`). `None`: flex collections are not
     /// available and creating one is refused.
     pub flex: Option<ochna_flex::FlexConfig>,
+    /// Scheduled publishing (`OCHNA_SCHEDULER_*`).
+    pub scheduler: SchedulerOptions,
 }
 
 impl ServerOptions {
@@ -101,6 +161,7 @@ impl ServerOptions {
             soap: ochna_soap::SoapConfig::default(),
             mcp: ochna_mcp::McpOptions::default(),
             flex: None,
+            scheduler: SchedulerOptions::default(),
         }
     }
 
@@ -204,6 +265,7 @@ impl ServerOptions {
             soap,
             mcp,
             flex,
+            scheduler: SchedulerOptions::from_lookup(&get)?,
         })
     }
 }
@@ -338,6 +400,31 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn scheduler_options() {
+        let o = ServerOptions::from_lookup(lookup(&[("OCHNA_JWT_SECRET", SECRET)])).unwrap();
+        assert_eq!(o.scheduler, SchedulerOptions::default());
+        let o = ServerOptions::from_lookup(lookup(&[
+            ("OCHNA_JWT_SECRET", SECRET),
+            ("OCHNA_SCHEDULER_INTERVAL_SECS", "0"),
+            ("OCHNA_SCHEDULER_BATCH", "5"),
+        ]))
+        .unwrap();
+        assert_eq!(o.scheduler.interval, None);
+        assert_eq!(o.scheduler.batch, 5);
+        for (k, v) in [
+            ("OCHNA_SCHEDULER_INTERVAL_SECS", "soon"),
+            ("OCHNA_SCHEDULER_BATCH", "0"),
+            ("OCHNA_SCHEDULER_BATCH", "1001"),
+        ] {
+            assert!(
+                ServerOptions::from_lookup(lookup(&[("OCHNA_JWT_SECRET", SECRET), (k, v)]))
+                    .is_err(),
+                "{k}={v}"
+            );
+        }
     }
 
     #[test]

@@ -27,5 +27,5 @@ pub use filter::{
 };
 pub use ir::{
     CreateOp, DEFAULT_LIMIT, DeleteOp, FieldSelector, MAX_BATCH, MAX_LIMIT, Operation, Output,
-    ReadOp, Record, Scope, SortSpec, Target, UpdateOp,
+    ReadOp, Record, Scope, SortSpec, Target, UpdateOp, WorkflowOp,
 };

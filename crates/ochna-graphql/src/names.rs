@@ -95,6 +95,23 @@ pub struct CollectionNames {
     pub update_many: String,
     pub delete: String,
     pub delete_many: String,
+    /// Content workflow mutations; only collections with a workflow have them.
+    pub workflow: Option<WorkflowNames>,
+}
+
+/// Root fields of the content workflow (ADR-013).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowNames {
+    /// `publish_article(id)`.
+    pub publish: String,
+    /// `publish_article_many(keys | filter)`.
+    pub publish_many: String,
+    /// `unpublish_article(id, archive)`.
+    pub unpublish: String,
+    /// `unpublish_article_many(keys | filter, archive)`.
+    pub unpublish_many: String,
+    /// `schedule_article(id, publish_at, unpublish_at)`.
+    pub schedule: String,
 }
 
 /// Names for the whole snapshot.
@@ -108,7 +125,7 @@ impl Names {
         let mut types = Unique::with(FIXED_TYPES);
         let mut roots = Unique::default();
         let mut collections = BTreeMap::new();
-        for name in snapshot.collections.keys() {
+        for (name, def) in &snapshot.collections {
             let p = pascal(name);
             let object = types.claim(p.clone());
             let filter = types.claim(format!("{p}Filter"));
@@ -136,6 +153,13 @@ impl Names {
                     update_many: roots.claim(format!("update_{name}_many")),
                     delete: roots.claim(format!("delete_{name}")),
                     delete_many: roots.claim(format!("delete_{name}_many")),
+                    workflow: def.has_workflow().then(|| WorkflowNames {
+                        publish: roots.claim(format!("publish_{name}")),
+                        publish_many: roots.claim(format!("publish_{name}_many")),
+                        unpublish: roots.claim(format!("unpublish_{name}")),
+                        unpublish_many: roots.claim(format!("unpublish_{name}_many")),
+                        schedule: roots.claim(format!("schedule_{name}")),
+                    }),
                 },
             );
         }

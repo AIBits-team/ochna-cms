@@ -32,6 +32,8 @@ axum = { workspace = true, optional = true }
 http-body = { version = "1", optional = true }
 
 [dev-dependencies]
+# Enables the mock platforms for this crate's own tests, so `cargo test -p ochna-omni` works alone.
+ochna-omni = { path = ".", features = ["test-support"] }
 axum.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

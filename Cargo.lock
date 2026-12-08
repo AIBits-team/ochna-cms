@@ -1780,6 +1780,7 @@ dependencies = [
  "http-body",
  "ochna-audit",
  "ochna-auth",
+ "ochna-omni",
  "reqwest",
  "serde",
  "serde_json",

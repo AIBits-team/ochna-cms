@@ -46,6 +46,26 @@ fn auth_err(e: ochna_auth::AuthError) -> Error {
     }
 }
 
+/// How long the server keeps serving requests that are already in flight after
+/// SIGTERM/SIGINT before it exits anyway (`OCHNA_SHUTDOWN_GRACE_SECS`).
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Run `serve` (a server whose graceful shutdown is wired to the same event as
+/// `signalled`), but stop waiting for it `grace` after `signalled` fires: a
+/// request that never finishes must not keep the process alive forever.
+/// `None`: the grace period ran out.
+pub async fn with_shutdown_deadline<T>(
+    serve: impl std::future::Future<Output = T>,
+    signalled: impl std::future::Future<Output = ()>,
+    grace: Duration,
+) -> Option<T> {
+    tokio::pin!(serve);
+    tokio::select! {
+        r = &mut serve => Some(r),
+        () = async { signalled.await; tokio::time::sleep(grace).await } => None,
+    }
+}
+
 /// Deletes expired refresh tokens now and then; stops when dropped.
 struct PurgeTask(tokio::task::JoinHandle<()>);
 
@@ -91,13 +111,22 @@ impl Node {
     /// the first administrator if configured, start the listeners and build
     /// the router.
     pub async fn start(cfg: &Config, opts: ServerOptions) -> Result<Node> {
-        let pool = ochna_db::connect(&cfg.database_url, cfg.db_max_connections).await?;
+        let pool = ochna_db::connect_with(
+            &cfg.database_url,
+            ochna_db::PoolSettings {
+                max_connections: cfg.db_max_connections,
+                acquire_timeout: cfg.db_acquire_timeout,
+                connect_wait: cfg.db_connect_wait,
+            },
+        )
+        .await?;
         Node::start_with_pool(
             pool,
             cfg.node_id.clone(),
             SyncConfig {
                 debounce: cfg.sync_debounce,
                 poll_interval: cfg.sync_poll_interval,
+                lease: cfg.schema_lease,
             },
             opts,
         )
@@ -150,17 +179,16 @@ impl Node {
             }))
         };
 
-        // The flex database is opened only when configured.
+        let mut service = SchemaService::start(pool, node_id)
+            .await?
+            .with_lease(sync_cfg.lease);
+        // The flex database is opened only when configured. A node starts
+        // even when it is down (flex requests answer 503 until it is back).
         let flex = match &opts.flex {
-            Some(cfg) => Some(flex::FlexRuntime::connect(cfg).await?),
+            Some(cfg) => Some(flex::FlexRuntime::connect(cfg, &service).await?),
             None => None,
         };
-        let mut service = SchemaService::start(pool, node_id).await?;
         if let Some(flex) = &flex {
-            // Create what a previous, interrupted mirror left out.
-            if let Err(e) = flex.reconcile(&service.snapshot()).await {
-                tracing::error!(error = %e, "reconciling flex collections failed");
-            }
             service = service.with_flex_hook(flex.clone());
         }
         let sync = sync::spawn(service.clone(), sync_cfg);
@@ -185,7 +213,8 @@ impl Node {
             .with_flex(flex)
             .with_graphql(opts.graphql.clone())
             .with_soap(opts.soap.clone())
-            .with_mcp(opts.mcp.clone());
+            .with_mcp(opts.mcp.clone())
+            .with_request_timeout(opts.request_timeout);
         let changesets = state.changesets.clone();
         let enforcer = state.enforcer();
         let scheduler = SchedulerTask(opts.scheduler.interval.map(|every| {
@@ -221,5 +250,31 @@ impl Node {
             _purge: purge,
             _omni_worker: omni_worker,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_will_not_drain_is_abandoned_after_the_grace_period() {
+        let started = std::time::Instant::now();
+        let r = with_shutdown_deadline(
+            std::future::pending::<()>(),
+            std::future::ready(()),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(r.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // a server that finishes in time returns its result
+        let r = with_shutdown_deadline(
+            async { 7 },
+            std::future::pending::<()>(),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(r, Some(7));
     }
 }

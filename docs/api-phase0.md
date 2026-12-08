@@ -89,8 +89,10 @@ Liveness. `200 {"status":"ok"}`. Does not touch the database.
 
 ### `GET /ready`
 
-Readiness. `200 {"status":"ready","node_id":"node-a","version":5}` when the database answers. `503
-{"status":"unavailable","node_id":"node-a"}` otherwise.
+Readiness. `200 {"status":"ready","node_id":"node-a","version":5}` when the database answers and this node's schema
+is at the database's version (a node that is behind reloads before it answers; with a flex database configured the body
+also has `"flex":"available"|"unavailable"`, which does not change the status code). `503
+{"status":"unavailable","node_id":"node-a"}` otherwise, within 2 seconds. See [resilience.md](resilience.md).
 
 ### `GET /schema`
 

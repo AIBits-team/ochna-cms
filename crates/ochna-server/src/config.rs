@@ -131,6 +131,8 @@ pub struct ServerOptions {
     pub auth: AuthConfig,
     pub cors: CorsPolicy,
     pub body_limit: usize,
+    /// Longest a request may take (`OCHNA_REQUEST_TIMEOUT_SECS`, default 30; `0`: no limit).
+    pub request_timeout: std::time::Duration,
     /// Created when the database has no users yet.
     pub admin: Option<AdminBootstrap>,
     /// The GraphQL adapter (`OCHNA_GRAPHQL_*`).
@@ -156,6 +158,7 @@ impl ServerOptions {
             auth,
             cors: CorsPolicy::None,
             body_limit: DEFAULT_BODY_LIMIT_BYTES,
+            request_timeout: crate::state::DEFAULT_REQUEST_TIMEOUT,
             admin: None,
             graphql: ochna_graphql::GraphqlOptions::default(),
             soap: ochna_soap::SoapConfig::default(),
@@ -219,6 +222,18 @@ impl ServerOptions {
             None => DEFAULT_BODY_LIMIT_BYTES,
         };
 
+        let request_timeout =
+            match get("OCHNA_REQUEST_TIMEOUT_SECS").filter(|s| !s.trim().is_empty()) {
+                Some(raw) => {
+                    std::time::Duration::from_secs(raw.trim().parse::<u64>().map_err(|_| {
+                        Error::Config(format!(
+                            "OCHNA_REQUEST_TIMEOUT_SECS must be a number of seconds, got '{raw}'"
+                        ))
+                    })?)
+                }
+                None => crate::state::DEFAULT_REQUEST_TIMEOUT,
+            };
+
         let admin = match (
             get("OCHNA_ADMIN_EMAIL").filter(|s| !s.trim().is_empty()),
             get("OCHNA_ADMIN_PASSWORD").filter(|s| !s.is_empty()),
@@ -250,6 +265,7 @@ impl ServerOptions {
             auth,
             cors,
             body_limit,
+            request_timeout,
             admin,
             graphql,
             soap,
@@ -327,6 +343,25 @@ mod tests {
             ServerOptions::from_lookup(lookup(&[
                 ("OCHNA_JWT_SECRET", SECRET),
                 ("OCHNA_BODY_LIMIT_BYTES", "0")
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn request_timeout_setting() {
+        let o = ServerOptions::from_lookup(lookup(&[("OCHNA_JWT_SECRET", SECRET)])).unwrap();
+        assert_eq!(o.request_timeout, std::time::Duration::from_secs(30));
+        let o = ServerOptions::from_lookup(lookup(&[
+            ("OCHNA_JWT_SECRET", SECRET),
+            ("OCHNA_REQUEST_TIMEOUT_SECS", "0"),
+        ]))
+        .unwrap();
+        assert!(o.request_timeout.is_zero());
+        assert!(
+            ServerOptions::from_lookup(lookup(&[
+                ("OCHNA_JWT_SECRET", SECRET),
+                ("OCHNA_REQUEST_TIMEOUT_SECS", "soon"),
             ]))
             .is_err()
         );

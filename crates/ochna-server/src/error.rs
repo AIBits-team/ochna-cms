@@ -171,7 +171,28 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// `503 database_unavailable` with `Retry-After`: the database cannot be
+/// reached right now (a lost connection, a pool that timed out, a server that
+/// is restarting). Clients and load balancers can tell it from a bug (500).
+fn unavailable_response(cause: &sqlx::Error) -> Response {
+    error!(error = %cause, "database unavailable");
+    let mut resp = respond(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "database_unavailable",
+        "the database is unavailable, retry shortly",
+        None,
+    );
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 fn domain_response(e: Error) -> Response {
+    if let Error::Database(inner) = &e
+        && ochna_db::is_unavailable(inner)
+    {
+        return unavailable_response(inner);
+    }
     let status = domain_status(&e);
     // Do not leak driver internals for unexpected failures.
     let message = match &e {
@@ -198,6 +219,11 @@ fn domain_response(e: Error) -> Response {
 }
 
 fn query_response(e: QueryError) -> Response {
+    if let QueryError::Database(inner) = &e
+        && ochna_db::is_unavailable(inner)
+    {
+        return unavailable_response(inner);
+    }
     let status = query_status(&e);
     match &e {
         QueryError::Database(inner) => {
@@ -232,6 +258,11 @@ fn query_response(e: QueryError) -> Response {
 }
 
 fn auth_response(e: AuthError) -> Response {
+    if let AuthError::Database(inner) = &e
+        && ochna_db::is_unavailable(inner)
+    {
+        return unavailable_response(inner);
+    }
     let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     match &e {
         AuthError::Database(_)
@@ -313,6 +344,29 @@ mod tests {
             let msg = v["error"]["message"].as_str().unwrap();
             assert!(!msg.contains("secret") && !msg.contains("boom"), "{msg}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_database_is_503_with_retry_after_not_500() {
+        let io = || sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let cases = vec![
+            ApiError::Domain(Error::Database(sqlx::Error::PoolTimedOut)),
+            ApiError::Query(QueryError::Database(io())),
+            ApiError::Auth(AuthError::Database(sqlx::Error::PoolClosed)),
+        ];
+        for e in cases {
+            let resp = e.into_response();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers()[RETRY_AFTER], "1");
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["error"]["code"], "database_unavailable");
+        }
+        // a bad statement is still a bug (500), not "unavailable"
+        let resp = ApiError::Domain(Error::Database(sqlx::Error::RowNotFound)).into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

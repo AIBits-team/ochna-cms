@@ -111,6 +111,10 @@ pub(crate) struct Executor<'a> {
     /// The set being applied (`None` in a dry run): recorded with every
     /// write in the activity log.
     pub change_set: Option<Uuid>,
+    /// The set is an undo: it only reverses what was already approved, so a
+    /// person without administrator rights may carry schema operations in
+    /// it like an agent may (an approver's authority applies them).
+    pub is_undo: bool,
 }
 
 /// A person (not an agent) with administrator rights.
@@ -259,9 +263,9 @@ impl Executor<'_> {
             // An agent may propose schema changes without administrator
             // rights; a human administrator's approval applies them (ADR-012
             // amendment). Everyone else needs the rights themselves.
-            ChangeOp::Schema(_) if !admin && self.who.is_agent() => {
+            ChangeOp::Schema(_) if !admin && (self.who.is_agent() || self.is_undo) => {
                 PermissionVerdict::approver_needed(
-                    "schema changes need an administrator: this agent is not one, so the \
+                    "schema changes need an administrator: the author is not one, so the \
                      approval of a person who may approve this change applies them",
                 )
             }

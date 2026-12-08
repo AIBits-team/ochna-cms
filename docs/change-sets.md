@@ -18,7 +18,8 @@ propose -> plan (dry run) -> decide -> approve -> apply (one transaction) -> und
 2. The **decision** is `auto_apply`, `needs_approval` or `refused` (see [Decisions](#decisions)).
    A refused set is stored as `rejected`. A set from an agent whose decision is `auto_apply` is applied
    right away. Sets proposed by a person are never applied on their own: they wait for `approve`.
-3. `POST /change-sets/{id}/approve` (human administrators; agents never approve) applies the set in ONE
+3. `POST /change-sets/{id}/approve` (human administrators and designated approvers, see
+   [Who may approve](#who-may-approve); agents never approve) applies the set in ONE
    transaction with the **author's** permissions, not the approver's (one exception: schema operations
    proposed by an agent without administrator rights, see [Who applies schema operations](#who-applies-schema-operations)). If the schema changed since the plan, the set is
    re-planned first; if the plan is different now, nothing is applied, the set stays `proposed` with
@@ -39,14 +40,22 @@ use the MCP tools `propose_changes`, `get_change_set` and `list_change_sets` ([m
 | Method and path | Who | What |
 | --------------- | --- | ---- |
 | `POST /change-sets` | any authenticated caller | propose; returns `201 {data: {change_set, plan, decision, applied}}` |
-| `GET /change-sets?status=&limit=&offset=` | administrators see all, others their own (a user also sees their agents' sets) | newest first, `limit` 1..200 (default 50) |
-| `GET /change-sets/{id}` | administrators, the author | one set with operations, last plan and decision |
-| `POST /change-sets/{id}/plan` | administrators, the author | re-plan a proposed set now |
-| `POST /change-sets/{id}/approve` | human administrators | apply; `200` with the applied set |
-| `POST /change-sets/{id}/reject` | administrators, the author | body optional: `{"note": "..."}` |
-| `POST /change-sets/{id}/undo` | administrators, the author | `201` with the undo set (applied for an administrator) |
+| `GET /change-sets?status=&limit=&offset=` | administrators and designated approvers see all, others their own (a user also sees their agents' sets) | newest first, `limit` 1..200 (default 50); every set carries `abilities` |
+| `GET /change-sets/{id}` | administrators, designated approvers, the author | one set with operations, last plan, decision and `abilities` |
+| `GET /change-sets/{id}/activity` | whoever may see the set | its activity trail (see [Activity log](#activity-log)), oldest first |
+| `POST /change-sets/{id}/plan` | whoever may see the set | re-plan a proposed set now |
+| `POST /change-sets/{id}/approve` | human administrators, designated approvers | apply; `200` with the applied set |
+| `POST /change-sets/{id}/reject` | administrators, designated approvers, the author | body optional: `{"note": "..."}` |
+| `POST /change-sets/{id}/undo` | administrators, designated approvers, the author | `201` with the undo set (applied at once for a person whose approval ability covers it) |
 
-Errors use the usual envelope. Specific codes: `change_set_conflict` (409, `details.plan` is the new
+`abilities` is what the caller may do with the set right now, so a UI need not repeat the rules:
+`{"approve": {"allowed": false, "code": "separation_of_duties", "reason": "..."}, "reject": {...}, "undo": {...},
+"undo_applies_now": true}`. Codes: `forbidden`, `approval_level_too_low`, `separation_of_duties`, `invalid_state`,
+`not_reversible`.
+
+Errors use the usual envelope. Specific codes: `approval_level_too_low` and `separation_of_duties` (403, see
+[Who may approve](#who-may-approve)), `agent_budget_exceeded` (429, an agent's daily proposal budget, see
+[mcp.md](mcp.md#agent-budgets)), `change_set_conflict` (409, `details.plan` is the new
 plan), `apply_failed` (422, everything was rolled back, the set is `failed`; `details.seq` is the
 failing operation, `details.cause` the underlying code such as `forbidden`, `conflict`,
 `field_not_allowed`), `invalid_state` (409, for example approving a set that is not proposed),
@@ -180,6 +189,22 @@ At plan and apply time an agent author's permissions are rebuilt from its accoun
 inactive owner is refused, so approving a paused agent's pending set fails (`403`, the set becomes
 `failed`) instead of running with the owner's rights.
 
+### Who may approve
+
+([ADR-015](adr/015-change-set-approvers-and-agent-budgets.md).) A role has `approve_change_sets`: `none` (default),
+`instant`, `rewrite` or `destructive`, the highest risk class its holders may approve (`rewrite` covers `instant`, and so
+on). Set it with `POST/PATCH /roles`; `GET /users/me` reports the caller's effective value. Then:
+
+- a human **administrator** approves anything, permission changes included;
+- a **designated approver** approves sets whose risk class their ability covers, never permission changes, and never a
+  set they proposed or one of their own agents proposed (`separation_of_duties`); an undo set is exempt;
+- an **agent** never approves; the fixed rule (destructive steps and permission changes need a person) is unchanged;
+- designated approvers and administrators see every change set; they may also reject and undo.
+
+Undoing a set that added a field drops the field, which is `destructive`: it is applied at once only by an administrator
+or a `destructive` approver, otherwise the undo set waits. Undoing a deleted item (`item_restore`) stays administrators
+only.
+
 ### Who applies schema operations
 
 Schema operations need administrator rights. An agent whose owner and cap role are both administrator
@@ -257,6 +282,7 @@ its id, so `GET /activity?change_set=<id>` shows the whole story:
 | `change_set.apply` | the author | applied (summary: `auto`, `approved_by`) |
 | `change_set.reject` | who rejected it | rejected (summary: `note`) |
 | `change_set.undo` | who asked | an undo set was created for this set (summary: `undo_set`) |
+| `agent.budget_exceeded` | the agent | an agent's daily budget refused a request (not tied to a set; item `$agents/<id>`) |
 | `item.create` / `item.update` / `item.delete` | the author | each item write, with its revision |
 | `schema.apply` | the author | each schema operation, with a `$schema` revision of the collection |
 

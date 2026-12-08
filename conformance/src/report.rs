@@ -175,6 +175,7 @@ fn group_title(group: &str) -> String {
         "err" => "Errors and validation",
         "schema" => "Schema changes without a restart",
         "workflow" => "Content workflow: draft/publish, visibility, scheduling (ADR-013)",
+        "flex" => "Flex collections: every scenario above on EAV storage, unique attributes, promotion to typed (ADR-008, ADR-018)",
         other => other,
     }
     .to_string()

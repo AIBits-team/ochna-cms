@@ -123,7 +123,9 @@ pub enum Operation {
     /// the typed operations that create the table and its indexes; the copy of
     /// the items runs after them, inside the same registry transaction, by the
     /// flex hook. The removal of the flex data happens after the commit.
-    PromoteCollection { collection: String },
+    PromoteCollection {
+        collection: String,
+    },
 }
 
 impl Operation {
@@ -265,16 +267,15 @@ impl Plan {
         self.operations
             .iter()
             .map(|p| {
-                let (description, sql) = if p.flex
-                    && !matches!(p.operation, Operation::PromoteCollection { .. })
-                {
-                    (
-                        format!("flex, no DDL: {}", p.operation.description()),
-                        Vec::new(),
-                    )
-                } else {
-                    (p.operation.description(), ddl::compile(&p.operation)?)
-                };
+                let (description, sql) =
+                    if p.flex && !matches!(p.operation, Operation::PromoteCollection { .. }) {
+                        (
+                            format!("flex, no DDL: {}", p.operation.description()),
+                            Vec::new(),
+                        )
+                    } else {
+                        (p.operation.description(), ddl::compile(&p.operation)?)
+                    };
                 Ok(CompiledOp {
                     kind: p.operation.kind().to_string(),
                     class: p.class,
@@ -975,7 +976,10 @@ mod tests {
         let mut flex = typed.clone();
         flex.mode = crate::model::CollectionMode::Flex;
         let e = diff(Some(&typed), Some(&flex)).unwrap_err();
-        assert!(e.to_string().contains("only a flex collection can be promoted"));
+        assert!(
+            e.to_string()
+                .contains("only a flex collection can be promoted")
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 mod edges;
 mod errors;
 mod fixtures;
+mod flex;
 mod lists;
 mod perms;
 mod schema;
@@ -22,8 +23,15 @@ pub fn all() -> Vec<Scenario> {
     v.extend(perms::matrix_scenarios());
     v.extend(schema::scenarios());
     v.extend(workflow::scenarios());
+    // The same scenarios on flex collections (ADR-008), plus the ones that only
+    // exist for flex (unique attributes, promotion), see `flex.rs`.
+    let flex = flex::variants(&v);
+    v.extend(flex);
+    v.extend(flex::scenarios());
     // Report order: a group's scenarios stay together whichever module wrote them.
-    const ORDER: [&str; 7] = ["list", "get", "write", "err", "perm", "schema", "workflow"];
+    const ORDER: [&str; 8] = [
+        "list", "get", "write", "err", "perm", "schema", "workflow", "flex",
+    ];
     v.sort_by_key(|s| {
         ORDER
             .iter()

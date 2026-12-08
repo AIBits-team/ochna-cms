@@ -160,8 +160,14 @@ async fn racing_creates_and_updates_have_one_winner() {
             }
             statuses.push(s);
         }
-        let created = statuses.iter().filter(|s| **s == StatusCode::CREATED).count();
-        let conflicts = statuses.iter().filter(|s| **s == StatusCode::CONFLICT).count();
+        let created = statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CREATED)
+            .count();
+        let conflicts = statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count();
         assert_eq!((created, conflicts), (1, 4), "round {round}: {statuses:?}");
     }
     // updates racing for one value: rows 0..5 all try to become "target"
@@ -191,7 +197,14 @@ async fn racing_creates_and_updates_have_one_winner() {
         }
     }
     assert_eq!(ok, 1);
-    let (_, b) = env.admin.get(&list_uri("fu", &json!({"slug": "target"}), "meta=total_count")).await;
+    let (_, b) = env
+        .admin
+        .get(&list_uri(
+            "fu",
+            &json!({"slug": "target"}),
+            "meta=total_count",
+        ))
+        .await;
     assert_eq!(b["meta"]["total_count"], 1);
     // the flex database agrees: no duplicate value in the table
     let flex = env.flex_pool().await;
@@ -229,7 +242,10 @@ async fn schema_changes_on_unique_fields() {
     // making a field with duplicates unique: rewrite class, needs confirm, then refused whole
     let (s, b) = env
         .admin
-        .patch(&format!("{fields}/code?dry_run=true"), json!({"unique": true}))
+        .patch(
+            &format!("{fields}/code?dry_run=true"),
+            json!({"unique": true}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["class"], "rewrite", "{b}");
@@ -251,15 +267,13 @@ async fn schema_changes_on_unique_fields() {
     // nothing changed on either side
     assert_eq!(field_def(&env, "f", "code").await.unwrap()["unique"], false);
     let flex = env.flex_pool().await;
-    let idx: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'")
-        .fetch_one(&flex)
-        .await
-        .unwrap();
+    let idx: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'")
+            .fetch_one(&flex)
+            .await
+            .unwrap();
     assert_eq!(idx, 0);
-    let (s, _) = env
-        .admin
-        .post("/items/f", json!({"code": "a"}))
-        .await;
+    let (s, _) = env.admin.post("/items/f", json!({"code": "a"})).await;
     assert_eq!(s, StatusCode::CREATED, "still not unique");
 
     // after cleaning up, it works and is enforced
@@ -282,12 +296,21 @@ async fn schema_changes_on_unique_fields() {
     // a new unique field on a populated collection: fine while nobody has a value
     let (s, b) = env
         .admin
-        .post(fields, json!({"name": "ext", "type": "string", "unique": true}))
+        .post(
+            fields,
+            json!({"name": "ext", "type": "string", "unique": true}),
+        )
         .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (s, b) = env.admin.post("/items/f", json!({"code": "z", "ext": "e"})).await;
+    let (s, b) = env
+        .admin
+        .post("/items/f", json!({"code": "z", "ext": "e"}))
+        .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (s, b) = env.admin.post("/items/f", json!({"code": "y", "ext": "e"})).await;
+    let (s, b) = env
+        .admin
+        .post("/items/f", json!({"code": "y", "ext": "e"}))
+        .await;
     assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "conflict"));
     // ... but a unique field with a default cannot be added to several rows
     let (s, b) = env
@@ -317,16 +340,32 @@ async fn schema_changes_on_unique_fields() {
         .await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     let n = field_def(&env, "f", "n").await.unwrap();
-    assert_eq!((n["type"].as_str(), n["unique"].as_bool()), (Some("string"), Some(false)));
-    let (_, b) = env.admin.get("/items/f?filter=%7B%22n%22%3A%7B%22_eq%22%3A%2207%22%7D%7D").await;
-    assert_eq!(b["data"].as_array().unwrap().len(), 1, "values are untouched: {b}");
+    assert_eq!(
+        (n["type"].as_str(), n["unique"].as_bool()),
+        (Some("string"), Some(false))
+    );
+    let (_, b) = env
+        .admin
+        .get("/items/f?filter=%7B%22n%22%3A%7B%22_eq%22%3A%2207%22%7D%7D")
+        .await;
+    assert_eq!(
+        b["data"].as_array().unwrap().len(),
+        1,
+        "values are untouched: {b}"
+    );
     // ext: retype to text keeps the guarantee (index moves tables)
     let (s, b) = env
         .admin
-        .patch(&format!("{fields}/ext?confirm=true"), json!({"type": "text"}))
+        .patch(
+            &format!("{fields}/ext?confirm=true"),
+            json!({"type": "text"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    let (s, b) = env.admin.post("/items/f", json!({"code": "x", "ext": "e"})).await;
+    let (s, b) = env
+        .admin
+        .post("/items/f", json!({"code": "x", "ext": "e"}))
+        .await;
     assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "conflict"));
     // removing unique lifts it, dropping the field drops the index
     let (s, _) = env
@@ -334,17 +373,21 @@ async fn schema_changes_on_unique_fields() {
         .patch(&format!("{fields}/ext"), json!({"unique": false}))
         .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = env.admin.post("/items/f", json!({"code": "w", "ext": "e"})).await;
+    let (s, _) = env
+        .admin
+        .post("/items/f", json!({"code": "w", "ext": "e"}))
+        .await;
     assert_eq!(s, StatusCode::CREATED);
     let (s, _) = env
         .admin
         .delete(&format!("{fields}/code?confirm=true"))
         .await;
     assert_eq!(s, StatusCode::OK);
-    let idx: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'")
-        .fetch_one(&flex)
-        .await
-        .unwrap();
+    let idx: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'")
+            .fetch_one(&flex)
+            .await
+            .unwrap();
     assert_eq!(idx, 0, "no unique attributes left, no indexes left");
     env.cleanup().await;
 }
@@ -374,14 +417,21 @@ async fn the_registry_and_the_indexes_agree() {
     for f in ["slug", "n"] {
         assert_eq!(field_def(&env, "fu", f).await.unwrap()["unique"], true);
     }
-    assert_eq!(field_def(&env, "fu", "note").await.unwrap()["unique"], false);
+    assert_eq!(
+        field_def(&env, "fu", "note").await.unwrap()["unique"],
+        false
+    );
     // dropping the collection removes its indexes, so the name can be reused
-    let (s, _) = env.admin.delete("/schema/collections/fu?confirm=true").await;
+    let (s, _) = env
+        .admin
+        .delete("/schema/collections/fu?confirm=true")
+        .await;
     assert_eq!(s, StatusCode::OK);
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'")
-        .fetch_one(&flex)
-        .await
-        .unwrap();
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'")
+            .fetch_one(&flex)
+            .await
+            .unwrap();
     assert_eq!(left, 0);
     env.cleanup().await;
 }

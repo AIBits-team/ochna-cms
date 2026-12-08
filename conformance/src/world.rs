@@ -9,6 +9,7 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use ochna_auth::{AuthConfig, PasswordParams};
+use ochna_flex::{FlexConfig, FlexStore};
 use ochna_schema::{SchemaSnapshot, sync::SyncConfig};
 use ochna_server::{CorsPolicy, Node, ServerOptions};
 use serde_json::{Value as Json, json};
@@ -110,6 +111,8 @@ pub struct World {
     db_name: String,
     /// The pool of the node under test, also used to seed and to count rows.
     pub pool: PgPool,
+    /// The flex database (only when the fixture is a flex one) and its name.
+    flex: Option<(PgPool, String)>,
     pub node: Node,
     /// `admin`, `anon`, `bogus` (an invalid token), every user and every API token by name.
     clients: BTreeMap<String, Client>,
@@ -125,6 +128,32 @@ fn test_options() -> ServerOptions {
     let mut opts = ServerOptions::new(auth);
     opts.cors = CorsPolicy::Permissive;
     opts
+}
+
+/// The URL of database `name` on the server `url` points to.
+fn flex_url(url: &str, name: &str) -> String {
+    let (head, query) = match url.split_once('?') {
+        Some((h, q)) => (h, format!("?{q}")),
+        None => (url, String::new()),
+    };
+    let base = head.rsplit_once('/').map_or(head, |(b, _)| b);
+    format!("{base}/{name}{query}")
+}
+
+/// The PostgreSQL type a flex value of `ty` is cast to when seeding.
+fn flex_cast(ty: ochna_schema::FieldType) -> &'static str {
+    use ochna_schema::FieldType::*;
+    match ty {
+        String => "varchar(255)",
+        Text => "text",
+        Integer => "integer",
+        Bigint => "bigint",
+        Boolean => "boolean",
+        Decimal => "numeric",
+        Timestamp => "timestamptz",
+        Uuid => "uuid",
+        Json => "jsonb",
+    }
 }
 
 /// The deterministic id of the n-th seed row.
@@ -183,17 +212,28 @@ impl World {
             .expect("create the conformance database");
         let pool = PgPoolOptions::new()
             .max_connections(6)
-            .connect_with(base.database(&db_name))
+            .connect_with(base.clone().database(&db_name))
             .await
             .expect("connect to the conformance database");
-        let node = Node::start_with_pool(
-            pool.clone(),
-            "conf".into(),
-            SyncConfig::default(),
-            test_options(),
-        )
-        .await
-        .expect("start the node");
+        let mut opts = test_options();
+        let mut flex = None;
+        if fixture.flex {
+            let name = format!("ochna_conf_flex_{}", Uuid::new_v4().simple());
+            sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+                .execute(&admin_pool)
+                .await
+                .expect("create the conformance flex database");
+            let fpool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(base.clone().database(&name))
+                .await
+                .expect("connect to the conformance flex database");
+            opts.flex = Some(FlexConfig::new(flex_url(&url, &name)));
+            flex = Some((fpool, name));
+        }
+        let node = Node::start_with_pool(pool.clone(), "conf".into(), SyncConfig::default(), opts)
+            .await
+            .expect("start the node");
 
         let anon = Client {
             router: node.router.clone(),
@@ -220,18 +260,23 @@ impl World {
             admin_pool,
             db_name,
             pool,
+            flex,
             node,
             clients,
             rows: BTreeMap::new(),
             users: BTreeMap::new(),
         };
         w.apply(fixture, &anon, &admin).await;
+        w.finish_seeding().await;
         w
     }
 
     async fn apply(&mut self, f: &Fixture, anon: &Client, admin: &Client) {
         for c in &f.collections {
             let mut body = json!({"name": c.name, "fields": c.fields});
+            if f.flex {
+                body["mode"] = json!("flex");
+            }
             if c.workflow {
                 body["workflow"] = json!("draft_publish");
             }
@@ -327,6 +372,10 @@ impl World {
                 "bad identifier in seed row {}",
                 row.key
             );
+            if f.flex {
+                self.seed_flex(row.collection, &data, row.key).await;
+                continue;
+            }
             let col_list = cols
                 .iter()
                 .map(|c| format!("\"{c}\""))
@@ -344,6 +393,75 @@ impl World {
         }
     }
 
+    /// Insert a seed row of a flex collection straight into the flex database
+    /// (entity, one value row per non-null field), with its deterministic id and
+    /// timestamps. The projection is rebuilt once all rows are in
+    /// ([`World::finish_seeding`]).
+    async fn seed_flex(&self, collection: &str, data: &Json, key: &str) {
+        let (fpool, _) = self
+            .flex
+            .as_ref()
+            .expect("a flex fixture has a flex database");
+        let obj = data.as_object().expect("seed data is an object");
+        let id: Uuid = obj["id"].as_str().expect("id").parse().expect("uuid id");
+        sqlx::query(
+            "INSERT INTO flex_entities (id, collection, created_at, updated_at) \
+             VALUES ($1, $2, CAST($3 AS text)::timestamptz, CAST($4 AS text)::timestamptz)",
+        )
+        .bind(id)
+        .bind(collection)
+        .bind(obj["created_at"].as_str().expect("created_at"))
+        .bind(obj["updated_at"].as_str().expect("updated_at"))
+        .execute(fpool)
+        .await
+        .unwrap_or_else(|e| panic!("seed entity {key}: {e}"));
+        let snapshot = self.snapshot();
+        let def = snapshot.collection(collection).expect("seeded collection");
+        for (name, value) in obj {
+            if value.is_null() || ["id", "created_at", "updated_at"].contains(&name.as_str()) {
+                continue;
+            }
+            let field = def
+                .field(name)
+                .unwrap_or_else(|| panic!("seed row {key}: unknown field {name}"));
+            let table = ochna_flex::value::table(field.field_type);
+            let text = match value {
+                Json::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let attr: i32 = sqlx::query_scalar(
+                "SELECT id FROM flex_attributes WHERE collection = $1 AND name = $2 AND retired_at IS NULL",
+            )
+            .bind(collection)
+            .bind(name)
+            .fetch_one(fpool)
+            .await
+            .unwrap_or_else(|e| panic!("seed row {key}: attribute {name}: {e}"));
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (entity_id, attr_id, value) VALUES ($1, $2, CAST($3 AS text)::{})",
+                flex_cast(field.field_type)
+            )))
+            .bind(id)
+            .bind(attr)
+            .bind(text)
+            .execute(fpool)
+            .await
+            .unwrap_or_else(|e| panic!("seed row {key}: value of {name}: {e}"));
+        }
+    }
+
+    /// Build the JSONB projection of every flex collection after seeding.
+    async fn finish_seeding(&self) {
+        let Some((fpool, _)) = &self.flex else { return };
+        let store = FlexStore::new(fpool.clone(), std::time::Duration::from_millis(50));
+        for c in self.snapshot().collections.values().filter(|c| c.is_flex()) {
+            store
+                .set_projection(&c.name, true)
+                .await
+                .unwrap_or_else(|e| panic!("projection of {}: {e}", c.name));
+        }
+    }
+
     /// The client of a principal (`admin`, `anon`, a user or a token name).
     pub fn client(&self, who: &str) -> &Client {
         self.clients
@@ -355,9 +473,22 @@ impl World {
         (*self.node.service.snapshot()).clone()
     }
 
-    /// Number of rows in a collection, counted by PostgreSQL itself.
+    /// Number of rows in a collection, counted by PostgreSQL itself (in the
+    /// flex database for a flex collection).
     pub async fn db_count(&self, collection: &str) -> i64 {
         assert!(ident_ok(collection));
+        if let Some((fpool, _)) = &self.flex
+            && self
+                .snapshot()
+                .collection(collection)
+                .is_some_and(|c| c.is_flex())
+        {
+            return sqlx::query_scalar("SELECT count(*) FROM flex_entities WHERE collection = $1")
+                .bind(collection)
+                .fetch_one(fpool)
+                .await
+                .unwrap_or_else(|e| panic!("count {collection}: {e}"));
+        }
         sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT count(*) FROM \"c_{collection}\""
         )))
@@ -372,11 +503,20 @@ impl World {
             admin_pool,
             db_name,
             pool,
+            flex,
             node,
             ..
         } = self;
         drop(node);
         pool.close().await;
+        if let Some((fpool, name)) = flex {
+            fpool.close().await;
+            let _ = sqlx::query(AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+            )))
+            .execute(&admin_pool)
+            .await;
+        }
         let _ = sqlx::query(AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
         )))

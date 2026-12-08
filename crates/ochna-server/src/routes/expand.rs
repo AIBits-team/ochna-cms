@@ -21,11 +21,7 @@ use ochna_graphql::relations::Relations;
 use ochna_query::{Filter, MAX_IN_VALUES, MAX_LIMIT, QueryError, Record, SortSpec};
 use serde_json::{Value, json};
 
-use crate::{
-    enforce::ReadParams,
-    error::ApiError,
-    state::AppState,
-};
+use crate::{enforce::ReadParams, error::ApiError, state::AppState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expansion {

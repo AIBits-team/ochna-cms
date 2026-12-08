@@ -125,7 +125,10 @@ async fn promoting_moves_every_item_unchanged_in_one_transaction() {
     // the plan: one rewrite, no SQL for the data move, the table is created
     let (s, b) = env
         .admin
-        .patch("/schema/collections/note?dry_run=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?dry_run=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["class"], "rewrite", "{b}");
@@ -136,8 +139,16 @@ async fn promoting_moves_every_item_unchanged_in_one_transaction() {
         .iter()
         .map(|o| o["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["promote_collection", "create_table", "add_index"], "{b}");
-    assert_eq!(mode_of(&env, "note").await, "flex", "a dry run changes nothing");
+    assert_eq!(
+        kinds,
+        ["promote_collection", "create_table", "add_index"],
+        "{b}"
+    );
+    assert_eq!(
+        mode_of(&env, "note").await,
+        "flex",
+        "a dry run changes nothing"
+    );
     assert!(!table_exists(&env.db.pool(1).await, "c_note").await);
 
     // without confirm: refused, nothing happens
@@ -145,7 +156,11 @@ async fn promoting_moves_every_item_unchanged_in_one_transaction() {
         .admin
         .patch("/schema/collections/note", json!({"mode": "typed"}))
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "confirmation_required"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::CONFLICT, "confirmation_required"),
+        "{b}"
+    );
     assert_eq!(mode_of(&env, "note").await, "flex");
     assert!(flex_has(&env, "note").await);
 
@@ -166,7 +181,10 @@ async fn promoting_moves_every_item_unchanged_in_one_transaction() {
     let main = env.db.pool(2).await;
     assert!(table_exists(&main, "c_note").await);
     assert_eq!(count(&main, "c_note").await, 120);
-    assert!(index_exists(&main, "c_note_title_key").await, "unique became a real index");
+    assert!(
+        index_exists(&main, "c_note_title_key").await,
+        "unique became a real index"
+    );
     assert!(!flex_has(&env, "note").await, "the flex data are gone");
     let flex = env.flex_pool().await;
     let (left, indexes): (i64, i64) = (
@@ -191,7 +209,10 @@ async fn promoting_moves_every_item_unchanged_in_one_transaction() {
         .post("/items/note", json!({"title": "note 0001"}))
         .await;
     assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "conflict"), "{b}");
-    let (s, b) = env.admin.post("/items/note", json!({"title": "after"})).await;
+    let (s, b) = env
+        .admin
+        .post("/items/note", json!({"title": "after"}))
+        .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(count(&main, "c_note").await, 121);
     // typed schema changes (DDL) work now
@@ -215,7 +236,11 @@ async fn promoting_moves_every_item_unchanged_in_one_transaction() {
         .admin
         .patch("/schema/collections/note", json!({"mode": "flex"}))
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::UNPROCESSABLE_ENTITY, "validation_error"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation_error"),
+        "{b}"
+    );
     // promoting a typed collection again is a no-op (nothing to do)
     let (s, _) = env
         .admin
@@ -231,26 +256,38 @@ async fn inferred_attributes_block_the_promotion_until_they_are_declared() {
     note(&env, "flex").await;
     let (s, _) = env
         .admin
-        .patch("/schema/collections/note", json!({"infer_attributes": true}))
+        .patch(
+            "/schema/collections/note",
+            json!({"infer_attributes": true}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     let (s, b) = env
         .admin
-        .post("/items/note", json!({"title": "t", "color": "red", "weight": 3}))
+        .post(
+            "/items/note",
+            json!({"title": "t", "color": "red", "weight": 3}),
+        )
         .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
     // refused already by the dry run, with the names
     let (s, b) = env
         .admin
-        .patch("/schema/collections/note?dry_run=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?dry_run=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     let msg = b["error"]["message"].as_str().unwrap();
     assert!(msg.contains("color") && msg.contains("weight"), "{msg}");
     let (s, _) = env
         .admin
-        .patch("/schema/collections/note?confirm=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?confirm=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -267,12 +304,18 @@ async fn inferred_attributes_block_the_promotion_until_they_are_declared() {
     }
     let (s, b) = env
         .admin
-        .patch("/schema/collections/note?confirm=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?confirm=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let rows = dump(&env.admin, "note").await;
     assert_eq!(rows.len(), 1);
-    assert_eq!((&rows[0]["color"], &rows[0]["weight"]), (&json!("red"), &json!(3)));
+    assert_eq!(
+        (&rows[0]["color"], &rows[0]["weight"]),
+        (&json!("red"), &json!(3))
+    );
     env.cleanup().await;
 }
 
@@ -303,11 +346,17 @@ async fn a_failed_promotion_changes_nothing_on_either_side() {
 
     let (s, b) = env
         .admin
-        .patch("/schema/collections/note?confirm=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?confirm=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "conflict"), "{b}");
     assert!(
-        b["error"]["message"].as_str().unwrap().contains("typed table"),
+        b["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("typed table"),
         "{b}"
     );
     // the registry, the main database and the flex data are as before
@@ -321,9 +370,15 @@ async fn a_failed_promotion_changes_nothing_on_either_side() {
     assert_eq!(n, 30);
     // and the flex lock was released: writes work at once
     let started = std::time::Instant::now();
-    let (s, b) = env.admin.post("/items/note", json!({"title": "still flex"})).await;
+    let (s, b) = env
+        .admin
+        .post("/items/note", json!({"title": "still flex"}))
+        .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    assert!(started.elapsed() < Duration::from_secs(5), "writers were blocked");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "writers were blocked"
+    );
     // the registry journal has no trace of the failed change
     let (_, b) = env.admin.get("/schema").await;
     assert!(b["version"].as_i64().unwrap() >= 1);
@@ -350,7 +405,9 @@ async fn no_acknowledged_write_is_lost_when_writers_race_the_promotion() {
                 let title = format!("w{w}-{i}");
                 let (s, b) = c.post("/items/note", json!({"title": title})).await;
                 match s {
-                    StatusCode::CREATED => acked.push(b["data"]["id"].as_str().unwrap().to_string()),
+                    StatusCode::CREATED => {
+                        acked.push(b["data"]["id"].as_str().unwrap().to_string())
+                    }
                     // the collection moved under a writer that still believed in flex
                     StatusCode::NOT_FOUND => {}
                     other => panic!("unexpected {other}: {b}"),
@@ -362,7 +419,10 @@ async fn no_acknowledged_write_is_lost_when_writers_race_the_promotion() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let (s, b) = env
         .admin
-        .patch("/schema/collections/note?confirm=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?confirm=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -379,9 +439,17 @@ async fn no_acknowledged_write_is_lost_when_writers_race_the_promotion() {
             .fetch_all(&main)
             .await
             .unwrap();
-    assert_eq!(present.len(), acked.len(), "acknowledged writes missing after the promotion");
+    assert_eq!(
+        present.len(),
+        acked.len(),
+        "acknowledged writes missing after the promotion"
+    );
     let total = count(&main, "c_note").await as usize;
-    assert_eq!(total, 300 + acked.len(), "every row of the table is accounted for");
+    assert_eq!(
+        total,
+        300 + acked.len(),
+        "every row of the table is accounted for"
+    );
     assert!(!flex_has(&env, "note").await);
     env.cleanup().await;
 }
@@ -410,13 +478,22 @@ async fn revisions_workflow_state_and_permissions_survive_the_move() {
     };
     env.permissions("public", perms(&["read"])).await;
     let editor_role = env.role("editor").await;
-    env.permissions(&editor_role, perms(&["read", "create", "update", "publish"]))
-        .await;
+    env.permissions(
+        &editor_role,
+        perms(&["read", "create", "update", "publish"]),
+    )
+    .await;
     let (_, editor) = env.user("editor", Some(&editor_role)).await;
 
-    let (_, a) = env.admin.post("/items/post", json!({"title": "live"})).await;
+    let (_, a) = env
+        .admin
+        .post("/items/post", json!({"title": "live"}))
+        .await;
     let live = a["data"]["id"].as_str().unwrap().to_string();
-    let (_, b) = env.admin.post("/items/post", json!({"title": "draft"})).await;
+    let (_, b) = env
+        .admin
+        .post("/items/post", json!({"title": "draft"}))
+        .await;
     let draft = b["data"]["id"].as_str().unwrap().to_string();
     let (s, b) = editor
         .post(&format!("/items/post/{live}/publish"), json!({}))
@@ -441,10 +518,7 @@ async fn revisions_workflow_state_and_permissions_survive_the_move() {
     let revs = |env: &Env, id: String| {
         let admin = env.admin.clone();
         async move {
-            admin
-                .get(&format!("/items/post/{id}/revisions"))
-                .await
-                .1["data"]
+            admin.get(&format!("/items/post/{id}/revisions")).await.1["data"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -462,12 +536,19 @@ async fn revisions_workflow_state_and_permissions_survive_the_move() {
 
     let (s, b) = env
         .admin
-        .patch("/schema/collections/post?confirm=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/post?confirm=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     assert_eq!(anon_sees(&env).await, vis0, "visibility");
-    assert_eq!(revs(&env, live.clone()).await, revs0, "revisions of the live item");
+    assert_eq!(
+        revs(&env, live.clone()).await,
+        revs0,
+        "revisions of the live item"
+    );
     assert_eq!(revs(&env, draft.clone()).await, draft_revs0);
     // the workflow keeps working on the typed table
     let (s, b) = editor
@@ -498,7 +579,10 @@ async fn another_node_follows_the_promotion() {
 
     let (s, b) = env
         .admin
-        .patch("/schema/collections/note?confirm=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?confirm=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let ok = wait_until(Duration::from_secs(5), || {
@@ -511,7 +595,9 @@ async fn another_node_follows_the_promotion() {
     .await;
     assert!(ok.is_some(), "node 2 lost the items");
     // writes on node 2 go to the typed table
-    let (s, b) = c2.post("/items/note", json!({"title": "from node 2"})).await;
+    let (s, b) = c2
+        .post("/items/note", json!({"title": "from node 2"}))
+        .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(count(&env.db.pool(1).await, "c_note").await, 11);
     drop(node2);
@@ -590,12 +676,22 @@ async fn promotion_with_the_flex_database_unreachable_is_a_503_and_changes_nothi
 
     let (s, b) = env
         .admin
-        .patch("/schema/collections/note?confirm=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?confirm=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
     assert_eq!(code(&b), "database_unavailable", "{b}");
-    assert_eq!(mode_of(&env, "note").await, "flex", "the registry did not move");
-    assert!(!table_exists(&main, "c_note").await, "no table was left behind");
+    assert_eq!(
+        mode_of(&env, "note").await,
+        "flex",
+        "the registry did not move"
+    );
+    assert!(
+        !table_exists(&main, "c_note").await,
+        "no table was left behind"
+    );
     // the other flex schema changes: same answer, same absence of effects
     let (s, b) = env
         .admin
@@ -604,7 +700,11 @@ async fn promotion_with_the_flex_database_unreachable_is_a_503_and_changes_nothi
             json!({"name": "late", "type": "string", "unique": true}),
         )
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
+        "{b}"
+    );
     let (s, b) = env
         .admin
         .patch(
@@ -612,7 +712,11 @@ async fn promotion_with_the_flex_database_unreachable_is_a_503_and_changes_nothi
             json!({"unique": false}),
         )
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
+        "{b}"
+    );
     let (_, schema) = env.admin.get("/schema").await;
     assert!(
         !schema.to_string().contains("\"late\""),
@@ -640,7 +744,10 @@ async fn promotion_with_the_flex_database_unreachable_is_a_503_and_changes_nothi
     assert!(back.is_some(), "flex never recovered");
     let (s, b) = env
         .admin
-        .patch("/schema/collections/note?confirm=true", json!({"mode": "typed"}))
+        .patch(
+            "/schema/collections/note?confirm=true",
+            json!({"mode": "typed"}),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(count(&main, "c_note").await, 5);

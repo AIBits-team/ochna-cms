@@ -37,7 +37,13 @@ async fn add(env: &Env, coll: &str, body: Value) -> String {
 /// For each (author mode, post mode, comment mode): authors <- posts <- comments.
 async fn world(author: &str, post: &str, comment: &str) -> Env {
     let env = Env::with_flex().await;
-    make(&env, "author", author, json!([{"name": "name", "type": "string", "nullable": false}])).await;
+    make(
+        &env,
+        "author",
+        author,
+        json!([{"name": "name", "type": "string", "nullable": false}]),
+    )
+    .await;
     make(
         &env,
         "post",
@@ -93,8 +99,16 @@ async fn graphql_relations_work_in_every_combination_of_modes() {
         .await;
         assert!(o.get("errors").is_none(), "{a}/{p}/{c}: {o}");
         // the orphan post has no author
-        let n = gql(&env.admin, r#"{ post_list(filter: {title: {_eq: "orphan"}}) { items { author { name } } } }"#).await;
-        assert_eq!(n["data"]["post_list"]["items"][0]["author"], Value::Null, "{n}");
+        let n = gql(
+            &env.admin,
+            r#"{ post_list(filter: {title: {_eq: "orphan"}}) { items { author { name } } } }"#,
+        )
+        .await;
+        assert_eq!(
+            n["data"]["post_list"]["items"][0]["author"],
+            Value::Null,
+            "{n}"
+        );
         answers.push((b["data"].clone(), o["data"].clone()));
         env.cleanup().await;
     }
@@ -103,8 +117,14 @@ async fn graphql_relations_work_in_every_combination_of_modes() {
         assert_eq!(w[0], w[1]);
     }
     let (m2o, o2m) = &answers[0];
-    assert_eq!(m2o["comment_list"]["items"][0]["post"]["author"]["name"], "Ann");
-    assert_eq!(o2m["author_list"]["items"][0]["post_by_author_id"]["total_count"], 2);
+    assert_eq!(
+        m2o["comment_list"]["items"][0]["post"]["author"]["name"],
+        "Ann"
+    );
+    assert_eq!(
+        o2m["author_list"]["items"][0]["post_by_author_id"]["total_count"],
+        2
+    );
 }
 
 fn titles_of(v: &Value) -> Vec<String> {
@@ -136,17 +156,31 @@ async fn rest_expand_agrees_with_graphql_in_every_combination_of_modes() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|r| (r["title"].as_str().unwrap().to_string(), r["author"]["name"].clone()))
+            .map(|r| {
+                (
+                    r["title"].as_str().unwrap().to_string(),
+                    r["author"]["name"].clone(),
+                )
+            })
             .collect();
         let gq: Vec<(String, Value)> = g["data"]["post_list"]["items"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|r| (r["title"].as_str().unwrap().to_string(), r["author"]["name"].clone()))
+            .map(|r| {
+                (
+                    r["title"].as_str().unwrap().to_string(),
+                    r["author"]["name"].clone(),
+                )
+            })
             .collect();
         assert_eq!(rest, gq, "{a}/{p}/{c}");
         assert_eq!(rest[3], ("p3".to_string(), json!("Bob")), "{a}/{p}/{c}");
-        assert_eq!(b["data"][0]["author"], Value::Null, "the orphan has none: {b}");
+        assert_eq!(
+            b["data"][0]["author"],
+            Value::Null,
+            "the orphan has none: {b}"
+        );
         // the join key that was not asked for is not in the answer
         let (_, only) = env
             .admin
@@ -161,7 +195,11 @@ async fn rest_expand_agrees_with_graphql_in_every_combination_of_modes() {
             .get("/items/author?expand=post_by_author_id&sort=name")
             .await;
         assert_eq!(s, StatusCode::OK, "{a}/{p}/{c}: {b}");
-        assert_eq!(titles_of(&b["data"][0]["post_by_author_id"]), ["p1", "p2"], "{b}");
+        assert_eq!(
+            titles_of(&b["data"][0]["post_by_author_id"]),
+            ["p1", "p2"],
+            "{b}"
+        );
         assert_eq!(titles_of(&b["data"][1]["post_by_author_id"]), ["p3"]);
         // both at once, on one item
         let ann = b["data"][0]["id"].as_str().unwrap().to_string();
@@ -189,15 +227,42 @@ async fn rest_expand_agrees_with_graphql_in_every_combination_of_modes() {
 /// filter, its workflow visibility; and no access is an error.
 #[tokio::test(flavor = "multi_thread")]
 async fn related_items_obey_the_permissions_of_their_own_collection() {
-    for (a, p) in [("typed", "typed"), ("flex", "typed"), ("typed", "flex"), ("flex", "flex")] {
+    for (a, p) in [
+        ("typed", "typed"),
+        ("flex", "typed"),
+        ("typed", "flex"),
+        ("flex", "flex"),
+    ] {
         let env = Env::with_flex().await;
-        make(&env, "author", a, json!([
+        make(
+            &env,
+            "author",
+            a,
+            json!([
             {"name": "name", "type": "string"}, {"name": "secret", "type": "string"},
-            {"name": "region", "type": "string"}])).await;
-        make(&env, "post", p, json!([
-            {"name": "title", "type": "string"}, {"name": "author_id", "type": "uuid"}])).await;
-        let ann = add(&env, "author", json!({"name": "Ann", "secret": "s1", "region": "eu"})).await;
-        let bob = add(&env, "author", json!({"name": "Bob", "secret": "s2", "region": "us"})).await;
+            {"name": "region", "type": "string"}]),
+        )
+        .await;
+        make(
+            &env,
+            "post",
+            p,
+            json!([
+            {"name": "title", "type": "string"}, {"name": "author_id", "type": "uuid"}]),
+        )
+        .await;
+        let ann = add(
+            &env,
+            "author",
+            json!({"name": "Ann", "secret": "s1", "region": "eu"}),
+        )
+        .await;
+        let bob = add(
+            &env,
+            "author",
+            json!({"name": "Bob", "secret": "s2", "region": "us"}),
+        )
+        .await;
         add(&env, "post", json!({"title": "by ann", "author_id": ann})).await;
         add(&env, "post", json!({"title": "by bob", "author_id": bob})).await;
 
@@ -215,10 +280,17 @@ async fn related_items_obey_the_permissions_of_their_own_collection() {
         let (_, rc) = env.user("reader", Some(&reader)).await;
         let (s, b) = rc.get("/items/post?expand=author&sort=title").await;
         assert_eq!(s, StatusCode::OK, "{a}/{p}: {b}");
-        assert_eq!(b["data"][0]["author"], json!({"id": ann, "name": "Ann",
+        assert_eq!(
+            b["data"][0]["author"],
+            json!({"id": ann, "name": "Ann",
             "created_at": b["data"][0]["author"]["created_at"], "updated_at": b["data"][0]["author"]["updated_at"]}),
-            "field list applies: {b}");
-        assert_eq!(b["data"][1]["author"], Value::Null, "row filter applies: {b}");
+            "field list applies: {b}"
+        );
+        assert_eq!(
+            b["data"][1]["author"],
+            Value::Null,
+            "row filter applies: {b}"
+        );
         // the same answer through GraphQL
         let (s, g) = rc
             .post(
@@ -227,12 +299,20 @@ async fn related_items_obey_the_permissions_of_their_own_collection() {
             )
             .await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(g["data"]["post_list"]["items"][0]["author"]["name"], "Ann", "{g}");
-        assert_eq!(g["data"]["post_list"]["items"][1]["author"], Value::Null, "{g}");
+        assert_eq!(
+            g["data"]["post_list"]["items"][0]["author"]["name"], "Ann",
+            "{g}"
+        );
+        assert_eq!(
+            g["data"]["post_list"]["items"][1]["author"],
+            Value::Null,
+            "{g}"
+        );
 
         // a role that may not read authors at all
         let blind = env.role("blind").await;
-        env.permissions(&blind, json!([{"collection": "post", "action": "read"}])).await;
+        env.permissions(&blind, json!([{"collection": "post", "action": "read"}]))
+            .await;
         let (_, bc) = env.user("blind", Some(&blind)).await;
         let (s, b) = bc.get("/items/post?expand=author").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{a}/{p}: {b}");
@@ -248,7 +328,11 @@ async fn related_items_obey_the_permissions_of_their_own_collection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn relations_survive_the_promotion_of_either_side() {
     let env = world("flex", "flex", "typed").await;
-    let before = env.admin.get("/items/post?expand=author&sort=title").await.1;
+    let before = env
+        .admin
+        .get("/items/post?expand=author&sort=title")
+        .await
+        .1;
     for coll in ["author", "post"] {
         let (s, b) = env
             .admin
@@ -258,7 +342,11 @@ async fn relations_survive_the_promotion_of_either_side() {
             )
             .await;
         assert_eq!(s, StatusCode::OK, "{coll}: {b}");
-        let after = env.admin.get("/items/post?expand=author&sort=title").await.1;
+        let after = env
+            .admin
+            .get("/items/post?expand=author&sort=title")
+            .await
+            .1;
         assert_eq!(before, after, "after promoting {coll}");
         let g = gql(
             &env.admin,

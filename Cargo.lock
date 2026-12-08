@@ -1698,6 +1698,7 @@ dependencies = [
  "http-body-util",
  "ochna-auth",
  "ochna-db",
+ "ochna-flex",
  "ochna-graphql",
  "ochna-query",
  "ochna-schema",

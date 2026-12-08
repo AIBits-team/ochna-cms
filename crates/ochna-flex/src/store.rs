@@ -595,10 +595,11 @@ impl FlexStore {
     pub async fn ensure_unique_indexes(&self, collection: &str) -> Result<usize> {
         let mut tx = self.inner.pool.begin().await?;
         let meta = self.lock_collection(&mut tx, collection).await?;
-        let existing: Vec<String> =
-            sqlx::query_scalar("SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'")
-                .fetch_all(&mut *tx)
-                .await?;
+        let existing: Vec<String> = sqlx::query_scalar(
+            "SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         let mut made = 0;
         for a in meta.attributes.values().filter(|a| a.unique) {
             if !existing.contains(&unique_index_name(a.id)) {

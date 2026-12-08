@@ -10,10 +10,12 @@ use ochna_schema::FieldType;
 use serde_json::json;
 
 async fn index_names(db: &TestDb) -> Vec<String> {
-    sqlx::query_scalar("SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%' ORDER BY 1")
-        .fetch_all(&db.pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%' ORDER BY 1",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap()
 }
 
 async fn setup(db: &TestDb, ty: FieldType) {
@@ -103,8 +105,10 @@ async fn duplicates_are_refused_on_every_write_path_and_for_every_type() {
         db.ok(create(json!([{"other": "p"}, {"other": "q"}, {"k": null}])))
             .await;
         // deleting frees the value
-        db.ok(json!({"op": "delete", "collection": "c", "target": {"filter": {"k": {"_eq": one}}}}))
-            .await;
+        db.ok(
+            json!({"op": "delete", "collection": "c", "target": {"filter": {"k": {"_eq": one}}}}),
+        )
+        .await;
         db.ok(create(json!([{"k": one}]))).await;
         db.cleanup().await;
     }
@@ -129,9 +133,24 @@ async fn the_violated_constraint_is_named_like_a_typed_one() {
 async fn the_flag_and_the_index_change_together() {
     let db = TestDb::create().await;
     setup(&db, FieldType::String).await;
-    let id = db.store.registry("c").await.unwrap().attribute("k").unwrap().id;
+    let id = db
+        .store
+        .registry("c")
+        .await
+        .unwrap()
+        .attribute("k")
+        .unwrap()
+        .id;
     assert_eq!(index_names(&db).await, vec![format!("flex_u_{id}")]);
-    assert!(db.store.registry("c").await.unwrap().attribute("k").unwrap().unique);
+    assert!(
+        db.store
+            .registry("c")
+            .await
+            .unwrap()
+            .attribute("k")
+            .unwrap()
+            .unique
+    );
 
     // turning it off drops the index and lets duplicates in
     db.store
@@ -163,10 +182,19 @@ async fn the_flag_and_the_index_change_together() {
         .unwrap_err();
     assert!(matches!(e, QueryError::Conflict { .. }), "{e}");
     assert!(index_names(&db).await.is_empty());
-    assert!(!db.store.fresh_registry("c").await.unwrap().attribute("k").unwrap().unique);
+    assert!(
+        !db.store
+            .fresh_registry("c")
+            .await
+            .unwrap()
+            .attribute("k")
+            .unwrap()
+            .unique
+    );
 
     // after the duplicates are gone it works
-    db.ok(json!({"op": "delete", "collection": "c", "target": {"filter": all()}})).await;
+    db.ok(json!({"op": "delete", "collection": "c", "target": {"filter": all()}}))
+        .await;
     db.ok(create(json!([{"k": "d"}]))).await;
     db.store
         .alter_attribute(
@@ -205,10 +233,12 @@ async fn a_type_change_moves_the_index_and_rolls_back_on_duplicates() {
     // still unique, now on the integer table
     let e = db.run(create(json!([{"k": 2}]))).await.unwrap_err();
     assert!(matches!(e, QueryError::Conflict { .. }), "{e}");
-    let on: String = sqlx::query_scalar("SELECT tablename::text FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    let on: String = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_indexes WHERE indexname LIKE 'flex\\_u\\_%'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
     assert_eq!(on, "flex_v_integer");
 
     // strings that become equal numbers: the conversion is refused whole
@@ -232,7 +262,11 @@ async fn a_type_change_moves_the_index_and_rolls_back_on_duplicates() {
     let k = a.attribute("k").unwrap();
     assert_eq!(k.value_type, FieldType::String);
     assert!(k.unique);
-    assert_eq!(db2.count("flex_v_string").await, 2, "values are where they were");
+    assert_eq!(
+        db2.count("flex_v_string").await,
+        2,
+        "values are where they were"
+    );
     assert_eq!(index_names(&db2).await.len(), 1, "and so is the index");
     db.cleanup().await;
     db2.cleanup().await;
@@ -278,7 +312,14 @@ async fn a_unique_required_attribute_with_a_default_cannot_be_backfilled_over_ma
         .await
         .unwrap_err();
     assert!(matches!(e, QueryError::Conflict { .. }), "{e}");
-    assert!(db.store.fresh_registry("c").await.unwrap().attribute("code").is_none());
+    assert!(
+        db.store
+            .fresh_registry("c")
+            .await
+            .unwrap()
+            .attribute("code")
+            .is_none()
+    );
     assert!(index_names(&db).await.is_empty());
     db.cleanup().await;
 }
@@ -383,7 +424,14 @@ async fn turning_unique_on_while_writers_run_never_leaves_duplicates() {
         .await;
     // Either the duplicates were there (refused) or the writers were fenced out
     // long enough to turn it on; what matters is the end state.
-    let on = db.store.fresh_registry("c").await.unwrap().attribute("k").unwrap().unique;
+    let on = db
+        .store
+        .fresh_registry("c")
+        .await
+        .unwrap()
+        .attribute("k")
+        .unwrap()
+        .unique;
     assert_eq!(r.is_ok(), on, "{r:?}");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

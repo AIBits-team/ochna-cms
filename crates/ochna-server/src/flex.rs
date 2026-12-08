@@ -452,7 +452,11 @@ fn promotion_insert_sql(def: &CollectionDef) -> String {
         ("created_at".to_string(), "timestamptz"),
         ("updated_at".to_string(), "timestamptz"),
     ];
-    cols.extend(def.fields.iter().map(|f| (f.name.clone(), f.field_type.pg_type())));
+    cols.extend(
+        def.fields
+            .iter()
+            .map(|f| (f.name.clone(), f.field_type.pg_type())),
+    );
     let list = cols
         .iter()
         .map(|(n, _)| ident::quote_ident(n))
@@ -540,7 +544,6 @@ impl FlexRuntime {
     }
 }
 
-
 impl FlexHook for FlexRuntime {
     fn apply<'a>(
         &'a self,
@@ -551,7 +554,8 @@ impl FlexHook for FlexRuntime {
     ) -> HookFuture<'a> {
         Box::pin(async move {
             if promotion_of(change).is_some() {
-                let def = new.ok_or_else(|| Error::Internal("promotion without a target".into()))?;
+                let def =
+                    new.ok_or_else(|| Error::Internal("promotion without a target".into()))?;
                 return self.promote(conn, def).await;
             }
             mirror(&self.store, change, new).await.map_err(map_query)

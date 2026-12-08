@@ -27,6 +27,9 @@ For a first run you only need `DATABASE_URL` and either `OCHNA_JWT_SECRET` or
 | `OCHNA_DB_MAX_CONNECTIONS` | `10` | Size of the PostgreSQL connection pool. |
 | `OCHNA_SYNC_DEBOUNCE_MS` | `100` | After a schema change notification (`LISTEN/NOTIFY`), wait this long to coalesce further notifications before reloading the schema snapshot. |
 | `OCHNA_SYNC_POLL_MS` | `5000` | Fallback: how often a node checks the schema version in the database in case a notification was missed. |
+| `OCHNA_SCHEMA_LEASE_MS` | `1000` | Schema freshness lease ([ADR-016](adr/016-resilience.md)): a request that finds the node's last comparison of its schema version with the database's older than this makes the comparison first (one cheap `SELECT`), and reloads the schema if it is behind. This is what keeps a node that was frozen, or lost a notification, from serving an old schema. `0` turns the check off (the notification and the poll remain). |
+| `OCHNA_DB_ACQUIRE_TIMEOUT_MS` | `5000` | Longest a request waits for a pooled connection; after that it answers `503 database_unavailable`. Must be greater than 0. |
+| `OCHNA_DB_CONNECT_WAIT_SECS` | `30` | How long a starting node keeps retrying while the database cannot be reached before it exits. `0`: fail at once. |
 
 ### Flex service database
 
@@ -43,6 +46,7 @@ with a node that has flex) answer `503 flex_unavailable` on this node. The flex 
 | `OCHNA_FLEX_DATABASE_URL` | unset (flex off) | URL of the flex database (TCP or Unix socket, see below). The role needs permission to create tables (`flex_*`) and to use `LISTEN`/`NOTIFY`. Do not point it at the main database: both use the `_sqlx_migrations` table with different migration histories. |
 | `OCHNA_FLEX_DB_MAX_CONNECTIONS` | `10` | Pool size (at least 1). |
 | `OCHNA_FLEX_REGISTRY_TTL_MS` | `5000` | How long a node serves reads from its cached attribute registry before reloading it. A registry change made through any node also clears the cache at once on nodes that run the registry listener (`FlexStore::listen`); writes never rely on the cache (they compare `schema_version` under a row lock). |
+| `OCHNA_FLEX_DB_ACQUIRE_TIMEOUT_MS` | `2000` | Longest a request waits for a flex connection before it answers `503 flex_unavailable`. Short on purpose. Must be greater than 0. |
 | `OCHNA_FLEX_MIGRATE` | `true` | Apply the embedded flex migrations at connect time. `false` for a role without DDL rights, after an administrator ran them. |
 
 Connecting over a **Unix domain socket** (fastest path when the flex database runs on the same host or
@@ -84,6 +88,8 @@ omit the password from the URL.
 | -------- | ------- | ------- |
 | `OCHNA_CORS_ORIGINS` | empty (no CORS headers); in `OCHNA_DEV_INSECURE` mode: any origin | Browser origins allowed to call the API: a comma separated list such as `https://admin.example.com,http://localhost:5173` (scheme, host and port only, a trailing `/` is ignored), or `*` for any origin. `*` cannot be combined with other entries. With no CORS headers a browser app on another origin cannot call the API (curl and servers are unaffected), which is right when the admin and the API share one origin behind a reverse proxy. |
 | `OCHNA_BODY_LIMIT_BYTES` | `2097152` (2 MiB) | Largest accepted request body; bigger ones get `413 payload_too_large`. Must be a positive number. |
+| `OCHNA_REQUEST_TIMEOUT_SECS` | `30` | Longest a request (REST, GraphQL, SOAP) may take; after that it is abandoned with `504 request_timeout` and, for a write, its outcome is unknown. `0`: no limit. The MCP endpoint streams and is not bounded. |
+| `OCHNA_SHUTDOWN_GRACE_SECS` | `10` | After SIGTERM/SIGINT the server stops accepting connections and finishes the requests in flight; it exits after this many seconds even if some are still running. |
 
 ### GraphQL
 
@@ -138,7 +144,7 @@ Signals: `SIGINT` (Ctrl-C) and `SIGTERM` stop the server gracefully.
 | Path | Meaning |
 | ---- | ------- |
 | `GET /health` | Liveness: `200 {"status":"ok"}` while the process runs. Open, does not touch the database. |
-| `GET /ready` | Readiness: `200 {"status":"ready","node_id":"...","version":N}` when PostgreSQL answers, otherwise `503`. Open. |
+| `GET /ready` | Readiness: `200 {"status":"ready","node_id":"...","version":N}` (plus `"flex":"available"` or `"unavailable"` when a flex database is configured) when PostgreSQL answers and this node's schema is at the database's version (a node that is behind catches up before it answers); otherwise `503`, within 2 seconds. A flex outage does not make a node unready. Open. See [resilience.md](resilience.md). |
 
 ## Admin UI (build time)
 

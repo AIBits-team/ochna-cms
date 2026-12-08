@@ -150,9 +150,23 @@ async fn an_unreachable_database_is_503_and_ready_goes_red_quickly() {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.json());
     assert_eq!(r.json()["error"]["code"], "database_unavailable");
     assert_eq!(r.headers["retry-after"], "1");
+    // GraphQL shares the mapper: a resolver error is HTTP 200 as usual in GraphQL,
+    // carrying the same code and status in its extensions
+    let (s, body) = admin
+        .post(
+            "/graphql",
+            json!({"query": "{ thing_list { items { id } } }"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["errors"][0]["extensions"]["code"],
+        "database_unavailable"
+    );
+    assert_eq!(body["errors"][0]["extensions"]["status"], 503);
     let (s, ready) = Client::new(&node).get("/ready").await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(4));
     drop(node);
     db.cleanup().await;
 }

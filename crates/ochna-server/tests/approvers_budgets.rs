@@ -771,3 +771,59 @@ async fn concurrent_proposals_never_overshoot_the_budget() {
     assert_eq!(log["data"].as_array().unwrap().len(), 1, "{log}");
     env.cleanup().await;
 }
+
+// ------------------------------------------------------------ list filters
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_filters_by_risk_person_and_agent_and_names_the_author() {
+    let env = Env::new().await;
+    env.article_collection().await;
+    let editor = editor_role(&env).await;
+    let reviewer_role = approver_role(&env, "reviewer", "instant").await;
+    let (a_id, _) = env.user("a", Some(&editor)).await;
+    let (b_id, _) = env.user("b", Some(&editor)).await;
+    let (_, reviewer) = env.user("rev", Some(&reviewer_role)).await;
+    let (agent_a, bot_a) = agent(&env, json!({"name": "assistant-a", "owner_user_id": a_id})).await;
+    let (_, bot_b) = agent(&env, json!({"name": "assistant-b", "owner_user_id": b_id})).await;
+    propose_mcp(&bot_a, "Add one", json!([add_field("article", "one")])).await;
+    propose_mcp(
+        &bot_b,
+        "Drop secret",
+        json!([{"kind": "schema", "action": "drop_field", "collection": "article", "field": "secret"}]),
+    )
+    .await;
+
+    let titles = |b: &Value| -> Vec<String> {
+        b["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, all) = reviewer.get("/change-sets").await;
+    assert_eq!(titles(&all).len(), 2, "{all}");
+    let (_, r) = reviewer.get("/change-sets?risk=destructive").await;
+    assert_eq!(titles(&r), ["Drop secret"], "{r}");
+    let (_, r) = reviewer.get("/change-sets?risk=instant").await;
+    assert_eq!(titles(&r), ["Add one"], "{r}");
+    let (_, r) = reviewer.get(&format!("/change-sets?agent={agent_a}")).await;
+    assert_eq!(titles(&r), ["Add one"], "{r}");
+    let (_, r) = reviewer.get(&format!("/change-sets?author={b_id}")).await;
+    assert_eq!(titles(&r), ["Drop secret"], "{r}");
+    let (s, _) = reviewer.get("/change-sets?risk=wild").await;
+    assert!(s.is_client_error(), "{s}");
+    // Who asked, in words, without listing users.
+    let one = all["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["title"] == "Add one")
+        .unwrap();
+    assert_eq!(one["author_name"], "assistant-a", "{one}");
+    assert!(
+        one["on_behalf_of_name"].as_str().unwrap().starts_with("a"),
+        "{one}"
+    );
+    env.cleanup().await;
+}

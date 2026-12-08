@@ -35,6 +35,13 @@ pub struct ListFilter {
     /// Only sets this user authored or one of their agents authored on their
     /// behalf.
     pub mine: Option<Uuid>,
+    /// Only sets of this risk class.
+    pub risk: Option<OpClass>,
+    /// Only sets this user authored, or one of their agents authored on
+    /// their behalf (the person who asked).
+    pub person: Option<Uuid>,
+    /// Only sets this agent authored.
+    pub agent: Option<Uuid>,
     /// 1..=200, default 50.
     pub limit: Option<u32>,
     pub offset: u64,
@@ -351,18 +358,14 @@ impl ChangeSetService {
     pub async fn list_visible(
         &self,
         who: &Accountability,
-        status: Option<Status>,
-        limit: Option<u32>,
-        offset: u64,
+        filter: ListFilter,
     ) -> Result<Vec<ChangeSet>> {
         let sees_all =
             who.is_effective_admin() || self.approval_level(who).await? != ApprovalLevel::None;
         self.list(ListFilter {
-            status,
             author_id: if sees_all { None } else { who.agent_id },
             mine: (!sees_all && !who.is_agent()).then_some(who.user_id),
-            limit,
-            offset,
+            ..filter
         })
         .await
     }
@@ -723,6 +726,10 @@ impl ChangeSetService {
              WHERE ($1::text IS NULL OR status = $1) AND ($2::uuid IS NULL OR author_id = $2) \
              AND ($5::uuid IS NULL OR author_id = $5 \
                   OR (author_kind = 'agent' AND on_behalf_of = $5)) \
+             AND ($6::text IS NULL OR risk = $6) \
+             AND ($7::uuid IS NULL OR author_id = $7 \
+                  OR (author_kind = 'agent' AND on_behalf_of = $7)) \
+             AND ($8::uuid IS NULL OR (author_kind = 'agent' AND author_id = $8)) \
              ORDER BY created_at DESC, id LIMIT $3 OFFSET $4"
         );
         let mut conn = self.pool.acquire().await?;
@@ -732,6 +739,9 @@ impl ChangeSetService {
             .bind(limit)
             .bind(offset)
             .bind(f.mine)
+            .bind(f.risk.map(OpClass::as_str))
+            .bind(f.person)
+            .bind(f.agent)
             .fetch_all(&mut *conn)
             .await?;
         let mut out = Vec::with_capacity(rows.len());

@@ -27,7 +27,7 @@ use axum::{
 use ochna_audit::AuditService;
 use ochna_auth::{Accountability, AuthService, Budget};
 use ochna_changeset::{
-    ChangeOp, ChangeSet, ChangeSetService, Decision, PlanReport, Proposal, Status,
+    ChangeOp, ChangeSet, ChangeSetService, Decision, ListFilter, PlanReport, Proposal, Status,
 };
 use ochna_mcp::{Backend, McpOptions, ReadParams as McpReadParams, ToolError};
 use ochna_query::Output;
@@ -299,7 +299,14 @@ impl Backend for ServerBackend {
         // theirs and their agents', approvers and administrators all.
         let sets = match self
             .changesets
-            .list_visible(who, status, Some(limit), 0)
+            .list_visible(
+                who,
+                ListFilter {
+                    status,
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+            )
             .await
         {
             Ok(s) => s,

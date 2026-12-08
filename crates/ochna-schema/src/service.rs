@@ -32,9 +32,9 @@ use uuid::Uuid;
 
 use crate::{
     field::{FieldDef, FieldType, validate_default},
-    model::{CollectionDef, SchemaHandle, SchemaSnapshot},
+    model::{CollectionDef, SchemaHandle, SchemaSnapshot, WorkflowMode},
     planner::{self, CompiledOp, OpClass, Plan},
-    store,
+    store, workflow,
 };
 
 /// Postgres NOTIFY channel used to announce new schema versions.
@@ -112,6 +112,10 @@ pub struct CollectionPatch {
     pub agent_hint: Option<Option<String>>,
     pub infer_attributes: Option<bool>,
     pub max_attributes: Option<u32>,
+    /// Turn the draft / publish workflow on or off (ADR-013). Turning it on
+    /// adds the managed fields (existing items become `published`); turning it
+    /// off drops them, which is `destructive` and needs `confirm`.
+    pub workflow: Option<WorkflowMode>,
 }
 
 /// Boxed future returned by a [`FlexHook`].
@@ -501,7 +505,15 @@ impl SchemaService {
 /// Validation that needs no database.
 fn precheck(change: &Change) -> Result<()> {
     match change {
-        Change::CreateCollection(c) => c.validate(),
+        Change::CreateCollection(c) => {
+            // The managed workflow fields are added when the change is
+            // resolved; validate the definition as it will then be.
+            let mut c = c.clone();
+            if c.has_workflow() {
+                add_workflow_fields(&mut c)?;
+            }
+            c.validate()
+        }
         Change::AddField { collection, field } => {
             crate::ident::validate_collection_name(collection)?;
             field.validate()
@@ -544,6 +556,9 @@ async fn resolve(
             }
             let mut new = def.clone();
             new.normalize_annotations();
+            if new.has_workflow() {
+                add_workflow_fields(&mut new)?;
+            }
             new.validate()?;
             new.assign_ids();
             Ok((None, Some(new)))
@@ -576,6 +591,17 @@ async fn resolve(
             }
             if let Some(h) = &patch.agent_hint {
                 new.agent_hint = h.clone();
+            }
+            match patch.workflow {
+                Some(WorkflowMode::DraftPublish) if !old.has_workflow() => {
+                    new.workflow = WorkflowMode::DraftPublish;
+                    add_workflow_fields(&mut new)?;
+                }
+                Some(WorkflowMode::None) if old.has_workflow() => {
+                    new.workflow = WorkflowMode::None;
+                    new.fields.retain(|f| !workflow::is_managed(&f.name));
+                }
+                _ => {}
             }
             new.normalize_annotations();
             new.validate()?;
@@ -614,6 +640,7 @@ async fn resolve(
                 .ok_or_else(|| {
                     Error::not_found(format!("field '{field}' does not exist in '{collection}'"))
                 })?;
+            refuse_managed(&old, field)?;
             let mut new = old.clone();
             apply_patch(&mut new.fields[idx], patch);
             new.fields[idx].normalize_annotations();
@@ -629,11 +656,49 @@ async fn resolve(
                     "field '{field}' does not exist in '{collection}'"
                 )));
             }
+            refuse_managed(&old, field)?;
             let mut new = old.clone();
             new.fields.retain(|f| &f.name != field);
             Ok((Some(old), Some(new)))
         }
     }
+}
+
+/// The managed workflow fields cannot be changed or dropped one by one.
+fn refuse_managed(c: &CollectionDef, field: &str) -> Result<()> {
+    if c.has_workflow() && workflow::is_managed(field) {
+        return Err(Error::validation(format!(
+            "field '{field}' is managed by the workflow of '{}': turn the workflow off to remove it",
+            c.name
+        )));
+    }
+    Ok(())
+}
+
+/// Add the managed workflow fields to `def` (see [`workflow`]). If the
+/// definition already carries all of them (re-creating a collection from its
+/// stored definition) it is left alone; a partial or clashing set is refused
+/// so a user's own `status` field is never silently reinterpreted.
+fn add_workflow_fields(def: &mut CollectionDef) -> Result<()> {
+    let have: Vec<&str> = workflow::FIELDS
+        .into_iter()
+        .filter(|n| def.field(n).is_some())
+        .collect();
+    if have.len() == workflow::FIELDS.len() {
+        return Ok(());
+    }
+    if let Some(n) = have.first() {
+        return Err(Error::conflict(format!(
+            "collection '{}' already has a field '{n}', a name the draft / publish workflow manages itself: rename or drop that field first",
+            def.name
+        )));
+    }
+    def.fields
+        .extend(workflow::fields().into_iter().map(|mut f| {
+            f.id = Uuid::new_v4();
+            f
+        }));
+    Ok(())
 }
 
 /// Apply a patch to a field. When the type changes and no new default is given,

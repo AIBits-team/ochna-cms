@@ -21,7 +21,7 @@
 
 use std::future::Future;
 
-use ochna_query::{Target, ir::Record};
+use ochna_query::{Target, WorkflowOp, ir::Record};
 use ochna_schema::SchemaSnapshot;
 use serde_json::{Value, json};
 
@@ -181,6 +181,39 @@ pub fn rest_request(call: &Call) -> HttpRequest {
             format!("/items/{c}"),
             Some(target_json(target.as_ref())),
         ),
+        Call::Workflow { id, op, .. } => match op {
+            WorkflowOp::Publish => json_request("POST", format!("/items/{c}/{id}/publish"), None),
+            WorkflowOp::Unpublish { archive } => json_request(
+                "POST",
+                format!(
+                    "/items/{c}/{id}/unpublish{}",
+                    if *archive { "?to=archived" } else { "" }
+                ),
+                None,
+            ),
+            WorkflowOp::Schedule {
+                publish_at,
+                unpublish_at,
+            } => {
+                let mut body = serde_json::Map::new();
+                for (k, v) in [("publish_at", publish_at), ("unpublish_at", unpublish_at)] {
+                    match v {
+                        None => {}
+                        Some(None) => {
+                            body.insert(k.into(), Value::Null);
+                        }
+                        Some(Some(t)) => {
+                            body.insert(k.into(), json!(t));
+                        }
+                    }
+                }
+                json_request(
+                    "PUT",
+                    format!("/items/{c}/{id}/schedule"),
+                    Some(Value::Object(body)),
+                )
+            }
+        },
     }
 }
 

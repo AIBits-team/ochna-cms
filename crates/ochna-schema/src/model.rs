@@ -57,6 +57,42 @@ impl std::fmt::Display for CollectionMode {
     }
 }
 
+/// The content workflow of a collection (ADR-013). `None` keeps the collection
+/// as it always was; `DraftPublish` gives its items a `status` (`draft`,
+/// `published`, `archived`) and the publish / unpublish / schedule operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowMode {
+    #[default]
+    None,
+    DraftPublish,
+}
+
+impl WorkflowMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkflowMode::None => "none",
+            WorkflowMode::DraftPublish => "draft_publish",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "none" => Ok(WorkflowMode::None),
+            "draft_publish" => Ok(WorkflowMode::DraftPublish),
+            other => Err(Error::validation(format!(
+                "unknown workflow '{other}' (expected 'none' or 'draft_publish')"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkflowMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Settings that only exist on flex collections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlexSettings {
@@ -93,15 +129,22 @@ pub struct CollectionDef {
     pub mode: CollectionMode,
     /// Only meaningful (and only serialised) when `mode` is `Flex`.
     pub flex: FlexSettings,
+    /// The content workflow (ADR-013). With `DraftPublish` the collection's
+    /// `fields` include the four server-managed workflow fields
+    /// ([`crate::workflow::FIELDS`]); they are added and removed together with
+    /// the setting, never by hand.
+    pub workflow: WorkflowMode,
     pub fields: Vec<FieldDef>,
 }
 
 impl Serialize for CollectionDef {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let flex = self.mode == CollectionMode::Flex;
+        let workflow = self.workflow != WorkflowMode::None;
         let len = if flex { 6 } else { 4 }
             + usize::from(self.description.is_some())
-            + usize::from(self.agent_hint.is_some());
+            + usize::from(self.agent_hint.is_some())
+            + usize::from(workflow);
         let mut st = s.serialize_struct("CollectionDef", len)?;
         st.serialize_field("id", &self.id)?;
         st.serialize_field("name", &self.name)?;
@@ -115,6 +158,9 @@ impl Serialize for CollectionDef {
         if flex {
             st.serialize_field("infer_attributes", &self.flex.infer_attributes)?;
             st.serialize_field("max_attributes", &self.flex.max_attributes)?;
+        }
+        if workflow {
+            st.serialize_field("workflow", &self.workflow)?;
         }
         st.serialize_field("fields", &self.fields)?;
         st.end()
@@ -130,8 +176,22 @@ impl CollectionDef {
             agent_hint: None,
             mode: CollectionMode::Typed,
             flex: FlexSettings::default(),
+            workflow: WorkflowMode::None,
             fields,
         }
+    }
+
+    /// Opt the collection into `draft_publish`, adding the workflow fields
+    /// (the fields must not exist yet; [`validate`](Self::validate) checks).
+    pub fn with_workflow(mut self) -> Self {
+        self.workflow = WorkflowMode::DraftPublish;
+        self.fields.extend(crate::workflow::fields());
+        self
+    }
+
+    /// The collection has a draft / publish workflow.
+    pub fn has_workflow(&self) -> bool {
+        self.workflow == WorkflowMode::DraftPublish
     }
 
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
@@ -226,6 +286,7 @@ impl CollectionDef {
                 )));
             }
         }
+        crate::workflow::validate(self)?;
         Ok(())
     }
 

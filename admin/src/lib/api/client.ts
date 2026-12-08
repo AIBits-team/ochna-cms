@@ -15,6 +15,10 @@ import {
   type AgentInput,
   type AgentToken,
   type ApiToken,
+  type ChangeSet,
+  type ChangeSetActivity,
+  type ChangeSetFilter,
+  type UndoResult,
   type CreateCollectionInput,
   type CreatedAgentToken,
   type CreatedToken,
@@ -509,6 +513,49 @@ export class OchnaClient {
 
   async revokeAgentToken(agentId: string, tokenId: string): Promise<void> {
     await this.request('DELETE', `/agents/${enc(agentId)}/tokens/${enc(tokenId)}`);
+  }
+
+  /** The caller's own agents with today's usage (any signed-in person). */
+  async listMyAgents(): Promise<Agent[]> {
+    return data<Agent[]>((await this.request('GET', '/agents/mine')).body);
+  }
+
+  /* ----------------------------------------------------------- change sets */
+
+  async listChangeSets(f: ChangeSetFilter = {}): Promise<ChangeSet[]> {
+    const query: Record<string, string> = {};
+    if (f.status) query.status = f.status;
+    if (f.risk) query.risk = f.risk;
+    if (f.author) query.author = f.author;
+    if (f.agent) query.agent = f.agent;
+    if (f.limit !== undefined) query.limit = String(f.limit);
+    if (f.offset !== undefined) query.offset = String(f.offset);
+    return data<ChangeSet[]>((await this.request('GET', '/change-sets', { query })).body);
+  }
+
+  async getChangeSet(id: string): Promise<ChangeSet> {
+    return data<ChangeSet>((await this.request('GET', `/change-sets/${enc(id)}`)).body);
+  }
+
+  async getChangeSetActivity(id: string): Promise<ChangeSetActivity[]> {
+    return data<ChangeSetActivity[]>((await this.request('GET', `/change-sets/${enc(id)}/activity`)).body);
+  }
+
+  /** Approve and apply in one transaction. */
+  async approveChangeSet(id: string): Promise<ChangeSet> {
+    return data<ChangeSet>((await this.request('POST', `/change-sets/${enc(id)}/approve`, { body: {} })).body);
+  }
+
+  async rejectChangeSet(id: string, note?: string): Promise<ChangeSet> {
+    const body = note?.trim() ? { note: note.trim() } : {};
+    return data<ChangeSet>((await this.request('POST', `/change-sets/${enc(id)}/reject`, { body })).body);
+  }
+
+  async undoChangeSet(id: string): Promise<UndoResult> {
+    const raw = data<{ change_set: ChangeSet; applied: boolean }>(
+      (await this.request('POST', `/change-sets/${enc(id)}/undo`, { body: {} })).body
+    );
+    return { change_set: raw.change_set, applied: raw.applied === true };
   }
 
   /* ------------------------------------------------------- transport */

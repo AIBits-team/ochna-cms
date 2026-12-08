@@ -409,7 +409,15 @@ impl SchemaService {
 /// Validation that needs no database.
 fn precheck(change: &Change) -> Result<()> {
     match change {
-        Change::CreateCollection(c) => c.validate(),
+        Change::CreateCollection(c) => {
+            // The managed workflow fields are added when the change is
+            // resolved; validate the definition as it will then be.
+            let mut c = c.clone();
+            if c.has_workflow() {
+                add_workflow_fields(&mut c)?;
+            }
+            c.validate()
+        }
         Change::AddField { collection, field } => {
             crate::ident::validate_collection_name(collection)?;
             field.validate()

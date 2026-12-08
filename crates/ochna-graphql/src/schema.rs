@@ -32,7 +32,7 @@ use async_graphql::{
     },
 };
 use ochna_auth::Action;
-use ochna_query::{Record, Target};
+use ochna_query::{Record, Target, WorkflowOp};
 use ochna_schema::{CollectionDef, FieldType, SchemaSnapshot};
 use serde_json::Value as Json;
 
@@ -410,8 +410,9 @@ fn register_collection(
             ),
     );
 
-    // Write inputs (omitted when a collection has no fields of its own).
-    if !coll.fields.is_empty() {
+    // Write inputs (omitted when a collection has no fields of its own; the
+    // managed workflow fields are not writable through them).
+    if coll.fields.iter().any(|f| !managed(coll, &f.name)) {
         for (name, doc) in [
             (&n.create_input, "Data of a new item."),
             (
@@ -420,7 +421,7 @@ fn register_collection(
             ),
         ] {
             let mut input = InputObject::new(name).description(doc);
-            for f in &coll.fields {
+            for f in coll.fields.iter().filter(|f| !managed(coll, &f.name)) {
                 input = input.field(InputValue::new(
                     &f.name,
                     TypeRef::named(scalar_name(f.field_type)),
@@ -430,6 +431,12 @@ fn register_collection(
         }
     }
     b
+}
+
+/// A managed workflow field: readable and filterable, but only the workflow
+/// mutations change it.
+fn managed(coll: &CollectionDef, field: &str) -> bool {
+    coll.has_workflow() && ochna_schema::workflow::is_managed(field)
 }
 
 fn scalar_field(name: &str, ty: &'static str, non_null: bool) -> Field {
@@ -734,7 +741,7 @@ fn add_mutations(
     n: &CollectionNames,
 ) -> Object {
     let object = n.object.as_str();
-    let has_data = !coll.fields.is_empty();
+    let has_data = coll.fields.iter().any(|f| !managed(coll, &f.name));
 
     // create
     {
@@ -889,7 +896,140 @@ fn add_mutations(
             .argument(InputValue::new("filter", TypeRef::named(&n.filter))),
         );
     }
+    if let Some(w) = &n.workflow {
+        m = add_workflow_mutations(m, coll, n, w);
+    }
     m
+}
+
+/// `publish_x`, `unpublish_x`, `schedule_x` and the bulk variants of a
+/// collection with a content workflow. Same rules as the REST routes: the
+/// `publish` permission, the same errors.
+fn add_workflow_mutations(
+    mut m: Object,
+    coll: &CollectionDef,
+    n: &CollectionNames,
+    w: &crate::names::WorkflowNames,
+) -> Object {
+    let object = n.object.as_str();
+    let one = |name: &str, doc: String, op: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError>| {
+        let cname = coll.name.clone();
+        Field::new(name, TypeRef::named(object), move |ctx| {
+            let cname = cname.clone();
+            FieldFuture::new(async move {
+                let rc = ctx.data::<RequestCtx>()?;
+                let id = uuid_arg(&ctx.args, "id")?;
+                let rows = rc
+                    .backend
+                    .workflow(&rc.who, &cname, Target::Id(id), op(&ctx)?)
+                    .await?;
+                if rows.is_empty() {
+                    return Err(GqlError::not_found("item not found").into());
+                }
+                one_row(rows)
+            })
+        })
+        .description(doc)
+        .argument(InputValue::new("id", TypeRef::named_nn("UUID")))
+    };
+    let many = |name: &str, doc: String, op: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError>| {
+        let cname = coll.name.clone();
+        Field::new(name, TypeRef::named_nn_list(object), move |ctx| {
+            let cname = cname.clone();
+            FieldFuture::new(async move {
+                let rc = ctx.data::<RequestCtx>()?;
+                let op = op(&ctx)?;
+                let Some(target) = bulk_target(&ctx)? else {
+                    rc.backend.authorize(&rc.who, &cname, Action::Publish).await?;
+                    return Ok(Some(FieldValue::list(Vec::<FieldValue>::new())));
+                };
+                let rows = rc.backend.workflow(&rc.who, &cname, target, op).await?;
+                Ok(Some(FieldValue::list(
+                    rows.into_iter().map(|r| FieldValue::owned_any(Arc::new(r))),
+                )))
+            })
+        })
+        .description(doc)
+        .argument(InputValue::new("keys", TypeRef::named_nn_list("UUID")))
+        .argument(InputValue::new("filter", TypeRef::named(&n.filter)))
+    };
+    let publish: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError> =
+        |_| Ok(WorkflowOp::Publish);
+    let unpublish: fn(&ResolverContext<'_>) -> Result<WorkflowOp, GqlError> = |ctx| {
+        let archive = match ctx.args.get("archive") {
+            None => false,
+            Some(v) if v.is_null() => false,
+            Some(v) => v
+                .boolean()
+                .map_err(|e| GqlError::invalid_request(e.message))?,
+        };
+        Ok(WorkflowOp::Unpublish { archive })
+    };
+    let c = &coll.name;
+    m = m
+        .field(one(
+            &w.publish,
+            format!("Publish a `{c}` (needs the `publish` permission). Publishing an item that is already published returns it unchanged."),
+            publish,
+        ))
+        .field(many(
+            &w.publish_many,
+            format!("Publish many `{c}` items selected by `keys` or by `filter` (exactly one of the two); returns the items that changed."),
+            publish,
+        ))
+        .field(
+            one(
+                &w.unpublish,
+                format!("Take a published `{c}` back to draft, or to archived with `archive: true`."),
+                unpublish,
+            )
+            .argument(InputValue::new("archive", TypeRef::named(TypeRef::BOOLEAN))),
+        )
+        .field(
+            many(
+                &w.unpublish_many,
+                format!("Unpublish many `{c}` items selected by `keys` or by `filter`; returns the items that changed."),
+                unpublish,
+            )
+            .argument(InputValue::new("archive", TypeRef::named(TypeRef::BOOLEAN))),
+        );
+    // schedule: an absent argument leaves the date alone, `null` clears it
+    let cname = coll.name.clone();
+    m.field(
+        Field::new(&w.schedule, TypeRef::named(object), move |ctx| {
+            let cname = cname.clone();
+            FieldFuture::new(async move {
+                let rc = ctx.data::<RequestCtx>()?;
+                let id = uuid_arg(&ctx.args, "id")?;
+                let date = |name: &str| -> Result<Option<Option<String>>, GqlError> {
+                    match ctx.args.get(name) {
+                        None => Ok(None),
+                        Some(v) if v.is_null() => Ok(Some(None)),
+                        Some(v) => Ok(Some(Some(
+                            v.string()
+                                .map_err(|e| GqlError::invalid_request(e.message))?
+                                .to_string(),
+                        ))),
+                    }
+                };
+                let op = WorkflowOp::Schedule {
+                    publish_at: date("publish_at")?,
+                    unpublish_at: date("unpublish_at")?,
+                };
+                let rows = rc.backend.workflow(&rc.who, &cname, Target::Id(id), op).await?;
+                if rows.is_empty() {
+                    return Err(GqlError::not_found("item not found").into());
+                }
+                one_row(rows)
+            })
+        })
+        .description(format!(
+            "Schedule publication and/or unpublication of a `{c}` (needs the `publish` permission). A date that is left out stays as it is; `null` clears it. Dates must be in the future."
+        ))
+        .argument(InputValue::new("id", TypeRef::named_nn("UUID")))
+        .argument(InputValue::new("publish_at", TypeRef::named("DateTime")))
+        .argument(InputValue::new("unpublish_at", TypeRef::named("DateTime"))),
+    )
 }
 
 fn data_arg(plan: &Plan, collection: &str, ctx: &ResolverContext<'_>) -> Result<Record, GqlError> {

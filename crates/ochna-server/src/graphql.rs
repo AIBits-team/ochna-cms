@@ -19,7 +19,7 @@ use axum::{
 };
 use ochna_auth::{Accountability, Action};
 use ochna_graphql::{Backend, GqlError, GraphqlService, ReadParams as GqlReadParams};
-use ochna_query::{Output, Record, Target};
+use ochna_query::{Output, Record, Target, WorkflowOp};
 use ochna_schema::{SchemaService, SchemaSnapshot};
 use serde_json::{Value, json};
 
@@ -124,6 +124,19 @@ impl Backend for ServerBackend {
         target: Target,
     ) -> Result<Vec<Record>, GqlError> {
         match self.enforcer.delete(who, collection, target).await {
+            Ok(r) => Ok(r),
+            Err(e) => Err(gql_error(e).await),
+        }
+    }
+
+    async fn workflow(
+        &self,
+        who: &Accountability,
+        collection: &str,
+        target: Target,
+        op: WorkflowOp,
+    ) -> Result<Vec<Record>, GqlError> {
+        match self.enforcer.workflow(who, collection, target, op).await {
             Ok(r) => Ok(r),
             Err(e) => Err(gql_error(e).await),
         }

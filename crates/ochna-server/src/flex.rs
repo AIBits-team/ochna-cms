@@ -16,8 +16,8 @@ use std::time::Duration;
 use ochna_flex::{AttributePatch, AttributeSpec, CollectionOptions, FlexConfig, FlexStore};
 use ochna_query::QueryError;
 use ochna_schema::{
-    Change, CollectionDef, FieldDef, FlexHook, HookFuture, SchemaService, SchemaSnapshot, WorkflowMode,
-    workflow,
+    Change, CollectionDef, FieldDef, FlexHook, HookFuture, SchemaService, SchemaSnapshot,
+    WorkflowMode, workflow,
 };
 use serde_json::Value as Json;
 use tracing::{info, warn};

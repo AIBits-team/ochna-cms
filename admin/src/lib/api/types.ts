@@ -33,6 +33,13 @@ export interface Field {
   agent_hint?: string;
 }
 
+export type WorkflowMode = 'none' | 'draft_publish';
+export const WORKFLOW_FIELDS = ['status', 'published_at', 'publish_at', 'unpublish_at'] as const;
+
+export function isWorkflowField(name: string): boolean {
+  return WORKFLOW_FIELDS.some((field) => field === name);
+}
+
 export interface Collection {
   id?: string;
   name: string;
@@ -42,7 +49,7 @@ export interface Collection {
   agent_hint?: string;
   /** How the items are stored: a table per collection (`typed`, the default) or flex (EAV, ADR-008). */
   mode?: 'typed' | 'flex';
-  workflow?: 'none' | 'draft_publish';
+  workflow?: WorkflowMode;
   /** Flex collections only: define unknown fields from written values. */
   infer_attributes?: boolean;
   /** Flex collections only: most attributes (declared and inferred). */
@@ -75,6 +82,7 @@ export interface FieldInput {
 export type FieldPatch = Partial<FieldInput>;
 
 export interface CreateCollectionInput {
+  workflow?: WorkflowMode;
   name: string;
   description?: string;
   agent_hint?: string;

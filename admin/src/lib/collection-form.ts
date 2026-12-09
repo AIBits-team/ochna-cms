@@ -1,4 +1,4 @@
-import { FIELD_TYPES, type CreateCollectionInput, type FieldInput, type FieldType } from './api/types';
+import { FIELD_TYPES, isWorkflowField, type CreateCollectionInput, type FieldInput, type FieldType } from './api/types';
 
 export interface FieldRow {
   /** Stable key for keyed {#each}; not sent to the server. */
@@ -66,7 +66,8 @@ function annotationError(value: string, what: string): string | undefined {
 export function validateForm(
   name: string,
   rows: readonly FieldRow[],
-  notes: CollectionNotes = { description: '', agent_hint: '' }
+  notes: CollectionNotes = { description: '', agent_hint: '' },
+  enableWorkflow = false
 ): FormErrors {
   const errors: FormErrors = { rows: {} };
   errors.name = identifierError(name, 'Collection name');
@@ -77,6 +78,7 @@ export function validateForm(
   for (const r of rows) {
     const e = identifierError(r.name, 'Field name');
     if (e) errors.rows[r.key] = e;
+    else if (enableWorkflow && isWorkflowField(r.name)) errors.rows[r.key] = `The draft/publish workflow manages "${r.name}". Choose another name.`;
     else if (seen.has(r.name)) errors.rows[r.key] = `Duplicate field name "${r.name}"`;
     else if (!(FIELD_TYPES as readonly string[]).includes(r.type)) {
       errors.rows[r.key] = `Unknown type "${r.type}"`;
@@ -97,7 +99,8 @@ export function isValid(errors: FormErrors): boolean {
 export function toRequest(
   name: string,
   rows: readonly FieldRow[],
-  notes: CollectionNotes = { description: '', agent_hint: '' }
+  notes: CollectionNotes = { description: '', agent_hint: '' },
+  enableWorkflow = false
 ): Omit<CreateCollectionInput, 'confirm'> {
   const req: Omit<CreateCollectionInput, 'confirm'> = {
     name: name.trim(),
@@ -114,6 +117,7 @@ export function toRequest(
       return f;
     })
   };
+  if (enableWorkflow) req.workflow = 'draft_publish';
   if (notes.description.trim()) req.description = notes.description.trim();
   if (notes.agent_hint.trim()) req.agent_hint = notes.agent_hint.trim();
   return req;

@@ -17,6 +17,7 @@ import {
   APPROVAL_LEVELS,
   AUTONOMY_LEVELS,
   PERMISSION_ACTIONS,
+  isWorkflowField,
   type Agent,
   type AgentToken,
   type ApprovalLevel,
@@ -48,6 +49,9 @@ import {
   planDropCollection,
   planDropField,
   planPatchField,
+  planWorkflow,
+  statusIndex,
+  workflowFields,
   validateField,
   worstClass,
   type MockOperation
@@ -497,13 +501,21 @@ function handleSchema(method: string, path: string, query: URLSearchParams, body
       seen.add(f.name);
     }
     if (state.collections.some((c) => c.name === name)) return fail(409, 'conflict', `collection '${name}' already exists`);
+    const workflow = b.workflow ?? 'none';
+    if (workflow !== 'none' && workflow !== 'draft_publish') return validation('Unknown workflow');
+    if (workflow === 'draft_publish') {
+      if (fields.some((f) => isWorkflowField(f.name))) return validation('A field already uses a workflow field name');
+      fields.push(...workflowFields());
+    }
+    const ops = planCreate(name, fields);
+    if (workflow === 'draft_publish') ops.push(statusIndex(name, 'instant'));
     return change({
-      ops: planCreate(name, fields),
+      ops,
       dryRun,
       confirm,
       status: 201,
       apply: () => {
-        const col: Collection = { id: uuid(), name, fields: fields.map((f) => ({ ...f, id: uuid() })) };
+        const col: Collection = { id: uuid(), name, workflow, fields: fields.map((f) => ({ ...f, id: uuid() })) };
         const description = annotation(b.description);
         const hint = annotation(b.agent_hint);
         if (description) col.description = description;
@@ -547,6 +559,7 @@ function handleSchema(method: string, path: string, query: URLSearchParams, body
   if (fieldPath && (method === 'PATCH' || method === 'DELETE')) {
     const col = collectionOf(decodeURIComponent(fieldPath[1]));
     const fname = decodeURIComponent(fieldPath[2]);
+    if (col.workflow === 'draft_publish' && isWorkflowField(fname)) return validation('The workflow manages this field');
     const old = col.fields.find((f) => f.name === fname);
     if (!old) return fail(404, 'not_found', `unknown field '${fname}'`);
     if (method === 'DELETE') {
@@ -593,6 +606,33 @@ function handleSchema(method: string, path: string, query: URLSearchParams, body
   }
 
   const colPath = /^\/schema\/collections\/([^/]+)$/.exec(path);
+  if (method === 'PATCH' && colPath) {
+    const col = collectionOf(decodeURIComponent(colPath[1]));
+    const workflow = b.workflow;
+    if (workflow !== 'none' && workflow !== 'draft_publish') return validation('Unknown workflow');
+    const enable = workflow === 'draft_publish';
+    const changed = workflow !== (col.workflow ?? 'none');
+    if (changed && enable && col.fields.some((f) => isWorkflowField(f.name))) {
+      return validation('A field already uses a workflow field name');
+    }
+    return change({
+      ops: changed ? planWorkflow(col.name, enable) : [],
+      dryRun, confirm, status: 200,
+      apply: () => {
+        const managed = workflowFields();
+        col.workflow = workflow;
+        col.fields = enable ? [...col.fields, ...managed.map((f) => ({ ...f, id: uuid() }))] :
+          col.fields.filter((f) => !isWorkflowField(f.name));
+        for (const row of state.items[col.name] ?? []) {
+          for (const f of managed) {
+            if (enable) row[f.name] = f.name === 'status' ? 'published' : null;
+            else delete row[f.name];
+          }
+        }
+        return col;
+      }
+    });
+  }
   if (method === 'DELETE' && colPath) {
     const col = collectionOf(decodeURIComponent(colPath[1]));
     return change({
@@ -614,10 +654,14 @@ function handleSchema(method: string, path: string, query: URLSearchParams, body
 
 type Scope = 'admin' | Permission;
 
+function rolePermissions(p: Principal): Permission[] {
+  const roleId = p.kind === 'user' ? (p.user.role_id ?? 'public') : 'public';
+  return state.permissions[roleId] ?? [];
+}
+
 function scopeFor(p: Principal, collection: string, action: PermissionAction): Scope {
   if (p.kind === 'user' && p.admin) return 'admin';
-  const roleId = p.kind === 'user' ? (p.user.role_id ?? 'public') : 'public';
-  const perm = (state.permissions[roleId] ?? []).find((x) => x.collection === collection && x.action === action);
+  const perm = rolePermissions(p).find((x) => x.collection === collection && x.action === action);
   if (!perm) {
     return p.kind === 'anonymous'
       ? fail(401, 'unauthenticated', 'authentication required')
@@ -735,6 +779,9 @@ function prepareWrite(
     if (!c.fields.some((f) => f.name === key)) fail(422, 'unknown_field', `unknown field '${key}' in a preset`);
   }
   const merged = { ...row, ...presets };
+  if (c.workflow === 'draft_publish') {
+    for (const key of Object.keys(merged)) if (isWorkflowField(key)) invalidValue(key, 'managed by the workflow');
+  }
   const out: Record<string, unknown> = {};
   for (const f of c.fields) {
     if (f.name in merged) out[f.name] = coerce(f, merged[f.name]);
@@ -801,10 +848,8 @@ function listItems(p: Principal, c: Collection, query: URLSearchParams): Respons
     fields.forEach(mustRead);
   }
 
-  let rows = state.items[c.name] ?? [];
+  let rows = visibleRows(p, c, scope);
   try {
-    const scoped = scopeAst(scope, types);
-    rows = rows.filter((r) => inScope(r, scoped, types, ctx));
     const filterParam = query.get('filter');
     if (filterParam) {
       let raw: unknown;
@@ -845,7 +890,12 @@ function visibleRows(p: Principal, c: Collection, scope: Scope): Item[] {
   const ctx = evalContext(p);
   try {
     const ast = scopeAst(scope, types);
-    return (state.items[c.name] ?? []).filter((r) => inScope(r, ast, types, ctx));
+    const rows = (state.items[c.name] ?? []).filter((r) => inScope(r, ast, types, ctx));
+    if (c.workflow !== 'draft_publish' || scope === 'admin' || scope.action !== 'read') return rows;
+    const draftScopes = rolePermissions(p)
+      .filter((perm) => perm.collection === c.name && ['create', 'update', 'publish'].includes(perm.action))
+      .map((perm) => scopeAst(perm, types));
+    return rows.filter((r) => r.status === 'published' || draftScopes.some((filter) => inScope(r, filter, types, ctx)));
   } catch (e) {
     return queryError(e);
   }

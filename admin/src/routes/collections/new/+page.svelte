@@ -23,6 +23,7 @@
   type Step = 'edit' | 'review' | 'done';
 
   let name = $state('');
+  let enableWorkflow = $state(false);
   let notes = $state<CollectionNotes>({ description: '', agent_hint: '' });
   let rows = $state<FieldRow[]>([newRow()]);
   let step = $state<Step>('edit');
@@ -34,7 +35,7 @@
   let appliedName = $state('');
   let showErrors = $state(false);
 
-  const errors = $derived(validateForm(name, rows, notes));
+  const errors = $derived(validateForm(name, rows, notes, enableWorkflow));
   const needsConfirm = $derived(requiresConfirmation(plan));
   const locked = $derived(step !== 'edit' || busy);
 
@@ -54,7 +55,7 @@
     error = null;
     notice = null;
     try {
-      const res = await api.createCollection(toRequest(name, rows, notes), { dryRun: true });
+      const res = await api.createCollection(toRequest(name, rows, notes, enableWorkflow), { dryRun: true });
       plan = res.plan;
       step = 'review';
     } catch (e) {
@@ -74,7 +75,7 @@
     error = null;
     notice = null;
     try {
-      const res = await api.createCollection(toRequest(name, rows, notes), {
+      const res = await api.createCollection(toRequest(name, rows, notes, enableWorkflow), {
         confirm: needsConfirm
       });
       appliedVersion = res.version;
@@ -104,6 +105,7 @@
 
   function reset() {
     name = '';
+    enableWorkflow = false;
     notes = { description: '', agent_hint: '' };
     rows = [newRow()];
     plan = [];
@@ -177,6 +179,8 @@
       </div>
       {#if showErrors && errors.notes}<p class="err">{errors.notes}</p>{/if}
     </div>
+
+    <label class="check"><input type="checkbox" bind:checked={enableWorkflow} disabled={locked} /> Draft / publish workflow</label>
 
     <fieldset disabled={locked}>
       <legend>Fields</legend>

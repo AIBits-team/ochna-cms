@@ -349,12 +349,35 @@ await step('data model page and the collection builder still work behind auth', 
   await page.getByTestId('collection').first().waitFor();
   await page.getByRole('link', { name: 'New collection' }).first().click();
   await page.getByLabel('Collection name').fill('notes');
+  await page.getByLabel('Draft / publish workflow').check();
   await page.getByLabel('Field 1 name').fill('title');
   await page.getByRole('button', { name: 'Preview migration' }).click();
   await page.getByTestId('plan-review').waitFor();
   await page.getByTestId('apply').click();
   await page.getByTestId('applied').waitFor();
   await page.locator('nav[aria-label=Main]').getByRole('link', { name: 'notes' }).waitFor();
+});
+
+await step('workflow settings preview destructive and rewrite changes before applying', async () => {
+  await page.getByRole('link', { name: 'View data model' }).click();
+  const notes = page.getByRole('region', { name: 'notes', exact: true });
+  const workflow = notes.getByLabel('Draft / publish workflow');
+  expect(await workflow.isChecked(), 'new collection should have the workflow');
+  await workflow.click();
+  let dialog = page.getByRole('dialog');
+  await dialog.getByText('Destructive', { exact: true }).first().waitFor();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(await workflow.isChecked(), 'cancel should preserve the workflow');
+  await workflow.click();
+  await dialog.getByRole('button', { name: 'Disable workflow' }).click();
+  await notes.getByText('status', { exact: true }).waitFor({ state: 'detached' });
+  expect(!(await workflow.isChecked()), 'workflow should be disabled');
+  await workflow.click();
+  dialog = page.getByRole('dialog');
+  await dialog.getByText('Rewrite', { exact: true }).first().waitFor();
+  await dialog.getByRole('button', { name: 'Enable workflow' }).click();
+  await notes.getByText('status', { exact: true }).waitFor();
+  expect(await workflow.isChecked(), 'workflow should be enabled');
 });
 
 await step('an expired access token is refreshed transparently', async () => {

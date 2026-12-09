@@ -63,6 +63,31 @@ describe('schema endpoints', () => {
     expect(ok.plan.some((p) => p.class === 'destructive')).toBe(true);
   });
 
+  it('previews, confirms and reverses a workflow on populated collections', async () => {
+    await admin.createCollection({ name: 'notes', fields });
+    await admin.createItem('notes', { title: 'Old' });
+    const before = await admin.getSchema();
+    const preview = await admin.setWorkflow('notes', 'draft_publish', { dryRun: true });
+    expect(preview.plan.some((p) => p.class === 'rewrite')).toBe(true);
+    expect(await admin.getSchema()).toEqual(before);
+    await expect(admin.setWorkflow('notes', 'draft_publish')).rejects.toBeInstanceOf(ConfirmationRequiredError);
+    await admin.setWorkflow('notes', 'draft_publish', { confirm: true });
+    expect((await admin.listItems('notes')).data[0].status).toBe('published');
+    const draft = await admin.createItem('notes', { title: 'New' });
+    expect(draft.status).toBe('draft');
+    await admin.setPermissions('public', [{
+      collection: 'notes', action: 'read', fields: null, filter: null, presets: null, validation: null
+    }]);
+    expect((await anon.listItems('notes')).total).toBe(1);
+    await expect(anon.getItem('notes', draft.id)).rejects.toMatchObject({ status: 404 });
+    await expect(admin.deleteField('notes', 'status', { confirm: true })).rejects.toMatchObject({ status: 422 });
+    const disable = await admin.setWorkflow('notes', 'none', { dryRun: true });
+    expect(disable.plan.map((step) => step.class)).toEqual(Array(4).fill('destructive'));
+    await expect(admin.setWorkflow('notes', 'none')).rejects.toBeInstanceOf(ConfirmationRequiredError);
+    await admin.setWorkflow('notes', 'none', { confirm: true });
+    expect((await admin.listItems('notes')).data[0]).not.toHaveProperty('status');
+  });
+
   it('validates names and rejects duplicates', async () => {
     expect(await code(admin.createCollection({ name: 'Bad', fields }))).toBe('422 validation_error');
     expect(await code(admin.createCollection({ name: 'articles', fields }))).toBe('409 conflict');

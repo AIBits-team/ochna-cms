@@ -33,6 +33,11 @@ const by = (name: string): FormField => fields.find((f) => f.name === name) as F
 const UUID = '123e4567-e89b-12d3-a456-426614174000';
 
 describe('form generation', () => {
+  it('keeps a user-defined published_at editable only while the collection has no workflow', () => {
+    expect(fields.some((field) => field.name === 'published_at')).toBe(true);
+    expect(buildFormFields({ ...collection, workflow: 'draft_publish' }).some((field) => field.name === 'published_at')).toBe(false);
+  });
+
   it('creates one input per field with the right kind', () => {
     expect(Object.fromEntries(fields.map((f) => [f.name, f.kind]))).toEqual({
       title: 'text',

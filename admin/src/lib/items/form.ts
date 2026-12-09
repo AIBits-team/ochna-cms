@@ -5,7 +5,7 @@
  * what the user typed is never rewritten; `toPayload` turns them into JSON.
  */
 import { ApiError } from '../api/errors';
-import type { Collection, Field, FieldType } from '../api/types';
+import { isWorkflowField, type Collection, type FieldType } from '../api/types';
 import { isoToLocalInput, localInputToIso } from '../datetime';
 
 export type InputKind = 'text' | 'textarea' | 'number' | 'decimal' | 'checkbox' | 'tristate' | 'datetime' | 'uuid' | 'json';
@@ -39,7 +39,10 @@ const KIND: Record<FieldType, InputKind> = {
 };
 
 export function buildFormFields(collection: Collection): FormField[] {
-  return collection.fields.map((f: Field) => {
+  const fields = collection.workflow === 'draft_publish'
+    ? collection.fields.filter((f) => !isWorkflowField(f.name))
+    : collection.fields;
+  return fields.map((f) => {
     const hasDefault = f.default !== null && f.default !== undefined;
     return {
       name: f.name,

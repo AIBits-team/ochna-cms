@@ -1,5 +1,5 @@
 /** Migration planning of the mock backend (the phase 0 `operations` of a change response). */
-import { FIELD_TYPES, type Field, type FieldType, type PlanClass } from '../api/types';
+import { FIELD_TYPES, WORKFLOW_FIELDS, type Field, type FieldType, type PlanClass } from '../api/types';
 
 export interface MockOperation {
   kind: string;
@@ -72,6 +72,26 @@ const op = (kind: string, cls: PlanClass, description: string, ...sql: string[])
   description,
   sql
 });
+
+export function workflowFields(): Field[] {
+  return WORKFLOW_FIELDS.map((name) => normaliseField(name === 'status'
+    ? { name, type: 'string', nullable: false, default: 'draft' }
+    : { name, type: 'timestamp' }));
+}
+
+export function statusIndex(name: string, cls: PlanClass): MockOperation {
+  return op('add_index', cls, `index on c_${name}.status`,
+    `CREATE INDEX ${q(`c_${name}_status_idx`)} ON ${table(name)} ("status")`);
+}
+
+export function planWorkflow(name: string, enable: boolean): MockOperation[] {
+  if (!enable) return WORKFLOW_FIELDS.flatMap((field) => planDropField(name, field));
+  const operations = workflowFields().flatMap((f) =>
+    planAddField(name, f.name === 'status' ? { ...f, default: 'published' } : f));
+  operations.push(op('set_default', 'instant', 'Default new items to draft',
+    `ALTER TABLE ${table(name)} ALTER COLUMN "status" SET DEFAULT 'draft'`), statusIndex(name, 'rewrite'));
+  return operations;
+}
 
 export function planCreate(name: string, fields: Field[]): MockOperation[] {
   const t = table(name);

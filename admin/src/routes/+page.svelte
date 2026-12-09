@@ -1,4 +1,5 @@
 <script lang="ts">
+  import WorkflowSettings from '#lib/components/WorkflowSettings.svelte';
   import { auth } from '#lib/stores/auth.svelte.ts';
   import { live } from '#lib/stores/live.svelte.ts';
 </script>
@@ -28,6 +29,11 @@
           <h2 id="col-{col.name}"><code>{col.name}</code></h2>
           <a href="/content/{col.name}">Browse items</a>
         </div>
+        {#if auth.isAdmin}
+          {#key JSON.stringify([col.id, col.name, col.workflow])}
+            <WorkflowSettings collection={col} />
+          {/key}
+        {/if}
         <table>
           <thead>
             <tr><th>Field</th><th>Type</th><th>Nullable</th><th>Unique</th><th>Default</th></tr>

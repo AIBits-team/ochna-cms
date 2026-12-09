@@ -235,12 +235,10 @@ GraphQL uses the same codes in `extensions.code`. SOAP faults carry the same cod
 
 ## Admin UI work this needs
 
-The role editor supports the workflow permission. The remaining admin work starts with the collection builder.
+The collection builder and role editor support workflow setup. The remaining admin work starts with the content list.
 
 1. **Permission matrix (implemented).** Administrators can grant, filter and revoke Publish for workflow collections. The column checkbox applies to those collections.
-2. **Collection builder**: a "Draft / publish workflow" switch on create and in settings (`workflow` on the schema
-   endpoints; show the `confirm` dialog for the rewrite, and the destructive one for turning it off); hide the four
-   managed fields from the field editor (they are read-only and cannot be edited or dropped).
+2. **Collection builder (implemented).** Select **Draft / publish workflow** when creating a collection. To change an existing collection, open **Data model**, toggle its workflow, review the migration and confirm. Enabling preserves existing items as published. Disabling removes workflow fields, schedules and pending drafts. The item form omits managed fields from writes.
 3. **Content list**: a `status` column and filter (draft / published / archived / scheduled), default view that shows
    drafts to those who may see them.
 4. **Item editor**: a "pending changes" banner when `GET /items/{c}/{id}/draft` finds a version, a preview of

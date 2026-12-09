@@ -53,8 +53,9 @@ describe('matrix editing', () => {
     expect(setColumn(out, ['article', 'tag'], 'read', false)).toEqual([]);
   });
 
-  it('only create, read, update and delete exist, and filter applies to create too', () => {
-    expect(Object.keys(ACTION_FEATURES)).toEqual(['create', 'read', 'update', 'delete']);
+  it('publish supports a row filter only, and create supports filters too', () => {
+    expect(ACTION_FEATURES.publish).toEqual({ fields: false, filter: true, validation: false, presets: false });
+    expect(cellTags({ ...newPermission('article', 'publish'), filter: { owner: 'me' } })).toEqual(['row filter']);
     expect(ACTION_FEATURES.create.filter).toBe(true);
     expect(ACTION_FEATURES.delete.fields).toBe(false);
     expect(ACTION_FEATURES.read.presets).toBe(false);

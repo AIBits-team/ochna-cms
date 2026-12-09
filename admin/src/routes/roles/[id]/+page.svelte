@@ -112,12 +112,21 @@
   /* ---- matrix ---- */
   const collectionNames = $derived(live.schema?.collections.map((c) => c.name) ?? []);
   const rows = $derived(matrixRows(collectionNames, draft));
-  const diff = $derived(diffPermissions(saved, draft));
+  const workflowNames = $derived(new Set(live.schema?.collections
+    .filter((c) => c.workflow === 'draft_publish').map((c) => c.name)));
+  const actions = $derived(PERMISSION_ACTIONS.filter((a) => a !== 'publish' || workflowNames.size > 0));
+  function editable(p: Permission) {
+    return p.action !== 'publish' || workflowNames.has(p.collection);
+  }
+
+  // A live schema change can hide a Publish cell during an edit. Preserve its saved grant.
+  const toSave = $derived([...draft.filter(editable), ...saved.filter((p) => !editable(p))]);
+  const diff = $derived(diffPermissions(saved, toSave));
   const isAdminRole = $derived(role?.admin_access === true);
 
   let selected = $state<{ collection: string; action: PermissionAction } | null>(null);
   let validity = $state<Record<string, boolean>>({});
-  const invalidCells = $derived(Object.entries(validity).filter(([, ok]) => !ok).map(([k]) => k));
+  const invalidCells = $derived(draft.filter(editable).map((p) => permKey(p.collection, p.action)).filter((key) => validity[key] === false));
 
   const selectedPerm = $derived(
     selected ? (findPermission(draft, selected.collection, selected.action) ?? null) : null
@@ -136,14 +145,19 @@
     }
   }
 
+  function columnCollections(action: PermissionAction) {
+    return action === 'publish' ? [...workflowNames] : rows.map((r) => r.name);
+  }
+
   function toggleColumn(action: PermissionAction, on: boolean) {
-    draft = setColumn(draft, rows.map((r) => r.name), action, on);
+    draft = setColumn(draft, columnCollections(action), action, on);
     if (!on && selected?.action === action) selected = null;
     if (!on) for (const r of rows) delete validity[permKey(r.name, action)];
   }
 
   function columnState(action: PermissionAction): boolean {
-    return rows.length > 0 && rows.every((r) => findPermission(draft, r.name, action));
+    const names = columnCollections(action);
+    return names.length > 0 && names.every((name) => findPermission(draft, name, action));
   }
 
   function onEdited(p: Permission, ok: boolean) {
@@ -167,7 +181,7 @@
     saveError = null;
     justSaved = false;
     try {
-      const result = await api.setPermissions(roleId, sortPermissions(draft.map(normalizePermission)));
+      const result = await api.setPermissions(roleId, sortPermissions(toSave.map(normalizePermission)));
       saved = sortPermissions(result.map(normalizePermission));
       draft = structuredClone($state.snapshot(saved));
       validity = {};
@@ -276,7 +290,7 @@
           <thead>
             <tr>
               <th scope="col">Collection</th>
-              {#each PERMISSION_ACTIONS as action (action)}
+              {#each actions as action (action)}
                 <th scope="col" class="cell-head">
                   <label class="allow">
                     <input
@@ -284,7 +298,7 @@
                       checked={columnState(action)}
                       disabled={isAdminRole}
                       onchange={(e) => toggleColumn(action, e.currentTarget.checked)}
-                      aria-label="Allow {action} on all collections"
+                      aria-label={action === 'publish' ? 'Allow publish on all workflow collections' : `Allow ${action} on all collections`}
                     />
                     {ACTION_LABEL[action]}
                   </label>
@@ -299,38 +313,42 @@
                   <code>{row.name}</code>
                   {#if row.orphan}<span class="tag warn" title="Not in the schema any more">gone</span>{/if}
                 </th>
-                {#each PERMISSION_ACTIONS as action (action)}
+                {#each actions as action (action)}
                   {@const perm = findPermission(draft, row.name, action)}
                   {@const key = permKey(row.name, action)}
-                  <td class:active={selected !== null && selectedKey === key} data-cell={key}>
-                    <label class="allow">
-                      <input
-                        type="checkbox"
-                        checked={perm !== undefined}
-                        disabled={isAdminRole}
-                        onchange={(e) => toggleCell(row.name, action, e.currentTarget.checked)}
-                        aria-label="Allow {action} on {row.name}"
-                      />
-                      <span class="visually-hidden">{ACTION_LABEL[action]}</span>
-                    </label>
-                    {#if perm}
-                      <div class="tags">
-                        {#each cellTags(perm) as t (t)}<span class="tag" class:warn={t === 'row filter' || t === 'validation'}>{t}</span>{/each}
-                      </div>
-                      <button
-                        type="button"
-                        class="small"
-                        aria-pressed={selected !== null && selectedKey === key}
-                        disabled={isAdminRole}
-                        onclick={() => (selected = selectedKey === key ? null : { collection: row.name, action })}
-                        aria-label="Configure {action} on {row.name}"
-                      >
-                        {selected !== null && selectedKey === key ? 'Close' : 'Configure'}
-                      </button>
-                    {:else}
-                      <span class="muted denied">no access</span>
-                    {/if}
-                  </td>
+                  {#if action === 'publish' && !workflowNames.has(row.name)}
+                    <td><span aria-label="Not applicable">—</span></td>
+                  {:else}
+                    <td class:active={selected !== null && selectedKey === key} data-cell={key}>
+                      <label class="allow">
+                        <input
+                          type="checkbox"
+                          checked={perm !== undefined}
+                          disabled={isAdminRole}
+                          onchange={(e) => toggleCell(row.name, action, e.currentTarget.checked)}
+                          aria-label="Allow {action} on {row.name}"
+                        />
+                        <span class="visually-hidden">{ACTION_LABEL[action]}</span>
+                      </label>
+                      {#if perm}
+                        <div class="tags">
+                          {#each cellTags(perm) as t (t)}<span class="tag" class:warn={t === 'row filter' || t === 'validation'}>{t}</span>{/each}
+                        </div>
+                        <button
+                          type="button"
+                          class="small"
+                          aria-pressed={selected !== null && selectedKey === key}
+                          disabled={isAdminRole}
+                          onclick={() => (selected = selectedKey === key ? null : { collection: row.name, action })}
+                          aria-label="Configure {action} on {row.name}"
+                        >
+                          {selected !== null && selectedKey === key ? 'Close' : 'Configure'}
+                        </button>
+                      {:else}
+                        <span class="muted denied">no access</span>
+                      {/if}
+                    </td>
+                  {/if}
                 {/each}
               </tr>
             {/each}
@@ -338,7 +356,7 @@
         </table>
       </div>
 
-      {#if selected && selectedPerm}
+      {#if selected && selectedPerm && editable(selectedPerm)}
         <div class="card editor-card">
           {#key selectedKey}
             <PermissionEditor

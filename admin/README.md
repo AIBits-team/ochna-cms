@@ -17,7 +17,7 @@ for the schema endpoints).
 | `/content/{collection}`       | Items table: server-side pagination, sort, column selection (`fields=`), `total_count`, search, filter builder, bulk delete. |
 | `/content/{collection}/new`   | Create form generated from the field definitions (all Phase 1 types). 4xx/422 errors are mapped onto fields.   |
 | `/content/{collection}/{id}`  | Edit form (only changed fields are sent) and delete with confirmation.                                         |
-| `/roles`, `/roles/{id}`       | Roles list/create, and the permission matrix per collection and action (read, create, update, delete) with field restrictions, filter (same builder), presets and validation. Includes the `public` role. Saved with `PUT /roles/{id}/permissions`. |
+| `/roles`, `/roles/{id}`       | Roles list/create, and the permission matrix per collection and action (read, create, update, delete, and publish for workflow collections) with field restrictions, filter (same builder), presets and validation. Includes the `public` role. Saved with `PUT /roles/{id}/permissions`. |
 | `/users`                      | Users: list, create, suspend/activate, change role.                                                            |
 | `/tokens`                     | API tokens: create (the secret is shown once, with a copy button) and revoke.                                  |
 | `/`                           | Data model (the Phase 0 schema view). Admin only for changes.                                                  |

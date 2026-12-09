@@ -1017,7 +1017,7 @@ function validatePermissions(raw: unknown): Permission[] {
   return raw.map((r, i) => {
     if (!isObj(r)) return fail(422, 'validation_error', `permission ${i} must be an object`);
     if (typeof r.collection !== 'string' || !r.collection) fail(422, 'validation_error', `permission ${i}: collection is required`);
-    if (!(PERMISSION_ACTIONS as readonly string[]).includes(r.action as string)) fail(422, 'validation_error', `permission ${i}: action must be create, read, update or delete`);
+    if (!(PERMISSION_ACTIONS as readonly string[]).includes(r.action as string)) fail(422, 'validation_error', `permission ${i}: action must be one of ${PERMISSION_ACTIONS.join(', ')}`);
     if (r.fields != null && !(Array.isArray(r.fields) && r.fields.every((f) => typeof f === 'string'))) fail(422, 'validation_error', `permission ${i}: fields must be null or an array of names`);
     for (const key of ['filter', 'validation'] as const) {
       const v = r[key];

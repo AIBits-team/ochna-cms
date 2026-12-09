@@ -42,6 +42,7 @@ export interface Collection {
   agent_hint?: string;
   /** How the items are stored: a table per collection (`typed`, the default) or flex (EAV, ADR-008). */
   mode?: 'typed' | 'flex';
+  workflow?: 'none' | 'draft_publish';
   /** Flex collections only: define unknown fields from written values. */
   infer_attributes?: boolean;
   /** Flex collections only: most attributes (declared and inferred). */
@@ -178,7 +179,7 @@ export type RoleInput = Partial<
   Pick<Role, 'name' | 'description' | 'admin_access' | 'app_access' | 'approve_change_sets'>
 >;
 
-export const PERMISSION_ACTIONS = ['create', 'read', 'update', 'delete'] as const;
+export const PERMISSION_ACTIONS = ['create', 'read', 'update', 'delete', 'publish'] as const;
 export type PermissionAction = (typeof PERMISSION_ACTIONS)[number];
 
 export interface Permission {

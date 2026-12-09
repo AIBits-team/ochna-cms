@@ -12,6 +12,7 @@ export const ACTION_LABEL: Record<PermissionAction, string> = {
   create: 'Create',
   read: 'Read',
   update: 'Update',
+  publish: 'Publish',
   delete: 'Delete'
 };
 
@@ -26,6 +27,7 @@ export const ACTION_FEATURES: Record<
   create: { fields: true, filter: true, validation: true, presets: true },
   read: { fields: true, filter: true, validation: false, presets: false },
   update: { fields: true, filter: true, validation: true, presets: true },
+  publish: { fields: false, filter: true, validation: false, presets: false },
   delete: { fields: false, filter: true, validation: false, presets: false }
 };
 

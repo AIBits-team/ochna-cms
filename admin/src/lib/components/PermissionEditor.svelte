@@ -130,6 +130,8 @@
           Only rows matching this filter are visible. Rows outside it behave as if they did not exist.
         {:else if action === 'update'}
           Rows this role may update; an update may not move a row out of this filter.
+        {:else if action === 'publish'}
+          Rows this role may publish, unpublish or schedule.
         {:else}
           Rows this role may delete.
         {/if}

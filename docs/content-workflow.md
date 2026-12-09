@@ -235,10 +235,9 @@ GraphQL uses the same codes in `extensions.code`. SOAP faults carry the same cod
 
 ## Admin UI work this needs
 
-The admin (`admin/`) is owned by another stream and was not changed. It needs, in this order:
+The role editor supports the workflow permission. The remaining admin work starts with the collection builder.
 
-1. **Permission matrix**: a `publish` column (the action list is now `create, read, update, delete, publish`); show it
-   only for workflow collections.
+1. **Permission matrix (implemented).** Administrators can grant, filter and revoke Publish for workflow collections. The column checkbox applies to those collections.
 2. **Collection builder**: a "Draft / publish workflow" switch on create and in settings (`workflow` on the schema
    endpoints; show the `confirm` dialog for the rewrite, and the destructive one for turning it off); hide the four
    managed fields from the field editor (they are read-only and cannot be edited or dropped).

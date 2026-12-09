@@ -1,9 +1,8 @@
 # Ochna CMS
 
 Ochna is an open-source headless CMS written in Rust. Content models are defined at
-runtime and stored as real PostgreSQL tables, and one permission enforcement point guards
-every request. Today the content is served over REST; GraphQL and SOAP (with gRPC and OData
-considered later) are planned. The admin interface is a Svelte 5 + SvelteKit single-page app.
+runtime, with typed PostgreSQL tables or Flex attribute storage. REST, GraphQL and SOAP
+share one permission enforcement point. The admin interface is a Svelte 5 + SvelteKit single-page app.
 
 **Status: pre-alpha, Phase 1 of the [roadmap](docs/roadmap.md) in progress.** The core works
 end to end and you can run it locally, but the API is not stable, nothing is hardened for
@@ -36,7 +35,7 @@ production, and no releases exist yet.
 - **Local tooling.** docker compose for PostgreSQL, a no-Docker PostgreSQL script, `just`
   recipes, a server container image, and CI with PostgreSQL 16.
 
-Not built yet: GraphQL/SOAP, hybrid collections (designed, [ADR-018](docs/adr/018-flex-unique-promotion-and-relations.md)), relations with integrity (foreign keys), single-attribute promotion, file storage, omni-channel publishing, plugins, serving the admin from the server binary, and release packaging. See the
+Not built yet: hybrid collections (designed, [ADR-018](docs/adr/018-flex-unique-promotion-and-relations.md)), relations with integrity (foreign keys), single-attribute promotion, file storage, plugins, serving the admin from the server binary, and release packaging. See the
 [roadmap](docs/roadmap.md) for the plan and the current state.
 
 ## Quickstart

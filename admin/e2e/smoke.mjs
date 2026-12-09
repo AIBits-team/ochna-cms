@@ -251,7 +251,7 @@ await step('bulk delete from the table', async () => {
 await step('roles: create a role, edit its permission matrix with fields, filter and presets, save', async () => {
   await page.getByRole('link', { name: 'Roles & permissions' }).click();
   await page.getByTestId('toggle-role-form').click();
-  await page.getByLabel('Name').fill('Reviewer');
+  await page.getByLabel('Name').fill('Smoke Reviewer');
   await page.getByTestId('create-role').click();
   await page.waitForURL(/\/roles\/[0-9a-f-]{36}$/);
   await page.getByTestId('permission-matrix').waitFor();
@@ -277,7 +277,7 @@ await step('roles: create a role, edit its permission matrix with fields, filter
 
 await step('saved permissions persist (reload via navigation) and the Public role page loads', async () => {
   await page.getByRole('link', { name: 'Roles', exact: true }).first().click();
-  await page.getByTestId('role-row').filter({ hasText: 'Reviewer' }).getByRole('link', { name: 'Permissions' }).click();
+  await page.getByTestId('role-row').filter({ hasText: 'Smoke Reviewer' }).getByRole('link', { name: 'Permissions' }).click();
   await page.getByTestId('permission-matrix').waitFor();
   expect(await page.getByLabel('Allow update on articles').isChecked(), 'update should be allowed');
   await page.getByLabel('Configure update on articles').click();
